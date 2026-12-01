@@ -698,7 +698,186 @@ def format_single_summary(
         for err in cmp_d["sample_errors"]:
             lines.append(f"  {st_c.wrap('✗', _RED)} {err}")
 
+    # Compact, screenshot-ready Summary Card at the bottom of the final page
+    lines.append("")
+    lines.extend(_format_share_card(artifact, st_c=st_c, width=w))
+
     return "\n".join(lines)
+
+
+def _format_share_card(
+    artifact: dict[str, Any],
+    *,
+    st_c: _Style,
+    width: int,
+) -> list[str]:
+    """Render a compact, easy-to-crop summary box at the bottom of a single-run report."""
+    meta = artifact["meta"]
+    cfg = artifact["config"]
+    st = artifact["primary"]
+    tp = st["throughput"]
+    lat = st["latency"]
+    cmp_d = st["comparability"]
+    usr = tp.get("user_decode_tok_s") or {}
+
+    card_w = min(76, max(46, width))
+    inner = card_w - 4  # "│ " + content + " │"
+
+    def _box_row(content: str) -> str:
+        clipped = ansi_truncate(content, inner)
+        pad = max(0, inner - ansi_visible_len(clipped))
+        return f"{st_c.dim('│')} {clipped}{' ' * pad} {st_c.dim('│')}"
+
+    title_txt = "tokbench"
+    top_fill = max(2, card_w - len(title_txt) - 5)
+    out: list[str] = [
+        st_c.dim("╭─ ") + st_c.wrap(title_txt, _BOLD, _WHITE) + st_c.dim(" " + "─" * top_fill + "╮")
+    ]
+
+    model_s = str(meta.get("model") or "")
+    label_s = str(meta.get("label") or "")
+    eng_s = str(meta.get("engine_detected") or "unknown").upper()
+    scen_s = str(cfg.get("scenario_name") or "")
+    mode_s = str(cfg.get("mode") or "")
+    stages = artifact.get("stages") or []
+
+    # Avoid duplicating "engine:model" when label is just the auto-generated default
+    auto_lbl = f"{str(meta.get('engine_detected') or '').lower()}:{model_s}"
+    if label_s and label_s.lower() != auto_lbl.lower() and label_s != model_s:
+        id_part = f"{st_c.bold(label_s)} {st_c.dim('(' + model_s + ')')}"
+    else:
+        id_part = st_c.bold(model_s or label_s)
+
+    if len(stages) > 1:
+        hdr = f"{id_part}  {st_c.dim('·')}  {st_c.wrap(scen_s, _CYAN)}  {st_c.dim('·')}  {st_c.wrap(eng_s, _BOLD, _BRIGHT_CYAN if eng_s == 'FLARE' else _GREEN)}"
+    else:
+        conc_tag = f"C={st['concurrency']}" if mode_s != "open-loop" else f"{cfg.get('rps') or st.get('target_rps')} rps"
+        win_s = f"{float(st.get('measure_seconds') or 0):.0f}s"
+        hdr = (
+            f"{id_part}  {st_c.dim('·')}  {st_c.wrap(scen_s, _CYAN)} ({conc_tag})  "
+            f"{st_c.dim('·')}  {st_c.wrap(eng_s, _BOLD, _BRIGHT_CYAN if eng_s == 'FLARE' else _GREEN)}  "
+            f"{st_c.dim('·')}  {st_c.dim(win_s)}"
+        )
+
+    out.append(_box_row(hdr))
+    out.append(_box_row(st_c.dim("─" * inner)))
+
+    if len(stages) > 1:
+        scorecard = artifact.get("suite_scorecard") or []
+        grade_by_stage = {sc["stage"]: sc.get("grade", "-") for sc in scorecard}
+        has_grades = bool(grade_by_stage)
+
+        if card_w >= 68:
+            if has_grades:
+                out.append(
+                    _box_row(
+                        st_c.dim(f"{'Stage':<15} {'Out/s':>7} {'Usr50':>6} {'TTFT50':>8} {'Stall%':>7} {'SLO%':>6} {'Grade':>7}")
+                    )
+                )
+            else:
+                out.append(
+                    _box_row(
+                        st_c.dim(f"{'Stage':<15} {'Out/s':>7} {'Usr50':>6} {'TTFT50':>8} {'TTFT99':>8} {'Stall%':>7} {'SLO%':>6}")
+                    )
+                )
+            for sg in stages:
+                stp, slat = sg["throughput"], sg["latency"]
+                sname = f"{sg['stage_name']:<15}"[:15]
+                sout = f"{_fmt_num(stp['in_window_output_tok_s']):>7}"
+                susr = f"{_fmt_num((stp.get('user_decode_tok_s') or {}).get('p50')):>6}"
+                st50 = st_c.grade_ms(slat["ttft_ms"]["p50"], warn=1000, bad=3000, width=8)
+                sstl = st_c.grade_pct_low_good(slat["stalls"].get("pct_decode_time_stalled_gt_250ms"), warn=5, bad=15, width=7)
+                sslo = st_c.grade_pct_high_good(stp.get("slo_goodput_pct"), good=85, warn=65, width=6)
+                if has_grades:
+                    g = grade_by_stage.get(sg["stage_name"], "-")
+                    g_col = _GREEN if g == "STRONG" else (_YELLOW if g == "OK" else (_RED if g == "WEAK" else _GRAY))
+                    g_txt = st_c.wrap(f"{g:>7}", _BOLD, g_col)
+                    out.append(_box_row(f"{st_c.bold(sname)} {st_c.wrap(sout, _BOLD, _GREEN)} {st_c.wrap(susr, _BRIGHT_CYAN)} {st50} {sstl} {sslo} {g_txt}"))
+                else:
+                    st99 = st_c.grade_ms(slat["ttft_ms"]["p99"], warn=2500, bad=6000, width=8)
+                    out.append(_box_row(f"{st_c.bold(sname)} {st_c.wrap(sout, _BOLD, _GREEN)} {st_c.wrap(susr, _BRIGHT_CYAN)} {st50} {st99} {sstl} {sslo}"))
+        else:
+            out.append(_box_row(st_c.dim(f"{'Stage':<14} {'Out/s':>7} {'TTFT50':>8} {'SLO%':>6}")))
+            for sg in stages:
+                stp, slat = sg["throughput"], sg["latency"]
+                sname = f"{sg['stage_name']:<14}"[:14]
+                sout = f"{_fmt_num(stp['in_window_output_tok_s']):>7}"
+                st50 = st_c.grade_ms(slat["ttft_ms"]["p50"], warn=1000, bad=3000, width=8)
+                sslo = st_c.grade_pct_high_good(stp.get("slo_goodput_pct"), good=85, warn=65, width=6)
+                out.append(_box_row(f"{st_c.bold(sname)} {st_c.wrap(sout, _BOLD, _GREEN)} {st50} {sslo}"))
+    else:
+        dec_s = f"{tp['in_window_output_tok_s']:,.1f} tok/s"
+        pf_s = f"{tp['in_window_prefill_tok_s']:,.0f} tok/s"
+        avg_tpot = lat.get("avg_tpot_ms")
+        if avg_tpot is None and (usr.get("p50") or 0) > 0:
+            avg_tpot = round(1000.0 / usr["p50"], 2)
+        bg = lat.get("burst_gap_ms") or {}
+        gap_p50 = bg.get("p50") if bg.get("count") else None
+        if gap_p50 is not None and avg_tpot is not None:
+            tpot_val = f"{avg_tpot:.1f}ms (gap {gap_p50:.1f}ms)"
+        elif avg_tpot is not None:
+            tpot_val = f"{avg_tpot:.1f} ms/tok"
+        else:
+            tpot_val = "-"
+
+        ok_n = cmp_d["completed_ok"]
+        err_n = cmp_d["errors"]
+        req_val = f"{st_c.wrap(str(ok_n), _GREEN)} ok · {st_c.wrap(str(err_n), _RED if err_n else _GREEN)} err"
+
+        if usr.get("p50") is not None:
+            u50_txt = f"{usr['p50']:.1f} tok/s"
+            u10_txt = f"{usr['p10']:.1f}" if usr.get("p10") is not None else "-"
+            usr_val = f"{st_c.wrap(u50_txt, _BOLD, _BRIGHT_CYAN)} {st_c.dim(f'(p10 {u10_txt})')}"
+        else:
+            usr_val = "-"
+
+        def _compact_ms(v: float | None, *, warn: float, bad: float) -> str:
+            if v is None:
+                return "-"
+            txt = f"{v:,.0f}ms" if v >= 100.0 else f"{v:.1f}ms"
+            col = _RED if v >= bad else (_YELLOW if v >= warn else _GREEN)
+            return st_c.wrap(txt, col)
+
+        ttft50 = _compact_ms(lat["ttft_ms"]["p50"], warn=1000, bad=3000)
+        ttft99 = _compact_ms(lat["ttft_ms"]["p99"], warn=2500, bad=6000)
+        ttft_val = f"{ttft50} {st_c.dim('p50')} · {ttft99} {st_c.dim('p99')}"
+
+        st_pct = lat["stalls"]["pct_decode_time_stalled_gt_250ms"]
+        st_col = _RED if st_pct >= 10 else (_YELLOW if st_pct >= 3 else _GREEN)
+        st250 = lat["stalls"]["gt_250ms"]
+        stall_val = f"{st_c.wrap(f'{st_pct:.1f}%', _BOLD, st_col)} {st_c.dim(f'(>250ms: {st250:,})')}"
+
+        slo_s = st_c.grade_pct_high_good(tp.get("slo_goodput_pct"), good=90.0, warn=70.0)
+        cache_pct = cmp_d.get("reported_cache_hit_pct")
+        if cache_pct is not None:
+            slo_val = f"{slo_s} {st_c.dim('· Cache')} {st_c.wrap(f'{cache_pct:.1f}%', _CYAN)}"
+        else:
+            slo_val = slo_s
+
+        if card_w >= 68:
+            left_w = 30
+
+            def _pair(lbl_l: str, val_l: str, lbl_r: str, val_r: str) -> str:
+                l_txt = f"{st_c.dim(f'{lbl_l:<8}')} {val_l}"
+                l_pad = max(1, left_w - ansi_visible_len(l_txt))
+                r_txt = f"{st_c.dim(f'{lbl_r:<8}')} {val_r}"
+                return f"{l_txt}{' ' * l_pad}{st_c.dim('│')}  {r_txt}"
+
+            out.append(_box_row(_pair("Decode", st_c.wrap(dec_s, _BOLD, _GREEN), "Per-User", usr_val)))
+            out.append(_box_row(_pair("Prefill", st_c.wrap(pf_s, _BOLD, _CYAN), "TTFT", ttft_val)))
+            out.append(_box_row(_pair("TPOT", st_c.bold(tpot_val), "Stalls", stall_val)))
+            out.append(_box_row(_pair("Requests", req_val, "SLO", slo_val)))
+        else:
+            out.append(_box_row(f"{st_c.dim('Decode  ')} {st_c.wrap(dec_s, _BOLD, _GREEN)}"))
+            out.append(_box_row(f"{st_c.dim('Prefill ')} {st_c.wrap(pf_s, _CYAN)}"))
+            out.append(_box_row(f"{st_c.dim('Per-User')} {usr_val}"))
+            out.append(_box_row(f"{st_c.dim('TTFT    ')} {ttft_val}"))
+            out.append(_box_row(f"{st_c.dim('TPOT    ')} {st_c.bold(tpot_val)}"))
+            out.append(_box_row(f"{st_c.dim('Stalls  ')} {stall_val}"))
+            out.append(_box_row(f"{st_c.dim('Requests')} {req_val}  {st_c.dim('SLO')} {slo_val}"))
+
+    out.append(st_c.dim("╰" + "─" * (card_w - 2) + "╯"))
+    return out
 
 
 def format_comparison(

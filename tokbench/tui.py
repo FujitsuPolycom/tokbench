@@ -708,11 +708,17 @@ class LiveMonitor:
 
         if len(lines) < max_lines:
             if is_narrow:
-                push(f" {_DIM}Chat=Q&A Code=agent Docs=prefill Long=gen │ {_GREEN}█{_GRAY}=ans {_MAGENTA}█{_GRAY}=think{_RESET}")
+                push(f" {_DIM}Chat=Q&A Code=agent Docs=fill Long=gen │ {_GREEN}█{_GRAY}=ans {_MAGENTA}█{_GRAY}=think{_RESET}")
+            elif w < 102:
+                push(
+                    f" {_DIM}{_BRIGHT_CYAN}Chat{_GRAY}=Q&A · {_MAGENTA}Code{_GRAY}=agent · "
+                    f"{_YELLOW}Docs{_GRAY}=fill · {_BLUE}Long{_GRAY}=gen · "
+                    f"{_GREEN}█{_GRAY}=ans {_MAGENTA}█{_GRAY}=think · {_YELLOW}FILL{_GRAY}/{_RED}STAL{_RESET}"
+                )
             else:
                 push(
-                    f" {_DIM}Legend: {_BRIGHT_CYAN}Chat{_GRAY}=quick Q&A · {_MAGENTA}Code{_GRAY}=multi-turn cache · "
-                    f"{_YELLOW}Docs{_GRAY}=heavy prefill · {_BLUE}Long{_GRAY}=long output · "
+                    f" {_DIM}Legend: {_BRIGHT_CYAN}Chat{_GRAY}=Q&A · {_MAGENTA}Code{_GRAY}=agent · "
+                    f"{_YELLOW}Docs{_GRAY}=prefill · {_BLUE}Long{_GRAY}=gen · "
                     f"{_GREEN}█{_GRAY}=ans {_MAGENTA}█{_GRAY}=think · {_YELLOW}FILL{_GRAY}=prefill {_RED}STAL{_GRAY}=>250ms{_RESET}"
                 )
 

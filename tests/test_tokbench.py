@@ -468,6 +468,7 @@ class TestTokbench(unittest.TestCase):
         self.assertIn("Code", plain)
         self.assertIn("Docs", plain)
         self.assertIn("Long", plain)
+        self.assertIn("FILL=prefill STAL=>250ms", plain)
 
         # Verify checkpoints render cleanly in the TUI
         mon.record_checkpoint({
