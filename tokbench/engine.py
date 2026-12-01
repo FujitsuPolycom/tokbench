@@ -811,16 +811,30 @@ def aggregate_stage(
 
         if rec.first_token_perf is not None:
             ft_rel = rec.first_token_perf - window_start_perf
+            ptok = rec.prompt_tokens if rec.prompt_tokens is not None else rec.target_prompt_tokens
             if 0.0 <= ft_rel < measure_s:
-                ptok = rec.prompt_tokens if rec.prompt_tokens is not None else rec.target_prompt_tokens
                 in_window_prefill_tokens += ptok
                 if rec.cached_tokens is not None:
                     any_cached_reported = True
                     in_window_cached_tokens += rec.cached_tokens
                 b = min(total_buckets - 1, int(ft_rel))
-                ts_prefill_tok[b] += ptok
                 if rec.ttft_ms is not None and not rec.is_cooldown:
                     ts_ttft_ms[b].append(rec.ttft_ms)
+            # Prorate 1s prefill timeline smoothly across [sent_perf, first_token_perf] overlap
+            s_rel_pf = rec.sent_perf - window_start_perf
+            if ptok > 0 and ft_rel > 0.0 and s_rel_pf < measure_s:
+                pf_span = rec.first_token_perf - rec.sent_perf
+                if pf_span <= 1.0:
+                    if 0.0 <= ft_rel < measure_s:
+                        ts_prefill_tok[min(total_buckets - 1, int(ft_rel))] += ptok
+                else:
+                    pf_rate = ptok / pf_span
+                    pb0 = max(0, int(math.floor(max(0.0, s_rel_pf))))
+                    pb1 = min(total_buckets - 1, int(math.floor(min(measure_s - 1e-6, ft_rel))))
+                    for pb in range(pb0, pb1 + 1):
+                        ov = max(0.0, min(float(pb + 1), ft_rel) - max(float(pb), s_rel_pf))
+                        if ov > 0.0:
+                            ts_prefill_tok[pb] += pf_rate * ov
 
         prev_t: float | None = None
         for ev in rec.events:
@@ -1405,7 +1419,7 @@ def _run_closed_loop_stage(
                     factory.record_assistant_reply(lane_id, rec.assistant_content, rec.assistant_reasoning)
 
             if monitor:
-                monitor.observe_prompt_tokens(rec.prompt_tokens, req.target_prompt_tokens)
+                monitor.observe_prompt_tokens(rec.prompt_tokens, req.target_prompt_tokens, rec.cached_tokens)
                 monitor.on_request_end(lane_id, rec.status)
             if not is_cooldown:
                 cp_tracker.on_request_end(rec.status)
@@ -1631,7 +1645,7 @@ def _run_open_loop_stage(
             rec_status = rec.status
             scale_est.observe(rec)
             if monitor:
-                monitor.observe_prompt_tokens(rec.prompt_tokens, req.target_prompt_tokens)
+                monitor.observe_prompt_tokens(rec.prompt_tokens, req.target_prompt_tokens, rec.cached_tokens)
             if need_echo and rec.status == "ok":
                 with factory_lock:
                     factory.record_assistant_reply(virt_lane, rec.assistant_content, rec.assistant_reasoning)

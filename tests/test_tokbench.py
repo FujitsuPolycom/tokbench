@@ -1248,6 +1248,41 @@ class TestTokbench(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
 
+    def test_live_prefill_smoothing_and_flare_telemetry_prefill(self) -> None:
+        from tokbench.tui import LiveMonitor
+
+        # 1. Generic engine: 150K prompt taking 30s spreads smoothly at ~5,000 tok/s (not 150K lump-sum!)
+        mon = LiveMonitor(title="vLLM", model="m", scenario_name="long-context-mixed", mode="closed-loop", concurrency=4)
+        mon.set_phase("measure", 10.0, 90.0)
+        mon.on_request_start(0, "heavy_prefill", 128, 0, target_prompt_tokens=150000)
+        mon.lanes[0].sent_perf = time.perf_counter() - 30.0
+        mon.on_token(0, 1, False)
+        frame = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", mon.render_frame(width=110, height=26))
+        pf_line = next(l for l in frame.splitlines() if "Prefill/s" in l)
+        # Peak/live must stay near ~5,000 tok/s, nowhere near 150,000!
+        self.assertLess(mon._peak_prefill_tok_s, 10000.0)
+        self.assertGreater(mon._peak_prefill_tok_s, 3000.0)
+        self.assertIn("Prefill/s", pf_line)
+
+        # Uncached fraction calibration reduces estimate when server reports prefix cache hits
+        mon.observe_prompt_tokens(20000, 20000, cached_tokens=16000)
+        self.assertAlmostEqual(mon._uncached_frac, 0.2, places=2)
+
+        # 2. Flare Helios: uses real 1-second GPU prefill_tokens telemetry deltas directly
+        mon_f = LiveMonitor(title="Flare", model="m", scenario_name="soak-5m", mode="closed-loop", concurrency=4)
+        mon_f.on_telemetry("flare", {"prefill_tokens": 100_000, "active": 4, "pending": 0, "total_pages": 1000, "free_pages": 500})
+        mon_f.set_phase("measure", 0.0, 60.0)
+        mon_f._flare_pf_last_t -= 1.0
+        mon_f._flare_pf_measure_start_t -= 1.0
+        mon_f.on_telemetry("flare", {"prefill_tokens": 124_000, "active": 4, "pending": 0, "total_pages": 1000, "free_pages": 480})
+        # Even if a huge cached prompt finishes in 0.1s, Flare live prefill stays on real GPU delta (~24,000 tok/s)!
+        mon_f.on_request_start(0, "agentic_multiturn", 128, 1, target_prompt_tokens=200000)
+        mon_f.on_token(0, 1, False)
+        frame_f = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", mon_f.render_frame(width=110, height=26))
+        pf_line_f = next(l for l in frame_f.splitlines() if "Prefill/s" in l)
+        self.assertLess(mon_f._peak_prefill_tok_s, 35000.0)
+        self.assertIn("24,", pf_line_f)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -186,8 +186,18 @@ class LiveMonitor:
         # Rolling per-second decode & prefill token buckets (float for coalesced scaling)
         self._sec_tokens: dict[int, float] = {}
         self._sec_prefill: dict[int, float] = {}
+        self._sec_flare_prefill: dict[int, float] = {}
+        self._flare_pf_active: bool = False
+        self._flare_pf_last_toks: int | None = None
+        self._flare_pf_last_t: float = 0.0
+        self._flare_pf_measure_start_toks: int | None = None
+        self._flare_pf_measure_start_t: float = 0.0
+        self._flare_pf_measure_end_toks: int | None = None
+        self._flare_pf_measure_end_t: float = 0.0
         self._prompt_scale: float = 1.0
         self._prompt_scale_samples: int = 0
+        self._uncached_frac: float = 1.0
+        self._uncached_frac_samples: int = 0
         self._peak_decode_tok_s: float = 0.0
         self._peak_prefill_tok_s: float = 0.0
         self._recent_ttft_ms: collections.deque[float] = collections.deque(maxlen=120)
@@ -234,6 +244,9 @@ class LiveMonitor:
             self._peak_prefill_tok_s = 0.0
             self._sec_tokens.clear()
             self._sec_prefill.clear()
+            self._sec_flare_prefill.clear()
+            self._flare_pf_measure_start_toks = None
+            self._flare_pf_measure_end_toks = None
             self.checkpoints.clear()
 
     def set_lane_classes(self, class_names: list[str]) -> None:
@@ -252,6 +265,10 @@ class LiveMonitor:
                 self._measure_end_perf = None
                 self._measure_tokens = 0.0
                 self._measure_prefill_tokens = 0.0
+                self._flare_pf_measure_start_toks = self._flare_pf_last_toks
+                self._flare_pf_measure_start_t = self._flare_pf_last_t if self._flare_pf_last_toks is not None else now
+                self._flare_pf_measure_end_toks = None
+                self._flare_pf_measure_end_t = 0.0
                 self._peak_decode_tok_s = 0.0
                 self._peak_prefill_tok_s = 0.0
                 self._recent_ttft_ms.clear()
@@ -260,6 +277,9 @@ class LiveMonitor:
                 self.stalls_1000_total = 0
             elif was_measure and not is_measure and self._measure_end_perf is None:
                 self._measure_end_perf = now
+                if self._flare_pf_last_toks is not None:
+                    self._flare_pf_measure_end_toks = self._flare_pf_last_toks
+                    self._flare_pf_measure_end_t = self._flare_pf_last_t
             self.phase = phase
             self.phase_elapsed = max(0.0, elapsed)
             self.phase_total = max(0.001, total)
@@ -288,7 +308,12 @@ class LiveMonitor:
             lane.is_reasoning = False
             self.inflight += 1
 
-    def observe_prompt_tokens(self, actual_prompt_tokens: int | None, target_prompt_tokens: int) -> None:
+    def observe_prompt_tokens(
+        self,
+        actual_prompt_tokens: int | None,
+        target_prompt_tokens: int,
+        cached_tokens: int | None = None,
+    ) -> None:
         if not actual_prompt_tokens or target_prompt_tokens <= 0:
             return
         ratio = max(0.3, min(3.0, actual_prompt_tokens / float(target_prompt_tokens)))
@@ -299,6 +324,14 @@ class LiveMonitor:
                 alpha = 0.25 if self._prompt_scale_samples < 12 else 0.12
                 self._prompt_scale = (1.0 - alpha) * self._prompt_scale + alpha * ratio
             self._prompt_scale_samples += 1
+            if cached_tokens is not None and actual_prompt_tokens > 0:
+                uncached_f = max(0.0, min(1.0, (actual_prompt_tokens - max(0, cached_tokens)) / float(actual_prompt_tokens)))
+                if self._uncached_frac_samples == 0:
+                    self._uncached_frac = uncached_f
+                else:
+                    a_u = 0.25 if self._uncached_frac_samples < 12 else 0.15
+                    self._uncached_frac = (1.0 - a_u) * self._uncached_frac + a_u * uncached_f
+                self._uncached_frac_samples += 1
 
     def on_token(self, lane_id: int, count: float, is_reasoning: bool) -> None:
         now = time.perf_counter()
@@ -313,10 +346,17 @@ class LiveMonitor:
                 if lane.sent_perf > 0:
                     self._recent_ttft_ms.append((now - lane.sent_perf) * 1000.0)
                 if lane.target_prompt_tokens > 0:
-                    est_pf = lane.target_prompt_tokens * self._prompt_scale
-                    self._sec_prefill[sec] = self._sec_prefill.get(sec, 0.0) + est_pf
+                    est_pf = lane.target_prompt_tokens * self._prompt_scale * self._uncached_frac
+                    t0 = lane.sent_perf if lane.sent_perf > 0 else now
+                    t0 = max(t0, now - 90.0)
+                    _add_prorated_to_buckets(self._sec_prefill, t0, now, est_pf)
                     if self._measure_start_perf is not None and self.phase.endswith("measure"):
-                        self._measure_prefill_tokens += est_pf
+                        span = now - t0
+                        if span > 0.001:
+                            in_win_ov = max(0.0, now - max(t0, self._measure_start_perf))
+                            self._measure_prefill_tokens += est_pf * (in_win_ov / span)
+                        else:
+                            self._measure_prefill_tokens += est_pf
             elif lane.last_tok_perf is not None:
                 gap_ms = (now - lane.last_tok_perf) * 1000.0
                 if gap_ms >= 1.0:
@@ -364,6 +404,22 @@ class LiveMonitor:
                 self.telemetry_prev_t = self.telemetry_curr_t
             self.telemetry_curr = snap
             self.telemetry_curr_t = now
+            if engine == "flare" and snap.get("prefill_tokens") is not None:
+                cur_pf = int(snap.get("prefill_tokens") or 0)
+                self._flare_pf_active = True
+                if self._flare_pf_last_toks is not None and now > self._flare_pf_last_t:
+                    d_pf = max(0, cur_pf - self._flare_pf_last_toks)
+                    _add_prorated_to_buckets(self._sec_flare_prefill, self._flare_pf_last_t, now, float(d_pf))
+                    cutoff = int(now) - 90
+                    if len(self._sec_flare_prefill) > 100:
+                        for old_k in [k for k in self._sec_flare_prefill if k < cutoff]:
+                            del self._sec_flare_prefill[old_k]
+                self._flare_pf_last_toks = cur_pf
+                self._flare_pf_last_t = now
+                if self._measure_start_perf is not None and self.phase.endswith("measure"):
+                    if self._flare_pf_measure_start_toks is None:
+                        self._flare_pf_measure_start_toks = cur_pf
+                        self._flare_pf_measure_start_t = now
 
     def record_checkpoint(self, checkpoint: dict[str, Any]) -> None:
         with self._lock:
@@ -502,9 +558,10 @@ class LiveMonitor:
                 self._peak_decode_tok_s = tok_3s
             peak_dec = self._peak_decode_tok_s
 
-            pf_3s = sum(self._sec_prefill.get(cur_sec - k, 0.0) for k in (1, 2, 3)) / 3.0
+            pf_buckets = self._sec_flare_prefill if self._flare_pf_active else self._sec_prefill
+            pf_3s = sum(pf_buckets.get(cur_sec - k, 0.0) for k in (1, 2, 3)) / 3.0
             if pf_3s == 0.0:
-                pf_3s = float(self._sec_prefill.get(cur_sec, 0.0))
+                pf_3s = float(pf_buckets.get(cur_sec, 0.0))
             if pf_3s > self._peak_prefill_tok_s:
                 self._peak_prefill_tok_s = pf_3s
             peak_pf = self._peak_prefill_tok_s
@@ -515,11 +572,28 @@ class LiveMonitor:
                 end_t = self._measure_end_perf if self._measure_end_perf is not None else now
                 dt = max(0.2, end_t - self._measure_start_perf)
                 win_tok_s = self._measure_tokens / dt
-                win_pf_s = self._measure_prefill_tokens / dt
+                if self._flare_pf_active and self._flare_pf_measure_start_toks is not None:
+                    pf_end_toks = (
+                        self._flare_pf_measure_end_toks
+                        if self._flare_pf_measure_end_toks is not None
+                        else self._flare_pf_last_toks
+                    )
+                    pf_end_t = (
+                        self._flare_pf_measure_end_t
+                        if self._flare_pf_measure_end_toks is not None
+                        else self._flare_pf_last_t
+                    )
+                    if pf_end_toks is not None and pf_end_t > self._flare_pf_measure_start_t:
+                        pf_dt = max(0.2, pf_end_t - self._flare_pf_measure_start_t)
+                        win_pf_s = max(0, pf_end_toks - self._flare_pf_measure_start_toks) / pf_dt
+                    else:
+                        win_pf_s = 0.0
+                else:
+                    win_pf_s = self._measure_prefill_tokens / dt
 
             spark_len = 12 if is_narrow else (20 if is_medium else 30)
             spark_vals = [self._sec_tokens.get(cur_sec - k, 0.0) for k in range(spark_len, 0, -1)]
-            pf_spark_vals = [self._sec_prefill.get(cur_sec - k, 0.0) for k in range(spark_len, 0, -1)]
+            pf_spark_vals = [pf_buckets.get(cur_sec - k, 0.0) for k in range(spark_len, 0, -1)]
             ttfts = list(self._recent_ttft_ms)
             itls = list(self._recent_itl_ms)
             lanes_copy = [dataclasses.replace(self.lanes[i]) for i in sorted(self.lanes)[: self.concurrency]]
@@ -870,6 +944,24 @@ class LiveMonitor:
                 )
 
         return "\n".join(lines[:max_lines])
+
+
+def _add_prorated_to_buckets(buckets: dict[int, float], t0: float, t1: float, tokens: float) -> None:
+    """Spread `tokens` uniformly across every 1-second bucket overlapping [t0, t1]."""
+    if tokens <= 0.0:
+        return
+    span = t1 - t0
+    if span <= 1.0:
+        sec = int(t1)
+        buckets[sec] = buckets.get(sec, 0.0) + tokens
+        return
+    rate = tokens / span
+    b0 = int(math.floor(t0))
+    b1 = int(math.floor(t1))
+    for b in range(b0, b1 + 1):
+        ov = min(float(b + 1), t1) - max(float(b), t0)
+        if ov > 0.0:
+            buckets[b] = buckets.get(b, 0.0) + rate * ov
 
 
 def _make_sparkline(values: list[float]) -> str:
