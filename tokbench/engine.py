@@ -35,6 +35,90 @@ SLO_TTFT_MS_BY_CLASS: dict[str, float] = {
 SLO_DEFAULT_TTFT_MS = 2500.0
 SLO_MIN_USER_TOK_S = 15.0
 
+_SLO_CLASS_TAGS: dict[str, str] = {
+    "interactive": "Chat",
+    "agentic_multiturn": "Code",
+    "heavy_prefill": "Docs",
+    "long_decode": "Long",
+}
+
+
+def _fmt_slo_ms(ms: float) -> str:
+    val = float(ms)
+    if val >= 1000.0:
+        sec = val / 1000.0
+        if abs(sec - round(sec)) < 1e-6:
+            return f"{int(round(sec))}s"
+        return f"{round(sec, 2):g}s"
+    if abs(val - round(val)) < 1e-6:
+        return f"{int(round(val))}ms"
+    return f"{round(val, 1):g}ms"
+
+
+def build_slo_policy(scenario: dict[str, Any]) -> dict[str, Any]:
+    """Build active SLO thresholds and human-readable summary for a scenario or stage."""
+    effective_map: dict[str, float] = {k: float(v) for k, v in SLO_TTFT_MS_BY_CLASS.items()}
+    active_order: list[str] = []
+
+    def _ingest_classes(cls_list: Any, *, record_active: bool = True) -> None:
+        if not isinstance(cls_list, list):
+            return
+        for cls_spec in cls_list:
+            if not isinstance(cls_spec, dict):
+                continue
+            cname = cls_spec.get("name")
+            if not cname or not isinstance(cname, str):
+                continue
+            if record_active and cname not in active_order:
+                active_order.append(cname)
+            override = cls_spec.get("slo_ttft_ms")
+            if override is not None:
+                effective_map[cname] = float(override)
+
+    is_suite = scenario.get("mode") == "suite" and isinstance(scenario.get("suite_stages"), list)
+    if is_suite:
+        _ingest_classes(scenario.get("classes"), record_active=False)
+        for st in scenario["suite_stages"]:
+            if isinstance(st, dict):
+                _ingest_classes(st.get("classes"), record_active=True)
+        if not active_order:
+            _ingest_classes(scenario.get("classes"), record_active=True)
+    else:
+        _ingest_classes(scenario.get("classes"), record_active=True)
+
+    active_map: dict[str, float] = {
+        cname: effective_map.get(cname, float(SLO_DEFAULT_TTFT_MS))
+        for cname in active_order
+    }
+
+    min_usr_s = (
+        f"{int(round(SLO_MIN_USER_TOK_S))}"
+        if abs(SLO_MIN_USER_TOK_S - round(SLO_MIN_USER_TOK_S)) < 1e-6
+        else f"{SLO_MIN_USER_TOK_S:g}"
+    )
+    if active_map:
+        by_threshold: dict[float, list[str]] = {}
+        for cname, thresh in active_map.items():
+            tag = _SLO_CLASS_TAGS.get(cname, cname)
+            tags = by_threshold.setdefault(thresh, [])
+            if tag not in tags:
+                tags.append(tag)
+        ttft_parts = [
+            f"{_fmt_slo_ms(thresh)}({','.join(tags)})"
+            for thresh, tags in sorted(by_threshold.items(), key=lambda kv: kv[0])
+        ]
+        summary_str = f"usr>={min_usr_s}/s, TTFT<={'/'.join(ttft_parts)}"
+    else:
+        summary_str = f"usr>={min_usr_s}/s, TTFT<={_fmt_slo_ms(SLO_DEFAULT_TTFT_MS)}"
+
+    return {
+        "min_user_tok_s": SLO_MIN_USER_TOK_S,
+        "default_ttft_ms": SLO_DEFAULT_TTFT_MS,
+        "ttft_ms_by_class": effective_map,
+        "active_classes_ttft_ms": active_map,
+        "summary": summary_str,
+    }
+
 
 def percentile(values: list[float], p: float) -> float | None:
     if not values:
@@ -63,10 +147,11 @@ def summarize_dist(values: list[float]) -> dict[str, Any]:
     }
 
 
-def _passes_slo(rec: RequestRecord) -> bool:
+def _passes_slo(rec: RequestRecord, ttft_ms_by_class: dict[str, float] | None = None) -> bool:
     if rec.status != "ok" or rec.ttft_ms is None:
         return False
-    ttft_budget = SLO_TTFT_MS_BY_CLASS.get(rec.traffic_class, SLO_DEFAULT_TTFT_MS)
+    ttft_map = ttft_ms_by_class if ttft_ms_by_class is not None else SLO_TTFT_MS_BY_CLASS
+    ttft_budget = ttft_map.get(rec.traffic_class, SLO_DEFAULT_TTFT_MS)
     if rec.ttft_ms > ttft_budget:
         return False
     if rec.effective_completion_tokens > 1:
@@ -84,6 +169,7 @@ def build_client_diagnostics(
     user_tok_s: dict[str, Any],
     slo_goodput_pct: float | None,
     open_loop_info: dict[str, Any] | None = None,
+    window_seconds: float = 0.0,
 ) -> list[dict[str, str]]:
     """Engine-agnostic bottleneck findings derived purely from client SSE observations."""
     findings: list[dict[str, str]] = []
@@ -163,6 +249,50 @@ def build_client_diagnostics(
                 "Verify matching avg output tokens when comparing across engines."
             ),
         })
+
+    drift = comparability.get("half_window_drift")
+    if isinstance(drift, dict):
+        tp_shift = drift.get("throughput_shift_pct")
+        ple_shift = drift.get("ple_wait_shift_pp")
+        completed_ok_n = int(comparability.get("completed_ok", 0) or 0)
+        tp_triggered = (
+            window_seconds >= 20.0
+            and completed_ok_n >= 10
+            and tp_shift is not None
+            and abs(tp_shift) >= 12.0
+        )
+        ple_triggered = ple_shift is not None and abs(ple_shift) >= 1.5
+        if tp_triggered or ple_triggered:
+            sev = (
+                "medium"
+                if (
+                    (ple_shift is not None and abs(ple_shift) >= 2.0)
+                    or (tp_triggered and tp_shift is not None and abs(tp_shift) >= 18.0)
+                )
+                else "info"
+            )
+            parts: list[str] = []
+            first_tp = drift.get("first_half_output_tok_s")
+            second_tp = drift.get("second_half_output_tok_s")
+            if first_tp is not None and second_tp is not None and tp_shift is not None:
+                parts.append(
+                    f"output {first_tp:.1f} -> {second_tp:.1f} tok/s ({tp_shift:+.1f}%)"
+                )
+            first_ple_v = drift.get("first_half_ple_wait_pct")
+            second_ple_v = drift.get("second_half_ple_wait_pct")
+            if first_ple_v is not None and second_ple_v is not None and ple_shift is not None:
+                parts.append(
+                    f"PLE wait {first_ple_v:.2f}% -> {second_ple_v:.2f}% ({ple_shift:+.2f}pp)"
+                )
+            detail = "; ".join(parts) if parts else "1st-half vs 2nd-half metric shift"
+            findings.append({
+                "severity": sev,
+                "area": "cold_cache_drift",
+                "message": (
+                    f"Half-window drift detected (1st half -> 2nd half): {detail}. "
+                    "Likely cold-cache warming or non-stationary load; run with --discard-first --repeats 2 for warm-to-warm A/B runs."
+                ),
+            })
 
     if not findings:
         slo_txt = f"{slo_goodput_pct:.1f}%" if slo_goodput_pct is not None else "n/a"
@@ -510,6 +640,8 @@ def compute_workload_fingerprint(
         "warmup_seconds": round(warmup_seconds, 2),
         "duration_seconds": round(duration_seconds, 2),
     }
+    if scenario.get("rps_stages") is not None:
+        canonical["rps_stages"] = scenario.get("rps_stages")
     raw = json.dumps(canonical, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(raw).hexdigest()[:16]
 
@@ -541,12 +673,17 @@ def aggregate_stage(
     telemetry_summary: dict[str, Any],
     checkpoint_seconds: float = 0.0,
     open_loop_info: dict[str, Any] | None = None,
+    slo_policy: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Compute unbiased steady-state metrics, per-class stats, stalls, and 1s time-series."""
     measure_s = max(0.001, window_end_perf - window_start_perf)
+    half_s = measure_s / 2.0
+    mid_perf = window_start_perf + half_s
     total_buckets = max(1, int(math.ceil(measure_s)))
 
     in_window_output_tokens = 0.0
+    first_half_output_tokens = 0.0
+    second_half_output_tokens = 0.0
     in_window_prefill_tokens = 0
     in_window_cached_tokens = 0
     any_cached_reported = False
@@ -623,6 +760,10 @@ def aggregate_stage(
             if 0.0 <= t_rel < measure_s:
                 w_tok = ev.raw_token_count * tok_scale
                 in_window_output_tokens += w_tok
+                if ev.t_perf < mid_perf:
+                    first_half_output_tokens += w_tok
+                else:
+                    second_half_output_tokens += w_tok
                 in_window_events += 1
                 b = min(total_buckets - 1, int(t_rel))
                 ts_out_tok[b] += w_tok
@@ -672,9 +813,22 @@ def aggregate_stage(
     user_speeds = [r.user_decode_tok_s for r in completed_ok if r.user_decode_tok_s is not None]
     tpots = [r.tpot_ms for r in completed_ok if r.tpot_ms is not None]
 
+    # Per-class names & effective SLO policy
+    class_names = sorted({r.traffic_class for r in records if not r.is_cooldown})
+    stage_slo_policy = (
+        slo_policy
+        if slo_policy is not None
+        else build_slo_policy({"classes": [{"name": cname} for cname in class_names]})
+    )
+    slo_ttft_map = stage_slo_policy.get("ttft_ms_by_class")
+
     # SLO Goodput denominator includes errors and drain-cancellations!
     slo_denom = len(dispatched_in_window) if dispatched_in_window else len(completed_ok)
-    slo_pass = sum(1 for r in dispatched_in_window if _passes_slo(r)) if dispatched_in_window else sum(1 for r in completed_ok if _passes_slo(r))
+    slo_pass = (
+        sum(1 for r in dispatched_in_window if _passes_slo(r, slo_ttft_map))
+        if dispatched_in_window
+        else sum(1 for r in completed_ok if _passes_slo(r, slo_ttft_map))
+    )
     slo_goodput_pct = round(slo_pass / slo_denom * 100.0, 1) if slo_denom > 0 else None
 
     prompt_toks = [r.prompt_tokens for r in completed_ok if r.prompt_tokens is not None]
@@ -690,7 +844,6 @@ def aggregate_stage(
         prompt_source_counts[psrc] = prompt_source_counts.get(psrc, 0) + 1
 
     # Per-class summary
-    class_names = sorted({r.traffic_class for r in records if not r.is_cooldown})
     by_class: dict[str, Any] = {}
     for cname in class_names:
         c_disp = [r for r in dispatched_in_window if r.traffic_class == cname]
@@ -701,7 +854,7 @@ def aggregate_stage(
         c_usr = [r.user_decode_tok_s for r in c_ok if r.user_decode_tok_s is not None]
         c_tpot = [r.tpot_ms for r in c_ok if r.tpot_ms is not None]
         c_denom = len(c_disp) if c_disp else len(c_ok)
-        c_slo = sum(1 for r in (c_disp if c_disp else c_ok) if _passes_slo(r))
+        c_slo = sum(1 for r in (c_disp if c_disp else c_ok) if _passes_slo(r, slo_ttft_map))
         c_ptok = [r.prompt_tokens for r in c_ok if r.prompt_tokens is not None]
         c_otok = [r.effective_completion_tokens for r in c_ok]
         c_cached = [r.cached_tokens for r in c_ok if r.cached_tokens is not None]
@@ -793,6 +946,55 @@ def aggregate_stage(
             else 0.0
         ),
     }
+    # Half-window cold-cache / non-stationarity drift check
+    first_tok_s = first_half_output_tokens / half_s
+    second_tok_s = second_half_output_tokens / half_s
+    throughput_shift_pct = (
+        round((second_tok_s - first_tok_s) / first_tok_s * 100.0, 1)
+        if first_tok_s > 0.0
+        else None
+    )
+    first_ple: float | None = None
+    second_ple: float | None = None
+    ple_shift_pp: float | None = None
+    if (telemetry_summary or {}).get("engine_detected") == "flare":
+        raw_samples = (telemetry_summary or {}).get("samples") or []
+        in_win_samples = sorted(
+            (
+                s for s in raw_samples
+                if isinstance(s, dict)
+                and isinstance(s.get("data"), dict)
+                and 0.0 <= float(s.get("t_s", -1.0)) <= measure_s
+            ),
+            key=lambda s: float(s["t_s"]),
+        )
+        first_half_s = [s for s in in_win_samples if float(s["t_s"]) <= half_s]
+        second_half_s = [s for s in in_win_samples if float(s["t_s"]) >= half_s]
+        if len(first_half_s) >= 2 and len(second_half_s) >= 2:
+            s_start = first_half_s[0]["data"]
+            s_mid_1 = first_half_s[-1]["data"]
+            s_mid_2 = second_half_s[0]["data"]
+            s_end = second_half_s[-1]["data"]
+            d_gpu_1 = max(0, int(s_mid_1.get("replay_gpu_ns", 0)) - int(s_start.get("replay_gpu_ns", 0)))
+            d_ple_1 = max(0, int(s_mid_1.get("replay_readiness_wait_ns", 0)) - int(s_start.get("replay_readiness_wait_ns", 0)))
+            d_gpu_2 = max(0, int(s_end.get("replay_gpu_ns", 0)) - int(s_mid_2.get("replay_gpu_ns", 0)))
+            d_ple_2 = max(0, int(s_end.get("replay_readiness_wait_ns", 0)) - int(s_mid_2.get("replay_readiness_wait_ns", 0)))
+            if d_gpu_1 > 0:
+                first_ple = d_ple_1 / d_gpu_1 * 100.0
+            if d_gpu_2 > 0:
+                second_ple = d_ple_2 / d_gpu_2 * 100.0
+            if first_ple is not None and second_ple is not None:
+                ple_shift_pp = round(second_ple - first_ple, 2)
+
+    half_window_drift = {
+        "first_half_output_tok_s": round(first_tok_s, 1),
+        "second_half_output_tok_s": round(second_tok_s, 1),
+        "throughput_shift_pct": throughput_shift_pct,
+        "first_half_ple_wait_pct": round(first_ple, 2) if first_ple is not None else None,
+        "second_half_ple_wait_pct": round(second_ple, 2) if second_ple is not None else None,
+        "ple_wait_shift_pp": ple_shift_pp,
+    }
+
     comparability_dict = {
         "dispatched_in_window": total_dispatched,
         "completed_ok": len(completed_ok),
@@ -811,6 +1013,7 @@ def aggregate_stage(
         "token_count_sources": usage_source_counts,
         "prompt_token_sources": prompt_source_counts,
         "sample_errors": [r.error_message for r in errors[:5] if r.error_message],
+        "half_window_drift": half_window_drift,
     }
     client_diags = build_client_diagnostics(
         by_class=by_class,
@@ -819,6 +1022,7 @@ def aggregate_stage(
         user_tok_s=user_tok_dist,
         slo_goodput_pct=slo_goodput_pct,
         open_loop_info=open_loop_info,
+        window_seconds=measure_s,
     )
 
     out: dict[str, Any] = {
@@ -826,6 +1030,7 @@ def aggregate_stage(
         "warmup_seconds": round(warmup_seconds, 2),
         "measure_seconds": round(measure_s, 2),
         "checkpoint_seconds": round(checkpoint_seconds, 2) if checkpoint_seconds > 0 else None,
+        "slo_policy": stage_slo_policy,
         "throughput": {
             "in_window_output_tok_s": round(output_tok_s, 2),
             "in_window_prefill_tok_s": round(prefill_tok_s, 2),
@@ -1194,6 +1399,7 @@ def _run_closed_loop_stage(
         concurrency=concurrency,
         telemetry_summary=tel_summary,
         checkpoint_seconds=checkpoint_seconds,
+        slo_policy=build_slo_policy(scenario),
     )
 
 
@@ -1214,6 +1420,7 @@ def _run_open_loop_stage(
     echo_assistant: bool = False,
     progress_cb: Any = None,
     monitor: LiveMonitor | None = None,
+    stage_prefix: str = "",
     checkpoint_seconds: float = 0.0,
     checkpoint_cb: Any = None,
 ) -> dict[str, Any]:
@@ -1255,7 +1462,7 @@ def _run_open_loop_stage(
     detected_engine = telemetry.probe()
     if monitor:
         monitor.set_engine(detected_engine)
-        monitor.set_stage(f"open@{rps:.1f}rps", max_inflight)
+        monitor.set_stage(stage_prefix.strip() or f"open@{rps:.1f}rps", max_inflight)
 
     stage_start_perf = time.perf_counter()
     window_start_perf = stage_start_perf + warmup_seconds
@@ -1332,10 +1539,11 @@ def _run_open_loop_stage(
             sem.release()
 
     def _emit_phase(phase: str, elapsed: float, total: float) -> None:
+        label_p = f"{stage_prefix}{phase}" if stage_prefix else phase
         if monitor:
-            monitor.set_phase(phase, elapsed, total)
+            monitor.set_phase(label_p, elapsed, total)
         if progress_cb:
-            progress_cb(phase, elapsed, total, inflight_counter[0], len(records))
+            progress_cb(label_p, elapsed, total, inflight_counter[0], len(records))
 
     pool = concurrent.futures.ThreadPoolExecutor(max_workers=max_inflight)
     futures: list[concurrent.futures.Future[Any]] = []
@@ -1447,12 +1655,49 @@ def _run_open_loop_stage(
         telemetry_summary=tel_summary,
         checkpoint_seconds=checkpoint_seconds,
         open_loop_info=open_info,
+        slo_policy=build_slo_policy(scenario),
     )
     stage["target_rps"] = rps
     return stage
 
 
-def run_benchmark(
+_TRIAL_SUMMARY_METRICS: tuple[str, ...] = (
+    "output_tok_s",
+    "prefill_tok_s",
+    "user_p50_tok_s",
+    "ttft_p50_ms",
+    "ttft_p99_ms",
+    "stalled_pct",
+    "slo_goodput_pct",
+    "ple_wait_pct",
+    "errors",
+)
+
+
+def _summarize_trial(artifact: dict[str, Any], *, trial_index: int | None = None) -> dict[str, Any]:
+    primary = artifact["primary"]
+    tp = primary.get("throughput") or {}
+    lat = primary.get("latency") or {}
+    cmp_d = primary.get("comparability") or {}
+    tel_sum = (primary.get("telemetry") or {}).get("summary") or {}
+    row: dict[str, Any] = {}
+    if trial_index is not None:
+        row["trial"] = trial_index
+    row.update({
+        "output_tok_s": tp.get("in_window_output_tok_s"),
+        "prefill_tok_s": tp.get("in_window_prefill_tok_s"),
+        "user_p50_tok_s": (tp.get("user_decode_tok_s") or {}).get("p50"),
+        "ttft_p50_ms": (lat.get("ttft_ms") or {}).get("p50"),
+        "ttft_p99_ms": (lat.get("ttft_ms") or {}).get("p99"),
+        "stalled_pct": (lat.get("stalls") or {}).get("pct_decode_time_stalled_gt_250ms"),
+        "slo_goodput_pct": tp.get("slo_goodput_pct"),
+        "ple_wait_pct": tel_sum.get("ple_readiness_wait_pct_of_gpu"),
+        "errors": cmp_d.get("errors", 0),
+    })
+    return row
+
+
+def _run_benchmark_once(
     *,
     base_url: str,
     scenario: dict[str, Any],
@@ -1464,6 +1709,7 @@ def run_benchmark(
     mode_override: str | None = None,
     concurrency_override: int | None = None,
     rps_override: float | None = None,
+    rps_stages_override: list[float] | None = None,
     warmup_override: float | None = None,
     duration_override: float | None = None,
     drain_override: float | None = None,
@@ -1481,8 +1727,9 @@ def run_benchmark(
     use_tui: bool = False,
     checkpoint_seconds: float | None = None,
     checkpoint_cb: Any = None,
+    trial_tag: str | None = None,
 ) -> dict[str, Any]:
-    """Run a single-stage, sweep, open-loop, or full-diagnostic suite benchmark."""
+    """Execute a single benchmark trial (closed-loop, open-loop, sweep, or suite)."""
     mode = mode_override or scenario["mode"]
     warmup_s = scenario.get("warmup_seconds", 12.0) if warmup_override is None else warmup_override
     duration_s = scenario.get("duration_seconds", 75.0) if duration_override is None else duration_override
@@ -1523,6 +1770,19 @@ def run_benchmark(
     if rps_override is not None:
         effective_scenario["rps"] = rps_override
 
+    raw_rps_stages = (
+        rps_stages_override
+        if rps_stages_override is not None
+        else effective_scenario.get("rps_stages")
+    )
+    rps_list: list[float] | None = None
+    if raw_rps_stages is not None:
+        rps_list = [float(r) for r in raw_rps_stages]
+        if not rps_list or any(r <= 0 for r in rps_list):
+            raise ValueError(f"rps_stages must be a non-empty list of positive floats, got {raw_rps_stages!r}")
+        effective_scenario["rps_stages"] = rps_list
+
+    slo_policy = build_slo_policy(effective_scenario)
     workload_fp = compute_workload_fingerprint(
         effective_scenario,
         seed,
@@ -1540,14 +1800,29 @@ def run_benchmark(
     if mode == "suite":
         init_c = int(effective_scenario["suite_stages"][0]["concurrency"])
     elif mode == "sweep":
-        init_c = int((effective_scenario.get("stages") or [1])[0])
+        if rps_list:
+            init_c = int(concurrency_override or effective_scenario.get("concurrency", 64))
+        else:
+            init_c = int((effective_scenario.get("stages") or [1])[0])
     else:
         init_c = int(concurrency_override or effective_scenario.get("concurrency", 32))
 
+    eff_progress_cb = progress_cb
+    if trial_tag and progress_cb is not None and not use_tui:
+        _orig_cb = progress_cb
+
+        def _tagged_progress_cb(phase: str, elapsed: float, total: float, inflight: int, completed: int) -> None:
+            _orig_cb(f"{trial_tag}:{phase}", elapsed, total, inflight, completed)
+
+        eff_progress_cb = _tagged_progress_cb
+
     monitor: LiveMonitor | None = None
     if use_tui:
+        tui_title = label or resolved_model
+        if trial_tag:
+            tui_title = f"{tui_title} [{trial_tag}]"
         monitor = LiveMonitor(
-            title=label or resolved_model,
+            title=tui_title,
             scenario_name=effective_scenario.get("name", "custom"),
             model=resolved_model,
             concurrency=init_c,
@@ -1582,7 +1857,7 @@ def run_benchmark(
                     prompt_scale=prompt_scale,
                     output_scale=output_scale,
                     echo_assistant=echo_assistant,
-                    progress_cb=None if use_tui else progress_cb,
+                    progress_cb=None if use_tui else eff_progress_cb,
                     monitor=monitor,
                     stage_prefix=f"[{idx + 1}/{len(suite_stages)}:{st_spec['name']}] ",
                     checkpoint_seconds=resolved_cp_s,
@@ -1592,33 +1867,64 @@ def run_benchmark(
                 res["axis"] = st_spec.get("axis", st_spec["name"])
                 stages.append(res)
         elif mode == "sweep":
-            stage_concurrencies = effective_scenario.get("stages") or [1, 4, 8, 16, 32]
-            for idx, c in enumerate(stage_concurrencies):
-                if idx > 0:
-                    time.sleep(1.5)
-                stage_nonce = f"{resolved_nonce}-c{c}"
-                res = _run_closed_loop_stage(
-                    client,
-                    resolved_model,
-                    effective_scenario,
-                    concurrency=int(c),
-                    warmup_seconds=warmup_s,
-                    duration_seconds=duration_s,
-                    drain_seconds=drain_s,
-                    stagger_seconds=min(stagger_s, warmup_s * 0.5),
-                    seed=seed + idx * 1009,
-                    run_nonce=stage_nonce,
-                    prompt_scale=prompt_scale,
-                    output_scale=output_scale,
-                    echo_assistant=echo_assistant,
-                    progress_cb=None if use_tui else progress_cb,
-                    monitor=monitor,
-                    stage_prefix=f"C={c} ",
-                    checkpoint_seconds=resolved_cp_s,
-                    checkpoint_cb=None if use_tui else checkpoint_cb,
-                )
-                res["stage_name"] = f"C={c}"
-                stages.append(res)
+            if rps_list:
+                max_c = int(concurrency_override or effective_scenario.get("concurrency", 64))
+                for idx, r in enumerate(rps_list):
+                    if idx > 0:
+                        time.sleep(1.5)
+                    rps_val = float(r)
+                    stage_label = f"{rps_val:g}rps"
+                    stage_nonce = f"{resolved_nonce}-{stage_label}"
+                    res = _run_open_loop_stage(
+                        client,
+                        resolved_model,
+                        effective_scenario,
+                        max_inflight=max_c,
+                        rps=rps_val,
+                        warmup_seconds=warmup_s,
+                        duration_seconds=duration_s,
+                        drain_seconds=drain_s,
+                        seed=seed + idx * 1009,
+                        run_nonce=stage_nonce,
+                        prompt_scale=prompt_scale,
+                        output_scale=output_scale,
+                        echo_assistant=echo_assistant,
+                        progress_cb=None if use_tui else eff_progress_cb,
+                        monitor=monitor,
+                        stage_prefix=f"{stage_label} ",
+                        checkpoint_seconds=resolved_cp_s,
+                        checkpoint_cb=None if use_tui else checkpoint_cb,
+                    )
+                    res["stage_name"] = stage_label
+                    stages.append(res)
+            else:
+                stage_concurrencies = effective_scenario.get("stages") or [1, 4, 8, 16, 32]
+                for idx, c in enumerate(stage_concurrencies):
+                    if idx > 0:
+                        time.sleep(1.5)
+                    stage_nonce = f"{resolved_nonce}-c{c}"
+                    res = _run_closed_loop_stage(
+                        client,
+                        resolved_model,
+                        effective_scenario,
+                        concurrency=int(c),
+                        warmup_seconds=warmup_s,
+                        duration_seconds=duration_s,
+                        drain_seconds=drain_s,
+                        stagger_seconds=min(stagger_s, warmup_s * 0.5),
+                        seed=seed + idx * 1009,
+                        run_nonce=stage_nonce,
+                        prompt_scale=prompt_scale,
+                        output_scale=output_scale,
+                        echo_assistant=echo_assistant,
+                        progress_cb=None if use_tui else eff_progress_cb,
+                        monitor=monitor,
+                        stage_prefix=f"C={c} ",
+                        checkpoint_seconds=resolved_cp_s,
+                        checkpoint_cb=None if use_tui else checkpoint_cb,
+                    )
+                    res["stage_name"] = f"C={c}"
+                    stages.append(res)
         elif mode == "open-loop":
             max_c = int(concurrency_override or effective_scenario.get("concurrency", 64))
             rps = float(rps_override or effective_scenario.get("rps", 3.0))
@@ -1636,7 +1942,7 @@ def run_benchmark(
                 prompt_scale=prompt_scale,
                 output_scale=output_scale,
                 echo_assistant=echo_assistant,
-                progress_cb=None if use_tui else progress_cb,
+                progress_cb=None if use_tui else eff_progress_cb,
                 monitor=monitor,
                 checkpoint_seconds=resolved_cp_s,
                 checkpoint_cb=None if use_tui else checkpoint_cb,
@@ -1659,7 +1965,7 @@ def run_benchmark(
                 prompt_scale=prompt_scale,
                 output_scale=output_scale,
                 echo_assistant=echo_assistant,
-                progress_cb=None if use_tui else progress_cb,
+                progress_cb=None if use_tui else eff_progress_cb,
                 monitor=monitor,
                 checkpoint_seconds=resolved_cp_s,
                 checkpoint_cb=None if use_tui else checkpoint_cb,
@@ -1702,6 +2008,7 @@ def run_benchmark(
             "concurrency": effective_scenario.get("concurrency"),
             "rps": effective_scenario.get("rps"),
             "stages": effective_scenario.get("stages"),
+            "rps_stages": rps_list,
             "warmup_seconds": warmup_s,
             "duration_seconds": duration_s,
             "drain_seconds": drain_s,
@@ -1715,9 +2022,135 @@ def run_benchmark(
             "echo_assistant": echo_assistant,
             "extra_body": extra_body or {},
             "workload_fingerprint": workload_fp,
+            "slo_policy": slo_policy,
             "classes": effective_scenario.get("classes"),
         },
         "stages": stages,
         "suite_scorecard": scorecard,
         "primary": stages[-1],
     }
+
+
+def run_benchmark(
+    *,
+    base_url: str,
+    scenario: dict[str, Any],
+    model: str | None = None,
+    api_key: str | None = None,
+    label: str | None = None,
+    hardware: str | None = None,
+    notes: str | None = None,
+    mode_override: str | None = None,
+    concurrency_override: int | None = None,
+    rps_override: float | None = None,
+    rps_stages_override: list[float] | None = None,
+    warmup_override: float | None = None,
+    duration_override: float | None = None,
+    drain_override: float | None = None,
+    seed: int = 42,
+    run_nonce: str = "auto",
+    prompt_scale: float = 1.0,
+    output_scale: float = 1.0,
+    temperature_override: float | None = None,
+    echo_assistant: bool = False,
+    insecure_tls: bool = False,
+    include_stream_options: bool = True,
+    timeout_seconds: float = 180.0,
+    extra_body: dict[str, Any] | None = None,
+    progress_cb: Any = None,
+    use_tui: bool = False,
+    checkpoint_seconds: float | None = None,
+    checkpoint_cb: Any = None,
+    repeats: int = 1,
+    discard_first: bool = False,
+) -> dict[str, Any]:
+    """Run a single-stage, sweep, open-loop, or full-diagnostic suite benchmark."""
+    if repeats < 1:
+        raise ValueError(f"repeats must be >= 1, got {repeats!r}")
+
+    common_kwargs: dict[str, Any] = {
+        "base_url": base_url,
+        "scenario": scenario,
+        "model": model,
+        "api_key": api_key,
+        "label": label,
+        "hardware": hardware,
+        "notes": notes,
+        "mode_override": mode_override,
+        "concurrency_override": concurrency_override,
+        "rps_override": rps_override,
+        "rps_stages_override": rps_stages_override,
+        "warmup_override": warmup_override,
+        "duration_override": duration_override,
+        "drain_override": drain_override,
+        "seed": seed,
+        "run_nonce": run_nonce,
+        "prompt_scale": prompt_scale,
+        "output_scale": output_scale,
+        "temperature_override": temperature_override,
+        "echo_assistant": echo_assistant,
+        "insecure_tls": insecure_tls,
+        "include_stream_options": include_stream_options,
+        "timeout_seconds": timeout_seconds,
+        "extra_body": extra_body,
+        "progress_cb": progress_cb,
+        "use_tui": use_tui,
+        "checkpoint_seconds": checkpoint_seconds,
+        "checkpoint_cb": checkpoint_cb,
+    }
+
+    if repeats == 1 and not discard_first:
+        return _run_benchmark_once(**common_kwargs)
+
+    total_wall_t0 = time.perf_counter()
+    discarded_summary: dict[str, Any] | None = None
+    if discard_first:
+        if not use_tui and progress_cb is not None:
+            sys.stderr.write("\r\x1b[K[tokbench] Running discarded warm-up trial (--discard-first)...\n")
+            sys.stderr.flush()
+        discarded_art = _run_benchmark_once(**common_kwargs, trial_tag="warmup-discard")
+        discarded_summary = _summarize_trial(discarded_art)
+
+    measured_artifacts: list[dict[str, Any]] = []
+    trial_summaries: list[dict[str, Any]] = []
+    for t_idx in range(1, repeats + 1):
+        if not use_tui and progress_cb is not None:
+            sys.stderr.write(f"\r\x1b[K[tokbench] Running measured trial {t_idx}/{repeats}...\n")
+            sys.stderr.flush()
+        art = _run_benchmark_once(**common_kwargs, trial_tag=f"trial {t_idx}/{repeats}")
+        measured_artifacts.append(art)
+        trial_summaries.append(_summarize_trial(art, trial_index=t_idx))
+
+    aggregate: dict[str, Any] = {}
+    for key in _TRIAL_SUMMARY_METRICS:
+        vals = [row[key] for row in trial_summaries if row.get(key) is not None]
+        if vals:
+            aggregate[key] = {
+                "median": round(statistics.median(vals), 2),
+                "min": round(min(vals), 2),
+                "max": round(max(vals), 2),
+            }
+        else:
+            aggregate[key] = None
+
+    med_out = (aggregate.get("output_tok_s") or {}).get("median")
+    if med_out is not None:
+        rep_idx0 = min(
+            range(len(trial_summaries)),
+            key=lambda i: abs((trial_summaries[i].get("output_tok_s") or 0.0) - med_out),
+        )
+    else:
+        rep_idx0 = 0
+    rep_idx_1based = rep_idx0 + 1
+
+    base_artifact = measured_artifacts[rep_idx0]
+    base_artifact["wall_elapsed_seconds"] = round(time.perf_counter() - total_wall_t0, 2)
+    base_artifact["repeats"] = {
+        "count": repeats,
+        "discarded_first": bool(discard_first),
+        "discarded_summary": discarded_summary,
+        "representative_index": rep_idx_1based,
+        "trials": trial_summaries,
+        "aggregate": aggregate,
+    }
+    return base_artifact

@@ -67,17 +67,19 @@ def ansi_truncate(text: str, max_cols: int) -> str:
     i = 0
     n = len(text)
     limit = max(1, max_cols - 1)
+    saw_ansi = False
     while i < n and vis < limit:
         if text[i] == "\x1b":
             m = _ANSI_RE.match(text, i)
             if m:
                 out.append(m.group(0))
+                saw_ansi = True
                 i = m.end()
                 continue
         out.append(text[i])
         vis += 1
         i += 1
-    out.append(f"{_RESET}…")
+    out.append(f"{_RESET}…" if saw_ansi else "…")
     return "".join(out)
 
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import re
 import sys
 import time
@@ -75,7 +76,10 @@ def cmd_scenarios(_args: argparse.Namespace) -> int:
             shape = f"6-stage diagnostic gauntlet (~{spec['duration_seconds']:.0f}s/stage)"
             classes = " → ".join(f"{s['name']}(C={s['concurrency']})" for s in spec["suite_stages"])
         elif mode == "sweep":
-            shape = f"stages={spec['stages']}, {spec['duration_seconds']:.0f}s/stage"
+            if spec.get("rps_stages"):
+                shape = f"open-sweep rps={spec['rps_stages']}, cap={spec['concurrency']}, {spec['duration_seconds']:.0f}s/stage"
+            else:
+                shape = f"stages={spec['stages']}, {spec['duration_seconds']:.0f}s/stage"
             classes = ", ".join(f"{c['name']}(w={c['weight']})" for c in spec["classes"])
         elif mode == "open-loop":
             shape = f"open-loop rps={spec['rps']}, cap={spec['concurrency']}, {spec['duration_seconds']:.0f}s"
@@ -177,6 +181,27 @@ def cmd_run(args: argparse.Namespace) -> int:
         raise SystemExit("Error: --concurrency must be > 0.")
     if args.timeout <= 0:
         raise SystemExit("Error: --timeout must be > 0.")
+    if args.repeats < 1:
+        raise SystemExit("Error: --repeats must be >= 1.")
+
+    rps_stages: list[float] | None = None
+    if args.rps_stages is not None:
+        raw_parts = [p.strip() for p in args.rps_stages.split(",") if p.strip()]
+        if not raw_parts:
+            raise SystemExit("Error: --rps-stages must be a comma-separated list of positive numbers (e.g. '2,4,6,8').")
+        rps_stages = []
+        for part in raw_parts:
+            try:
+                val = float(part)
+            except ValueError as exc:
+                raise SystemExit(f"Error: --rps-stages value {part!r} is not a valid number.") from exc
+            if not math.isfinite(val) or val <= 0.0:
+                raise SystemExit(f"Error: --rps-stages value {part!r} must be > 0.")
+            rps_stages.append(val)
+
+    mode_override = args.mode
+    if rps_stages is not None and mode_override is None and scenario.get("mode") != "sweep":
+        mode_override = "sweep"
 
     use_tui = should_use_tui(force_tui=args.tui, no_tui=args.no_tui, quiet=args.quiet)
 
@@ -203,9 +228,10 @@ def cmd_run(args: argparse.Namespace) -> int:
         label=args.label,
         hardware=args.hardware,
         notes=args.notes,
-        mode_override=args.mode,
+        mode_override=mode_override,
         concurrency_override=args.concurrency,
         rps_override=args.rps,
+        rps_stages_override=rps_stages,
         warmup_override=warmup_s,
         duration_override=duration_s,
         drain_override=drain_s,
@@ -223,6 +249,8 @@ def cmd_run(args: argparse.Namespace) -> int:
         use_tui=use_tui,
         checkpoint_seconds=checkpoint_s,
         checkpoint_cb=None if use_tui else _make_checkpoint_printer(args.quiet),
+        repeats=args.repeats,
+        discard_first=args.discard_first,
     )
 
     if not args.quiet and not use_tui:
@@ -356,6 +384,23 @@ def build_parser() -> argparse.ArgumentParser:
     sp_run.add_argument("--mode", choices=("closed-loop", "open-loop", "sweep", "suite"), help="Override scenario driving mode")
     sp_run.add_argument("-c", "--concurrency", type=int, help="Override concurrency (or max in-flight cap in open-loop)")
     sp_run.add_argument("--rps", type=float, help="Override request arrival rate (req/s) for open-loop mode")
+    sp_run.add_argument(
+        "--rps-stages",
+        type=str,
+        default=None,
+        help="Comma-separated RPS values for open-loop sweep (e.g. '2,4,6,8')",
+    )
+    sp_run.add_argument(
+        "--repeats",
+        type=int,
+        default=1,
+        help="Number of measured repeats to run (reports median [min..max]; default: 1)",
+    )
+    sp_run.add_argument(
+        "--discard-first",
+        action="store_true",
+        help="Discard Run 1 as an extra cold-cache warmup pass before measured repeats",
+    )
     sp_run.add_argument("--warmup", type=str, help="Override warmup duration (e.g. '15s', '30', '1m')")
     sp_run.add_argument("-d", "--duration", type=str, help="Override steady-state measurement duration (e.g. '90s', '2m', '5m', '1m30s')")
     sp_run.add_argument("--drain", type=str, help="Override max drain time after window closes (e.g. '15s')")

@@ -54,7 +54,10 @@ _SCENARIO_CATCHES: dict[str, str] = {
     "decode-saturation": "Pure C=32 decode ceiling without heavy prefills — isolates raw decode/speculation speed from prefill interference.",
     "prefill-storm": "12 decode lanes hammered by 4 cold 14K-28K prefills — immediately exposes chunked-prefill decode freezes.",
     "agentic-coding": "24 multi-turn coding agents with real assistant echo & 2K shared tool prefix — tests KV prefix caching & eviction.",
+    "agentic-open": "Open-loop Poisson coding-agent swarm (default 5 req/s, cap 96) — exposes external arrival queue buildup & tail TTFT collapse.",
+    "agentic-open-sweep": "Open-loop arrival-rate sweep (2 → 4 → 6 → 8 req/s) on the coding-agent mix — pinpoints the RPS knee before queueing collapse.",
     "kv-pressure": "32 long-context lanes (8K-18K) pushing KV pool saturation — tests eviction & host-cache offload.",
+    "long-context-mixed": "C=20 long-context stress (32K-128K cold prefills + 12K-24K agents + short canaries) — exposes multi-chunk HoL stalls & KV offload.",
     "mixed-open": "Open-loop Poisson arrivals with explicit client queue-wait tracking — reveals true queueing & TTFT collapse under load.",
     "sweep-quick": "Staircase (C=1 → 4 → 8 → 16 → 32) mapping throughput scaling vs latency degradation.",
 }
@@ -229,6 +232,22 @@ def _wrap_plain(text: str, max_w: int) -> list[str]:
     return lines or [""]
 
 
+def _scenario_tag(spec: dict[str, Any]) -> str:
+    mode = spec["mode"]
+    if mode == "suite":
+        return "6-stage gauntlet"
+    if mode == "sweep":
+        rps_stages = spec.get("rps_stages")
+        if rps_stages:
+            lo_r = f"{float(rps_stages[0]):g}"
+            hi_r = f"{float(rps_stages[-1]):g}"
+            return f"open sweep {lo_r}-{hi_r}rps" if len(rps_stages) > 1 else f"open sweep {lo_r}rps"
+        return f"sweep C={spec['stages']}"
+    if mode == "open-loop":
+        return f"open {spec['rps']}rps"
+    return f"C={spec['concurrency']} · {format_duration_short(spec['duration_seconds'])}"
+
+
 def render_launcher_frame(
     *,
     scenario_names: list[str],
@@ -266,9 +285,8 @@ def render_launcher_frame(
 
     # 2. Scenario Picker List (2-column compact if >10 scenarios on wide terminal, else scrollable)
     two_col = not narrow and len(scenario_names) > 10
-    nav_hint = "↑/↓/←/→ or j/k to select, Enter to launch" if two_col else "↑/↓ or j/k to select, Enter to launch"
-    push(f" {_BOLD}Scenarios{_RESET} {_DIM}({nav_hint}){_RESET}")
     if two_col:
+        push(f" {_BOLD}Scenarios{_RESET} {_DIM}(↑/↓/←/→ or j/k to select, Enter to launch){_RESET}")
         half = (len(scenario_names) + 1) // 2
         col_w = max(36, (w - 4) // 2)
         for r in range(half):
@@ -277,35 +295,28 @@ def render_launcher_frame(
                 if idx >= len(scenario_names):
                     continue
                 name = scenario_names[idx]
-                spec = SCENARIOS[name]
-                mode = spec["mode"]
-                if mode == "suite":
-                    tag = f"6-stage gauntlet"
-                elif mode == "sweep":
-                    tag = f"sweep C={spec['stages']}"
-                elif mode == "open-loop":
-                    tag = f"open {spec['rps']}rps"
-                else:
-                    tag = f"C={spec['concurrency']} · {format_duration_short(spec['duration_seconds'])}"
+                tag = _scenario_tag(SCENARIOS[name])
                 if idx == selected_idx:
-                    cell = f"{_BRIGHT_CYAN}{_BOLD}▸ {name:<17}{_RESET} {_WHITE}{tag}{_RESET}"
+                    cell = f"{_BRIGHT_CYAN}{_BOLD}▸ {name:<18}{_RESET} {_WHITE}{tag}{_RESET}"
                 else:
-                    cell = f"  {name:<17} {_DIM}{tag}{_RESET}"
-                pad = max(1, col_w - len(f"  {name:<17} {tag}"))
+                    cell = f"  {name:<18} {_DIM}{tag}{_RESET}"
+                pad = max(1, col_w - len(f"  {name:<18} {tag}"))
                 cells.append(cell + (" " * pad))
             push(" " + "".join(cells))
     else:
-        for idx, name in enumerate(scenario_names):
-            spec = SCENARIOS[name]
-            mode = spec["mode"]
-            if mode == "suite":
-                tag = "6-stage gauntlet"
-            elif mode == "sweep":
-                tag = f"sweep {spec['stages']}"
-            elif mode == "open-loop":
-                tag = f"open {spec['rps']}rps"
-            else:
-                tag = f"C={spec['concurrency']} · {format_duration_short(spec['duration_seconds'])}"
+        max_visible = max(5, max_lines - 20)
+        total_scen = len(scenario_names)
+        if total_scen > max_visible:
+            win_start = max(0, min(selected_idx - max_visible // 2, total_scen - max_visible))
+            win_end = win_start + max_visible
+            nav_hint = f"{win_start + 1}-{win_end}/{total_scen} · ↑/↓ or j/k"
+        else:
+            win_start, win_end = 0, total_scen
+            nav_hint = "↑/↓ or j/k to select, Enter to launch"
+        push(f" {_BOLD}Scenarios{_RESET} {_DIM}({nav_hint}){_RESET}")
+        for idx in range(win_start, win_end):
+            name = scenario_names[idx]
+            tag = _scenario_tag(SCENARIOS[name])
 
             if idx == selected_idx:
                 pointer = f"{_BRIGHT_CYAN}{_BOLD}▸ {name:<18}{_RESET}"
@@ -372,10 +383,19 @@ def render_launcher_frame(
         push(f"  " + "  ".join(legend_parts))
 
         if spec["mode"] == "sweep":
-            how_str = (
-                f"Staircase stages {spec['stages']} · each: {format_duration_short(warm_s)} warmup → "
-                f"{format_duration_short(eff_dur_s)} measure → {format_duration_short(drain_s)} drain"
-            )
+            if spec.get("rps_stages"):
+                rps_lbl = ", ".join(f"{float(r):g}" for r in spec["rps_stages"])
+                cap_c = spec.get("concurrency", 96)
+                how_str = (
+                    f"Open-loop arrival-rate sweep [{rps_lbl}] req/s (cap {cap_c}) · each: "
+                    f"{format_duration_short(warm_s)} warmup → {format_duration_short(eff_dur_s)} measure → "
+                    f"{format_duration_short(drain_s)} drain"
+                )
+            else:
+                how_str = (
+                    f"Staircase stages {spec['stages']} · each: {format_duration_short(warm_s)} warmup → "
+                    f"{format_duration_short(eff_dur_s)} measure → {format_duration_short(drain_s)} drain"
+                )
         elif spec["mode"] == "open-loop":
             how_str = (
                 f"Open-loop Poisson @ {spec.get('rps', 3.0)} req/s (cap {eff_c}) · "

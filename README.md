@@ -42,7 +42,7 @@ python3 tokbench.pyz compare tokbench-runs/a.json tokbench-runs/b.json --markdow
 python3 tokbench.pyz inspect tokbench-runs/a.json
 ```
 
-Common flags: `--menu`, `-c N`, `-d 90s|2m`, `--checkpoint 1m`, `--mode open-loop --rps 3.0`, `--model ID`, `--api-key KEY`, `--extra-body '{...}'`, `--no-tui`, `--no-save`.
+Common flags: `--menu`, `-c N`, `-d 90s|2m`, `--repeats N`, `--discard-first`, `--checkpoint 1m`, `--mode open-loop --rps 5.0`, `--rps-stages 2,4,6,8`, `--model ID`, `--api-key KEY`, `--hardware TEXT`, `--notes TEXT`, `--extra-body '{...}'`, `--no-tui`, `--no-save`.
 
 ## Build & Test
 

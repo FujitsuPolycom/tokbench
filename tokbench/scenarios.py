@@ -100,6 +100,34 @@ def _mixed_classes(w_int: int, w_agt: int, w_prf: int, w_dec: int, *, prod: bool
     ]
 
 
+def _agentic_coding_classes() -> list[dict[str, Any]]:
+    return [
+        {
+            "name": "agentic_multiturn",
+            "weight": 20,
+            "kind": "agentic_multiturn",
+            "echo_assistant": True,
+            "use_tools": True,
+            "shared_prefix_pool": "agentic_swarm",
+            "shared_prefix_slots": 2,
+            "shared_prefix_tokens": 2048,
+            "prompt_tokens": [4500, 9000],
+            "turn_delta_tokens": [400, 1000],
+            "turns_per_session": [5, 7],
+            "output_tokens": [160, 420],
+            "think_time_ms": [50, 200],
+        },
+        {
+            "name": "heavy_prefill",
+            "weight": 4,
+            "kind": "cold",
+            "prompt_tokens": [12000, 22000],
+            "output_tokens": [128, 256],
+            "think_time_ms": [200, 500],
+        },
+    ]
+
+
 SCENARIOS: dict[str, dict[str, Any]] = {
     "mixed-c32": {
         "name": "mixed-c32",
@@ -400,31 +428,41 @@ SCENARIOS: dict[str, dict[str, Any]] = {
         "drain_seconds": 18.0,
         "stagger_seconds": 3.0,
         "temperature": 0.0,
-        "classes": [
-            {
-                "name": "agentic_multiturn",
-                "weight": 20,
-                "kind": "agentic_multiturn",
-                "echo_assistant": True,
-                "use_tools": True,
-                "shared_prefix_pool": "agentic_swarm",
-                "shared_prefix_slots": 2,
-                "shared_prefix_tokens": 2048,
-                "prompt_tokens": [4500, 9000],
-                "turn_delta_tokens": [400, 1000],
-                "turns_per_session": [5, 7],
-                "output_tokens": [160, 420],
-                "think_time_ms": [50, 200],
-            },
-            {
-                "name": "heavy_prefill",
-                "weight": 4,
-                "kind": "cold",
-                "prompt_tokens": [12000, 22000],
-                "output_tokens": [128, 256],
-                "think_time_ms": [200, 500],
-            },
-        ],
+        "classes": _agentic_coding_classes(),
+    },
+    "agentic-open": {
+        "name": "agentic-open",
+        "description": (
+            "Open-loop Poisson counterpart to agentic-coding (default 5.0 req/s, cap 96 in-flight; "
+            "override via --rps). Measures external arrival queue buildup and tail TTFT collapse "
+            "on fast multi-GPU servers."
+        ),
+        "mode": "open-loop",
+        "concurrency": 96,
+        "rps": 5.0,
+        "warmup_seconds": 15.0,
+        "duration_seconds": 75.0,
+        "drain_seconds": 20.0,
+        "stagger_seconds": 0.0,
+        "temperature": 0.0,
+        "classes": _agentic_coding_classes(),
+    },
+    "agentic-open-sweep": {
+        "name": "agentic-open-sweep",
+        "description": (
+            "Open-loop arrival-rate sweep on the agentic-coding mix "
+            "(default rps_stages=[2.0, 4.0, 6.0, 8.0], cap 96 in-flight; override via --rps-stages) "
+            "to map throughput scaling vs external queueing collapse."
+        ),
+        "mode": "sweep",
+        "rps_stages": [2.0, 4.0, 6.0, 8.0],
+        "concurrency": 96,
+        "warmup_seconds": 8.0,
+        "duration_seconds": 25.0,
+        "drain_seconds": 15.0,
+        "stagger_seconds": 0.0,
+        "temperature": 0.0,
+        "classes": _agentic_coding_classes(),
     },
     "kv-pressure": {
         "name": "kv-pressure",
@@ -465,14 +503,65 @@ SCENARIOS: dict[str, dict[str, Any]] = {
             },
         ],
     },
+    "long-context-mixed": {
+        "name": "long-context-mixed",
+        "description": (
+            "C=20 long-context stress (32K-128K cold repo prefills + 12K-24K multi-turn coding agents + "
+            "1K-3K interactive canary decoders). Stresses multi-chunk prefill (e.g. 16K chunks), "
+            "chunked-prefill head-of-line blocking, and KV-pool eviction / host-RAM offload."
+        ),
+        "mode": "closed-loop",
+        "concurrency": 20,
+        "warmup_seconds": 15.0,
+        "duration_seconds": 90.0,
+        "drain_seconds": 30.0,
+        "stagger_seconds": 5.0,
+        "temperature": 0.0,
+        "classes": [
+            {
+                "name": "interactive",
+                "weight": 6,
+                "kind": "cold",
+                "prompt_tokens": [1000, 3000],
+                "output_tokens": [128, 320],
+                "think_time_ms": [100, 300],
+            },
+            {
+                "name": "agentic_multiturn",
+                "weight": 8,
+                "kind": "agentic_multiturn",
+                "echo_assistant": True,
+                "use_tools": True,
+                "shared_prefix_pool": "long_repo_swarm",
+                "shared_prefix_slots": 2,
+                "shared_prefix_tokens": 4096,
+                "prompt_tokens": [12000, 24000],
+                "turn_delta_tokens": [1000, 2500],
+                "turns_per_session": [4, 6],
+                "output_tokens": [160, 384],
+                "think_time_ms": [100, 300],
+            },
+            {
+                "name": "heavy_prefill",
+                "weight": 6,
+                "kind": "cold",
+                "skew": "log",
+                "prompt_tokens": [32000, 128000],
+                "output_tokens": [96, 192],
+                "think_time_ms": [200, 600],
+                "slo_ttft_ms": 30000.0,
+            },
+        ],
+    },
     "mixed-open": {
         "name": "mixed-open",
         "description": (
             "Open-loop Poisson arrival version of the realistic mixed workload "
-            "(default 3.0 req/s, cap 64 in-flight). Reveals true queueing collapse and queue wait."
+            "(default 3.0 req/s, cap 96 in-flight; raise with --rps 6.0 for multi-GPU servers). "
+            "Reveals true queueing collapse and queue wait."
         ),
         "mode": "open-loop",
-        "concurrency": 64,
+        "concurrency": 96,
         "rps": 3.0,
         "warmup_seconds": 12.0,
         "duration_seconds": 75.0,
@@ -552,12 +641,45 @@ def validate_scenario(spec: dict[str, Any]) -> None:
         _validate_classes(spec.get("classes"), "Scenario")
     if mode == "sweep":
         stages = spec.get("stages")
-        if not isinstance(stages, list) or not stages or any(int(c) <= 0 for c in stages):
-            raise ValueError("Sweep scenario must define non-empty positive integer 'stages'")
+        rps_stages = spec.get("rps_stages")
+        if rps_stages is not None:
+            if not isinstance(rps_stages, list) or not rps_stages or any(float(r) <= 0 for r in rps_stages):
+                raise ValueError("Open-loop sweep scenario must define non-empty positive 'rps_stages'")
+            if "concurrency" in spec and int(spec["concurrency"]) <= 0:
+                raise ValueError("Open-loop sweep scenario 'concurrency' must be > 0")
+        elif not isinstance(stages, list) or not stages or any(int(c) <= 0 for c in stages):
+            raise ValueError("Sweep scenario must define non-empty positive integer 'stages' or positive 'rps_stages'")
     if mode in ("closed-loop", "open-loop") and int(spec.get("concurrency", 0)) <= 0:
         raise ValueError("Scenario 'concurrency' must be > 0")
     if mode == "open-loop" and float(spec.get("rps", 0)) <= 0:
         raise ValueError("Open-loop scenario 'rps' must be > 0")
+
+
+def list_scenarios_summary() -> str:
+    """Return a formatted plain-text summary of all built-in scenarios."""
+    lines: list[str] = ["Built-in scenarios:\n"]
+    for name, spec in SCENARIOS.items():
+        mode = spec["mode"]
+        if mode == "suite":
+            shape = f"6-stage diagnostic gauntlet (~{spec['duration_seconds']:.0f}s/stage)"
+            classes = " → ".join(f"{s['name']}(C={s['concurrency']})" for s in spec["suite_stages"])
+        elif mode == "sweep":
+            if spec.get("rps_stages"):
+                cap = spec.get("concurrency", 96)
+                shape = f"open-sweep rps={spec['rps_stages']}, cap={cap}, {spec['duration_seconds']:.0f}s/stage"
+            else:
+                shape = f"stages={spec['stages']}, {spec['duration_seconds']:.0f}s/stage"
+            classes = ", ".join(f"{c['name']}(w={c['weight']})" for c in spec["classes"])
+        elif mode == "open-loop":
+            shape = f"open-loop rps={spec['rps']}, cap={spec['concurrency']}, {spec['duration_seconds']:.0f}s"
+            classes = ", ".join(f"{c['name']}(w={c['weight']})" for c in spec["classes"])
+        else:
+            shape = f"C={spec['concurrency']}, warmup={spec['warmup_seconds']:.0f}s + measure={spec['duration_seconds']:.0f}s"
+            classes = ", ".join(f"{c['name']}(w={c['weight']})" for c in spec["classes"])
+        lines.append(f"  {name:<18} [{shape}]")
+        lines.append(f"    {spec['description']}")
+        lines.append(f"    {'Stages' if mode == 'suite' else 'Mix'}: {classes}\n")
+    return "\n".join(lines)
 
 
 def assign_lanes(classes: list[dict[str, Any]], concurrency: int) -> list[dict[str, Any]]:

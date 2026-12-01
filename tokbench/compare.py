@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import re
 import shutil
 import sys
 import textwrap
@@ -41,6 +42,22 @@ _NON_FLARE_INTERNALS_TITLES = {
     "llamacpp": "llama.cpp Internals (Window)",
     "prometheus": "Server Internals (Window)",
 }
+
+_SLO_CLASS_LABELS = {
+    "interactive": "Chat",
+    "agentic_multiturn": "Code",
+    "long_decode": "Long",
+    "heavy_prefill": "Docs",
+}
+
+_SLO_DEFAULT_TTFT_MS_BY_CLASS: dict[str, float] = {
+    "interactive": 2000.0,
+    "agentic_multiturn": 3000.0,
+    "long_decode": 3000.0,
+    "heavy_prefill": 10000.0,
+}
+_SLO_DEFAULT_TTFT_MS = 2500.0
+_SLO_DEFAULT_MIN_USER_TOK_S = 15.0
 
 
 def should_use_color(*, force_no_color: bool = False) -> bool:
@@ -367,6 +384,92 @@ def _fmt_compact_tokens(n: int | None) -> str:
     return f"{n:,}"
 
 
+def _fmt_short_tok(val: float | int | None) -> str:
+    if val is None:
+        return "-"
+    v = float(val)
+    if v >= 1_000_000:
+        return f"{v / 1_000_000:.2f}m"
+    if v >= 1_000:
+        return f"{v / 1_000:.1f}k"
+    return f"{v:.0f}"
+
+
+def _fmt_slo_ms(ms: float) -> str:
+    val = float(ms)
+    if val >= 1000.0:
+        sec = val / 1000.0
+        if sec.is_integer():
+            return f"{int(sec)}s"
+        return f"{sec:g}s"
+    if val.is_integer():
+        return f"{int(val)}ms"
+    return f"{val:g}ms"
+
+
+def format_slo_rule(artifact: dict[str, Any]) -> str:
+    """Return a concise human-readable SLO rule string, with fallback for legacy artifacts."""
+    primary = artifact.get("primary") if isinstance(artifact, dict) else None
+    cfg = artifact.get("config") if isinstance(artifact, dict) else None
+
+    policy: dict[str, Any] | None = None
+    if isinstance(primary, dict) and isinstance(primary.get("slo_policy"), dict):
+        policy = primary["slo_policy"]
+    elif isinstance(cfg, dict) and isinstance(cfg.get("slo_policy"), dict):
+        policy = cfg["slo_policy"]
+
+    if isinstance(policy, dict):
+        summary = policy.get("summary")
+        if isinstance(summary, str) and summary.strip():
+            return summary.strip()
+
+    min_usr = float(policy.get("min_user_tok_s", _SLO_DEFAULT_MIN_USER_TOK_S)) if isinstance(policy, dict) else _SLO_DEFAULT_MIN_USER_TOK_S
+    default_ms = float(policy.get("default_ttft_ms", _SLO_DEFAULT_TTFT_MS)) if isinstance(policy, dict) else _SLO_DEFAULT_TTFT_MS
+
+    ttft_map = dict(_SLO_DEFAULT_TTFT_MS_BY_CLASS)
+    if isinstance(policy, dict) and isinstance(policy.get("ttft_ms_by_class"), dict):
+        for k, v in policy["ttft_ms_by_class"].items():
+            if v is not None:
+                ttft_map[str(k)] = float(v)
+
+    active_items: list[tuple[str, float]] = []
+    seen: set[str] = set()
+    if isinstance(policy, dict) and isinstance(policy.get("active_classes_ttft_ms"), dict) and policy["active_classes_ttft_ms"]:
+        for cname, ms_val in policy["active_classes_ttft_ms"].items():
+            ck = str(cname)
+            if ck not in seen and ms_val is not None:
+                seen.add(ck)
+                active_items.append((ck, float(ms_val)))
+    elif isinstance(primary, dict) and isinstance(primary.get("by_class"), dict) and primary["by_class"]:
+        for cname in primary["by_class"].keys():
+            ck = str(cname)
+            if ck not in seen:
+                seen.add(ck)
+                active_items.append((ck, float(ttft_map.get(ck, default_ms))))
+    elif isinstance(cfg, dict) and isinstance(cfg.get("classes"), list):
+        for cspec in cfg["classes"]:
+            if isinstance(cspec, dict) and cspec.get("name"):
+                ck = str(cspec["name"])
+                if ck not in seen:
+                    seen.add(ck)
+                    active_items.append((ck, float(ttft_map.get(ck, default_ms))))
+
+    usr_s = f"{int(min_usr)}" if min_usr.is_integer() else f"{min_usr:g}"
+    if active_items:
+        cls_parts = [f"{_fmt_slo_ms(ms)}({_SLO_CLASS_LABELS.get(cname, cname)})" for cname, ms in active_items]
+        return f"usr>={usr_s}/s, TTFT<={'/'.join(cls_parts)}"
+    return f"usr>={usr_s}/s, TTFT<={_fmt_slo_ms(default_ms)}"
+
+
+def _fmt_med_range(stat: dict[str, Any] | None, *, digits: int = 1, suffix: str = "") -> str | None:
+    if not isinstance(stat, dict) or stat.get("median") is None:
+        return None
+    med = _fmt_num(stat.get("median"), digits=digits, suffix=suffix)
+    lo = _fmt_num(stat.get("min"), digits=digits)
+    hi = _fmt_num(stat.get("max"), digits=digits)
+    return f"{med} [{lo}..{hi}]"
+
+
 def format_single_summary(
     artifact: dict[str, Any],
     *,
@@ -408,7 +511,15 @@ def format_single_summary(
     else:
         id_hdr = st_c.wrap(model_s or label_s, _BOLD, _BRIGHT_CYAN)
 
-    hw_note = f"  {st_c.dim('·')}  {st_c.wrap(meta['hardware'], _WHITE)}" if meta.get("hardware") else ""
+    meta_extras: list[str] = []
+    hw_str = str(meta.get("hardware") or "").strip()
+    notes_str = str(meta.get("notes") or "").strip()
+    if hw_str:
+        meta_extras.append(st_c.wrap(hw_str, _WHITE))
+    if notes_str:
+        meta_extras.append(st_c.dim(notes_str))
+    extra_sep = f"  {st_c.dim('·')}  "
+    hw_note = (extra_sep + extra_sep.join(meta_extras)) if meta_extras else ""
     lines: list[str] = [
         f"{st_c.wrap('TOKBENCH', _BOLD, _WHITE)}  {st_c.dim('│')}  {id_hdr}  {st_c.dim('│')}  "
         f"{st_c.wrap(cfg['scenario_name'], _CYAN)} ({st['stage_name']} · {cfg['mode']})  {st_c.dim('│')}  "
@@ -553,6 +664,95 @@ def format_single_summary(
         f"cache {st_c.wrap(_fmt_num(cmp_d['reported_cache_hit_pct'], suffix='%'), _CYAN)} · "
         f"early EOS {cmp_d['early_eos_pct']:.1f}%"
     )
+    ol = st.get("open_loop")
+    if isinstance(ol, dict) and ol:
+        ol_ach = ol.get("achieved_rps")
+        ol_tgt = ol.get("target_rps")
+        ol_qw = ol.get("queue_wait_ms") or {}
+        ol_cap = int(ol.get("cap_blocked_count") or 0)
+        ach_txt = f"{float(ol_ach):.2f}" if ol_ach is not None else "-"
+        tgt_txt = f"{float(ol_tgt):.2f}" if ol_tgt is not None else "-"
+        ach_col = _YELLOW if (ol_ach is not None and ol_tgt and float(ol_ach) < float(ol_tgt) * 0.9) else _GREEN
+        cap_s = st_c.wrap(str(ol_cap), _BOLD, _RED) if ol_cap else st_c.wrap("0", _GREEN)
+        q50 = st_c.grade_ms(ol_qw.get("p50"), warn=50, bad=250)
+        q99 = st_c.grade_ms(ol_qw.get("p99"), warn=250, bad=1000)
+        lines.append(
+            f"  {st_c.dim('Open-Loop ')} "
+            f"achieved {st_c.wrap(ach_txt, _BOLD, ach_col)} / target {tgt_txt} rps · "
+            f"queue wait p50 {q50} p99 {q99} · "
+            f"cap-blocked {cap_s}"
+        )
+
+    # Multi-Repeat Summary (when --repeats > 1 or --discard-first)
+    rep = artifact.get("repeats")
+    if isinstance(rep, dict) and (int(rep.get("count") or 0) > 1 or bool(rep.get("discarded_first"))):
+        rep_n = int(rep.get("count") or len(rep.get("trials") or []) or 1)
+        rep_idx = rep.get("representative_index")
+        rep_agg = rep.get("aggregate") if isinstance(rep.get("aggregate"), dict) else {}
+        lines.append("")
+        if rep_n > 1:
+            idx_note = f", rep #{rep_idx}" if rep_idx is not None else ""
+            lines.append(st_c.section(f"Multi-Repeat Summary (n={rep_n}, median [min..max]{idx_note})"))
+            out_rng = _fmt_med_range(rep_agg.get("output_tok_s"), suffix=" tok/s")
+            usr_rng = _fmt_med_range(rep_agg.get("user_p50_tok_s"), suffix=" tok/s")
+            t50_rng = _fmt_med_range(rep_agg.get("ttft_p50_ms"), suffix="ms")
+            t99_rng = _fmt_med_range(rep_agg.get("ttft_p99_ms"), suffix="ms")
+            stl_rng = _fmt_med_range(rep_agg.get("stalled_pct"), suffix="%")
+            slo_rng = _fmt_med_range(rep_agg.get("slo_goodput_pct"), suffix="%")
+            ple_rng = _fmt_med_range(rep_agg.get("ple_wait_pct"), suffix="%")
+
+            row1_parts: list[str] = []
+            if out_rng:
+                row1_parts.append(f"{st_c.dim('Output')} {st_c.wrap(out_rng, _BOLD, _GREEN)}")
+            if usr_rng:
+                row1_parts.append(f"{st_c.dim('Per-User p50')} {st_c.wrap(usr_rng, _BOLD, _BRIGHT_CYAN)}")
+            if row1_parts:
+                if narrow:
+                    for part in row1_parts:
+                        lines.append(f"  {part}")
+                else:
+                    lines.append("  " + f"  {st_c.dim('·')}  ".join(row1_parts))
+
+            row2_parts: list[str] = []
+            if t50_rng:
+                row2_parts.append(f"{st_c.dim('TTFT p50')} {st_c.bold(t50_rng)}")
+            if t99_rng:
+                row2_parts.append(f"{st_c.dim('TTFT p99')} {st_c.bold(t99_rng)}")
+            if row2_parts:
+                if narrow:
+                    for part in row2_parts:
+                        lines.append(f"  {part}")
+                else:
+                    lines.append("  " + f"  {st_c.dim('·')}  ".join(row2_parts))
+
+            row3_parts: list[str] = []
+            if stl_rng:
+                row3_parts.append(f"{st_c.dim('Stalls')} {st_c.bold(stl_rng)}")
+            if slo_rng:
+                row3_parts.append(f"{st_c.dim('SLO')} {st_c.bold(slo_rng)}")
+            if ple_rng:
+                row3_parts.append(f"{st_c.dim('PLE wait')} {st_c.bold(ple_rng)}")
+            if row3_parts:
+                lines.append("  " + f"  {st_c.dim('·')}  ".join(row3_parts))
+        else:
+            lines.append(st_c.section("Multi-Repeat Summary (n=1, Run 1 discarded)"))
+
+        if rep.get("discarded_first"):
+            ds = rep.get("discarded_summary") if isinstance(rep.get("discarded_summary"), dict) else {}
+            if ds:
+                d_parts: list[str] = []
+                if ds.get("output_tok_s") is not None:
+                    d_parts.append(f"{_fmt_num(ds.get('output_tok_s'))} tok/s")
+                if ds.get("stalled_pct") is not None:
+                    d_parts.append(f"{_fmt_num(ds.get('stalled_pct'))}% stalled")
+                if ds.get("ple_wait_pct") is not None:
+                    d_parts.append(f"PLE {_fmt_num(ds.get('ple_wait_pct'))}%")
+                if d_parts:
+                    lines.append(f"  {st_c.dim('Discarded Run 1: ' + ', '.join(d_parts))}")
+                else:
+                    lines.append(f"  {st_c.dim('Discarded Run 1: cold-cache warmup pass excluded')}")
+            else:
+                lines.append(f"  {st_c.dim('Discarded Run 1: cold-cache warmup pass excluded')}")
 
     # Per-Traffic-Class Breakdown (Responsive!)
     lines.append("")
@@ -790,7 +990,7 @@ def _format_share_card(
     cmp_d = st["comparability"]
     usr = tp.get("user_decode_tok_s") or {}
 
-    card_w = min(76, max(46, width))
+    card_w = min(88, max(46, width))
     inner = card_w - 4  # "│ " + content + " │"
 
     def _box_row(content: str) -> str:
@@ -804,6 +1004,10 @@ def _format_share_card(
     scen_s = str(cfg.get("scenario_name") or "")
     mode_s = str(cfg.get("mode") or "")
     stages = artifact.get("stages") or []
+    rep = artifact.get("repeats") if isinstance(artifact.get("repeats"), dict) else {}
+    rep_n = int(rep.get("count") or 0)
+    rep_tag_plain = f" (n={rep_n} med)" if rep_n > 1 else ""
+    rep_tag_styled = f" {st_c.dim(f'(n={rep_n} med)')}" if rep_n > 1 else ""
 
     # Avoid duplicating "engine:model" when label is just the auto-generated default
     auto_lbl = f"{str(meta.get('engine_detected') or '').lower()}:{model_s}"
@@ -816,20 +1020,27 @@ def _format_share_card(
 
     eng_col = _BRIGHT_CYAN if eng_s == "FLARE" else _GREEN
     if len(stages) > 1:
-        inline_title_plain = f"tokbench · {id_plain} · {scen_s} · {eng_s}"
+        inline_title_plain = f"tokbench · {id_plain} · {scen_s} · {eng_s}{rep_tag_plain}"
         inline_title = (
             f"{st_c.wrap('tokbench', _BOLD, _WHITE)} {st_c.dim('·')} {id_part} "
-            f"{st_c.dim('·')} {st_c.wrap(scen_s, _CYAN)} {st_c.dim('·')} {st_c.wrap(eng_s, _BOLD, eng_col)}"
+            f"{st_c.dim('·')} {st_c.wrap(scen_s, _CYAN)} {st_c.dim('·')} {st_c.wrap(eng_s, _BOLD, eng_col)}{rep_tag_styled}"
         )
         hdr = f"{id_part}  {st_c.dim('·')}  {st_c.wrap(scen_s, _CYAN)}  {st_c.dim('·')}  {st_c.wrap(eng_s, _BOLD, eng_col)}"
     else:
-        conc_tag = f"C={st['concurrency']}" if mode_s != "open-loop" else f"{cfg.get('rps') or st.get('target_rps')} rps"
+        ol_hdr = st.get("open_loop") if isinstance(st.get("open_loop"), dict) else None
+        if ol_hdr and ol_hdr.get("achieved_rps") is not None and (ol_hdr.get("target_rps") or cfg.get("rps") or st.get("target_rps")):
+            ol_t = float(ol_hdr.get("target_rps") or cfg.get("rps") or st.get("target_rps"))
+            conc_tag = f"{float(ol_hdr['achieved_rps']):.1f}/{ol_t:g} rps"
+        elif mode_s == "open-loop":
+            conc_tag = f"{cfg.get('rps') or st.get('target_rps')} rps"
+        else:
+            conc_tag = f"C={st['concurrency']}"
         win_s = f"{float(st.get('measure_seconds') or 0):.0f}s"
-        inline_title_plain = f"tokbench · {id_plain} · {scen_s} ({conc_tag}) · {eng_s} ({win_s})"
+        inline_title_plain = f"tokbench · {id_plain} · {scen_s} ({conc_tag}) · {eng_s} ({win_s}){rep_tag_plain}"
         inline_title = (
             f"{st_c.wrap('tokbench', _BOLD, _WHITE)} {st_c.dim('·')} {id_part} "
             f"{st_c.dim('·')} {st_c.wrap(scen_s, _CYAN)} ({conc_tag}) "
-            f"{st_c.dim('·')} {st_c.wrap(eng_s, _BOLD, eng_col)} {st_c.dim('(' + win_s + ')')}"
+            f"{st_c.dim('·')} {st_c.wrap(eng_s, _BOLD, eng_col)} {st_c.dim('(' + win_s + ')')}{rep_tag_styled}"
         )
         hdr = (
             f"{id_part}  {st_c.dim('·')}  {st_c.wrap(scen_s, _CYAN)} ({conc_tag})  "
@@ -842,10 +1053,20 @@ def _format_share_card(
         top_fill = max(1, card_w - len(inline_title_plain) - 5)
         out.append(st_c.dim("╭─ ") + inline_title + st_c.dim(" " + "─" * top_fill + "╮"))
     else:
-        title_txt = "tokbench"
+        title_txt = f"tokbench{rep_tag_plain}"
         top_fill = max(2, card_w - len(title_txt) - 5)
-        out.append(st_c.dim("╭─ ") + st_c.wrap(title_txt, _BOLD, _WHITE) + st_c.dim(" " + "─" * top_fill + "╮"))
+        out.append(st_c.dim("╭─ ") + st_c.wrap("tokbench", _BOLD, _WHITE) + rep_tag_styled + st_c.dim(" " + "─" * top_fill + "╮"))
         out.append(_box_row(hdr))
+
+    meta_parts: list[str] = []
+    hw_tag = str(meta.get("hardware") or "").strip()
+    notes_tag = str(meta.get("notes") or "").strip()
+    if hw_tag:
+        meta_parts.append(hw_tag)
+    if notes_tag:
+        meta_parts.append(notes_tag)
+    if meta_parts:
+        out.append(_box_row(st_c.dim(" · ".join(meta_parts))))
 
     if len(stages) > 1:
         scorecard = artifact.get("suite_scorecard") or []
@@ -940,7 +1161,7 @@ def _format_share_card(
             slo_val = slo_s
 
         if card_w >= 68:
-            left_w = 30
+            left_w = 32 if card_w >= 76 else 30
 
             def _pair(lbl_l: str, val_l: str, lbl_r: str, val_r: str) -> str:
                 l_txt = f"{st_c.dim(f'{lbl_l:<8}')} {val_l}"
@@ -960,6 +1181,47 @@ def _format_share_card(
             out.append(_box_row(f"{st_c.dim('TPOT    ')} {st_c.bold(tpot_val)}"))
             out.append(_box_row(f"{st_c.dim('Stalls  ')} {stall_val}"))
             out.append(_box_row(f"{st_c.dim('Requests')} {req_val}  {st_c.dim('SLO')} {slo_val}"))
+
+        ol_card = st.get("open_loop")
+        if isinstance(ol_card, dict) and ol_card:
+            ol_qw = ol_card.get("queue_wait_ms") or {}
+            ol_cap = int(ol_card.get("cap_blocked_count") or 0)
+            q50 = _compact_ms(ol_qw.get("p50"), warn=50, bad=250)
+            q99 = _compact_ms(ol_qw.get("p99"), warn=250, bad=1000)
+            cap_s = st_c.wrap(str(ol_cap), _BOLD, _RED) if ol_cap else st_c.wrap("0", _GREEN)
+            out.append(
+                _box_row(
+                    f"{st_c.dim('Queue   ')} {q50} {st_c.dim('p50')} · {q99} {st_c.dim('p99')} "
+                    f"{st_c.dim('· cap-blocked')} {cap_s}"
+                )
+            )
+
+    if rep_n > 1 and isinstance(rep.get("aggregate"), dict):
+        r_agg = rep["aggregate"]
+        r_parts: list[str] = []
+        out_agg = r_agg.get("output_tok_s")
+        if isinstance(out_agg, dict) and out_agg.get("min") is not None and out_agg.get("max") is not None:
+            r_parts.append(f"Out [{_fmt_num(out_agg['min'])}..{_fmt_num(out_agg['max'])}]")
+        t50_agg = r_agg.get("ttft_p50_ms")
+        if isinstance(t50_agg, dict) and t50_agg.get("min") is not None and t50_agg.get("max") is not None:
+            r_parts.append(f"TTFT50 [{_fmt_num(t50_agg['min'], digits=0)}..{_fmt_num(t50_agg['max'], digits=0)}]ms")
+        if rep.get("discarded_first"):
+            r_parts.append("Run 1 discarded")
+        if r_parts:
+            out.append(_box_row(st_c.dim("Repeats  " + " · ".join(r_parts))))
+
+    avg_in_s = _fmt_short_tok(cmp_d.get("avg_prompt_tokens"))
+    avg_out_s = _fmt_short_tok(cmp_d.get("avg_completion_tokens"))
+    eos_v = cmp_d.get("early_eos_pct")
+    eos_s = f"{float(eos_v):.1f}%" if eos_v is not None else "-"
+    slo_rule = format_slo_rule(artifact)
+    footer_txt = f"Avg {avg_in_s} in / {avg_out_s} out · EOS {eos_s} · SLO: {slo_rule}"
+    if len(footer_txt) > inner:
+        footer_txt = f"In {avg_in_s}/Out {avg_out_s} · EOS {eos_s} · SLO: {slo_rule}"
+    if len(footer_txt) > inner:
+        compact_slo = re.sub(r"\([^)]*\)", "", slo_rule)
+        footer_txt = f"In {avg_in_s}/Out {avg_out_s} · EOS {eos_s} · SLO: {compact_slo}"
+    out.append(_box_row(st_c.dim(footer_txt)))
 
     out.append(st_c.dim("╰" + "─" * (card_w - 2) + "╯"))
     return out
@@ -1036,6 +1298,25 @@ def format_comparison(
     add_metric("Cache hit % (reported)", lambda p: p["comparability"]["reported_cache_hit_pct"], suffix="%", neutral=True)
     add_metric("Early EOS %", lambda p: p["comparability"]["early_eos_pct"], suffix="%", neutral=True)
     add_metric("Error rate %", lambda p: p["comparability"]["error_rate_pct"], suffix="%", lower_is_better=True)
+
+    has_repeats = any(
+        isinstance(a.get("repeats"), dict)
+        and (int(a["repeats"].get("count") or 0) > 1 or bool(a["repeats"].get("discarded_first")))
+        for a in artifacts
+    )
+    if has_repeats:
+        rep_cells: list[str] = []
+        for a in artifacts:
+            r = a.get("repeats") if isinstance(a.get("repeats"), dict) else {}
+            rn = int(r.get("count") or 1)
+            disc = bool(r.get("discarded_first"))
+            if rn > 1:
+                rep_cells.append(f"n={rn} med (-R1)" if disc else f"n={rn} med")
+            elif disc:
+                rep_cells.append("n=1 (-R1)")
+            else:
+                rep_cells.append("n=1")
+        rows.append(("Repeats (n)", rep_cells, "-", "neutral"))
 
     all_classes = sorted({c for p in primaries for c in p.get("by_class", {})})
     class_rows: list[tuple[str, list[str], str, str]] = []
@@ -1164,6 +1445,48 @@ def format_comparison(
                 if len(artifacts) == 2:
                     line += color_delta(delta, sent, 22)
                 out.append(line)
+
+    # Concise 1-line comparability & SLO footnote below the table
+    slo_rule_0 = format_slo_rule(artifacts[0])
+    run_notes: list[str] = []
+    for a in artifacts:
+        ameta = a["meta"]
+        acmp = a["primary"]["comparability"]
+        in_s = _fmt_short_tok(acmp.get("avg_prompt_tokens"))
+        out_s = _fmt_short_tok(acmp.get("avg_completion_tokens"))
+        c_hit = acmp.get("reported_cache_hit_pct")
+        c_hit_s = f"{float(c_hit):.1f}%" if c_hit is not None else "n/a"
+        eos_v = acmp.get("early_eos_pct")
+        eos_s = f"{float(eos_v):.1f}%" if eos_v is not None else "0.0%"
+        r_parts = [f"in {in_s}/out {out_s}", f"cache {c_hit_s}", f"early EOS {eos_s}"]
+        ahw = str(ameta.get("hardware") or "").strip()
+        anotes = str(ameta.get("notes") or "").strip()
+        if ahw:
+            r_parts.append(ahw)
+        if anotes:
+            r_parts.append(anotes)
+        arep = a.get("repeats") if isinstance(a.get("repeats"), dict) else None
+        if arep and (int(arep.get("count") or 0) > 1 or bool(arep.get("discarded_first"))):
+            arn = int(arep.get("count") or 1)
+            a_out_agg = (arep.get("aggregate") or {}).get("output_tok_s") if isinstance(arep.get("aggregate"), dict) else None
+            if arn > 1 and isinstance(a_out_agg, dict) and a_out_agg.get("median") is not None:
+                rep_desc = (
+                    f"n={arn} median {_fmt_num(a_out_agg.get('median'))} "
+                    f"[{_fmt_num(a_out_agg.get('min'))}..{_fmt_num(a_out_agg.get('max'))}] tok/s"
+                )
+            else:
+                rep_desc = f"n={arn}"
+            if arep.get("discarded_first"):
+                rep_desc += ", Run 1 discarded"
+            r_parts.append(rep_desc)
+        run_notes.append(f"{ameta['label']}: " + ", ".join(r_parts))
+
+    footnote_plain = f"SLO: {slo_rule_0} · " + "; ".join(run_notes)
+    out.append("")
+    if markdown:
+        out.append(f"_{footnote_plain}_")
+    else:
+        out.append(st_c.dim(footnote_plain))
 
     # Append Flare diagnostic findings for any Flare runs
     flare_blocks: list[str] = []

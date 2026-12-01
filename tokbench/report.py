@@ -11,6 +11,28 @@ from .telemetry import flare_kv_stats
 
 _PALETTE = ("#38bdf8", "#f97316", "#a78bfa", "#34d399", "#fb7185", "#facc15")
 
+_DEFAULT_SLO_TTFT_MS: dict[str, float] = {
+    "interactive": 2000.0,
+    "agentic_multiturn": 3000.0,
+    "long_decode": 3000.0,
+    "heavy_prefill": 10000.0,
+}
+_SLO_CLASS_LABELS: dict[str, str] = {
+    "interactive": "Chat",
+    "agentic_multiturn": "Code",
+    "long_decode": "Long",
+    "heavy_prefill": "Docs",
+}
+_DEFAULT_SLO_TTFT_FALLBACK_MS = 2500.0
+_DEFAULT_SLO_MIN_USER_TOK_S = 15.0
+
+_NON_FLARE_TITLES: dict[str, str] = {
+    "vllm": "vLLM Server Internals",
+    "sglang": "SGLang Server Internals",
+    "llamacpp": "llama.cpp Server Internals",
+    "prometheus": "Server Telemetry Internals",
+}
+
 
 def _esc(text: Any) -> str:
     return html.escape(str(text), quote=True)
@@ -22,6 +44,191 @@ def _fmt(val: float | int | None, digits: int = 1, suffix: str = "") -> str:
     if isinstance(val, int) and digits == 0:
         return f"{val:,}{suffix}"
     return f"{val:,.{digits}f}{suffix}"
+
+
+def _fmt_count(val: float | int | None) -> str:
+    if val is None:
+        return "-"
+    if isinstance(val, int) or float(val).is_integer():
+        return f"{int(round(float(val))):,}"
+    return f"{float(val):,.1f}"
+
+
+def _fmt_budget_s(ms: float) -> str:
+    sec = float(ms) / 1000.0
+    return f"{sec:g}s"
+
+
+def _slo_policy_summary(artifact: dict[str, Any]) -> str:
+    """Resolve active SLO policy summary or synthesize a clean fallback for legacy artifacts."""
+    primary = artifact.get("primary") or {}
+    cfg = artifact.get("config") or {}
+    pol = primary.get("slo_policy") or cfg.get("slo_policy")
+    if isinstance(pol, dict) and pol.get("summary"):
+        return str(pol["summary"])
+
+    min_usr = (
+        float(pol["min_user_tok_s"])
+        if isinstance(pol, dict) and pol.get("min_user_tok_s") is not None
+        else _DEFAULT_SLO_MIN_USER_TOK_S
+    )
+    default_ms = (
+        float(pol["default_ttft_ms"])
+        if isinstance(pol, dict) and pol.get("default_ttft_ms") is not None
+        else _DEFAULT_SLO_TTFT_FALLBACK_MS
+    )
+    active_map: dict[str, float] = {}
+    if isinstance(pol, dict) and isinstance(pol.get("active_classes_ttft_ms"), dict) and pol["active_classes_ttft_ms"]:
+        active_map = {str(k): float(v) for k, v in pol["active_classes_ttft_ms"].items() if v is not None}
+    else:
+        by_cls_budgets = (
+            pol.get("ttft_ms_by_class")
+            if isinstance(pol, dict) and isinstance(pol.get("ttft_ms_by_class"), dict)
+            else _DEFAULT_SLO_TTFT_MS
+        )
+        by_class = primary.get("by_class") or {}
+        if by_class:
+            for cname in by_class:
+                active_map[str(cname)] = float(by_cls_budgets.get(cname, default_ms))
+        elif isinstance(cfg.get("classes"), list) and cfg["classes"]:
+            for cspec in cfg["classes"]:
+                if isinstance(cspec, dict) and cspec.get("name"):
+                    cname = str(cspec["name"])
+                    active_map[cname] = float(by_cls_budgets.get(cname, default_ms))
+
+    if active_map:
+        parts = [
+            f"{_fmt_budget_s(ms)}({_SLO_CLASS_LABELS.get(cname, cname)})"
+            for cname, ms in active_map.items()
+        ]
+        ttft_part = "/".join(parts)
+    else:
+        ttft_part = _fmt_budget_s(default_ms)
+    return f"usr>={min_usr:g}/s, TTFT<={ttft_part}"
+
+
+def _fmt_agg_cell(agg: dict[str, Any], key: str, *, digits: int = 1, suffix: str = "") -> str:
+    entry = agg.get(key)
+    if not isinstance(entry, dict) or entry.get("median") is None:
+        return "-"
+    med = _fmt(entry.get("median"), digits, suffix)
+    lo = entry.get("min")
+    hi = entry.get("max")
+    if lo is not None and hi is not None:
+        return (
+            f"<strong>{med}</strong>"
+            f'<div class="muted" style="font-size:11px">[{_fmt(lo, digits)}..{_fmt(hi, digits)}{suffix}]</div>'
+        )
+    return f"<strong>{med}</strong>"
+
+
+def _render_repeats_section(artifact: dict[str, Any]) -> str:
+    """Render Multi-Repeat Summary section when artifact['repeats'] is present."""
+    rep = artifact.get("repeats")
+    if not isinstance(rep, dict):
+        return ""
+    trials = rep.get("trials") or []
+    agg = rep.get("aggregate") or {}
+    disc = rep.get("discarded_summary")
+    if not trials and not agg and not disc:
+        return ""
+
+    count = int(rep.get("count") or len(trials) or 0)
+    rep_idx = rep.get("representative_index")
+    has_ple = (
+        any(isinstance(t, dict) and t.get("ple_wait_pct") is not None for t in trials)
+        or (isinstance(agg.get("ple_wait_pct"), dict) and agg["ple_wait_pct"].get("median") is not None)
+        or (isinstance(disc, dict) and disc.get("ple_wait_pct") is not None)
+    )
+
+    disc_html = ""
+    if rep.get("discarded_first"):
+        if isinstance(disc, dict):
+            disc_parts: list[str] = []
+            if disc.get("output_tok_s") is not None:
+                disc_parts.append(f"Out {_fmt(disc['output_tok_s'], 1, ' tok/s')}")
+            if disc.get("user_p50_tok_s") is not None:
+                disc_parts.append(f"Usr p50 {_fmt(disc['user_p50_tok_s'], 1, ' tok/s')}")
+            if disc.get("ttft_p50_ms") is not None:
+                disc_parts.append(f"TTFT p50 {_fmt(disc['ttft_p50_ms'], 1, 'ms')}")
+            if disc.get("ttft_p99_ms") is not None:
+                disc_parts.append(f"p99 {_fmt(disc['ttft_p99_ms'], 1, 'ms')}")
+            if disc.get("stalled_pct") is not None:
+                disc_parts.append(f"Stalled {_fmt(disc['stalled_pct'], 1, '%')}")
+            if disc.get("slo_goodput_pct") is not None:
+                disc_parts.append(f"SLO {_fmt(disc['slo_goodput_pct'], 1, '%')}")
+            if has_ple and disc.get("ple_wait_pct") is not None:
+                disc_parts.append(f"PLE wait {_fmt(disc['ple_wait_pct'], 2, '%')}")
+            if disc.get("errors"):
+                disc_parts.append(f"Err {_fmt(disc['errors'], 0)}")
+            disc_text = " · ".join(disc_parts) if disc_parts else "excluded from steady-state aggregate"
+            disc_html = (
+                '<div class="audit-row audit-warn" style="margin-bottom:10px">'
+                '<span class="audit-tag">COLD RUN 1</span>'
+                f"<strong>Discarded cold Run 1:</strong> {_esc(disc_text)}</div>"
+            )
+        else:
+            disc_html = (
+                '<div class="audit-row audit-warn" style="margin-bottom:10px">'
+                '<span class="audit-tag">COLD RUN 1</span>'
+                "<strong>Discarded cold Run 1:</strong> excluded from steady-state aggregate</div>"
+            )
+
+    rows: list[str] = []
+    if isinstance(agg, dict) and agg:
+        n_tag = f" (n={count})" if count > 0 else ""
+        ple_agg_td = f"<td>{_fmt_agg_cell(agg, 'ple_wait_pct', digits=2, suffix='%')}</td>" if has_ple else ""
+        if isinstance(agg.get("errors"), dict) and agg["errors"].get("median") is not None:
+            err_agg_td = f"<td>{_fmt_agg_cell(agg, 'errors', digits=0)}</td>"
+        elif trials:
+            total_err = sum(int(t.get("errors") or 0) for t in trials if isinstance(t, dict))
+            err_agg_td = f"<td><strong>{_fmt(total_err, 0)}</strong><div class=\"muted\" style=\"font-size:11px\">total</div></td>"
+        else:
+            err_agg_td = "<td>-</td>"
+        rows.append(
+            f'<tr class="agg-row"><td><strong>Median [min..max]</strong>'
+            f'<span class="muted">{_esc(n_tag)}</span></td>'
+            f"<td>{_fmt_agg_cell(agg, 'output_tok_s', digits=1)}</td>"
+            f"<td>{_fmt_agg_cell(agg, 'user_p50_tok_s', digits=1)}</td>"
+            f"<td>{_fmt_agg_cell(agg, 'ttft_p50_ms', digits=1, suffix='ms')}</td>"
+            f"<td>{_fmt_agg_cell(agg, 'ttft_p99_ms', digits=1, suffix='ms')}</td>"
+            f"<td>{_fmt_agg_cell(agg, 'stalled_pct', digits=1, suffix='%')}</td>"
+            f"<td>{_fmt_agg_cell(agg, 'slo_goodput_pct', digits=1, suffix='%')}</td>"
+            f"{ple_agg_td}{err_agg_td}</tr>"
+        )
+
+    for idx_t, tr in enumerate(trials, start=1):
+        if not isinstance(tr, dict):
+            continue
+        t_num = tr.get("trial", idx_t)
+        is_rep = rep_idx is not None and t_num == rep_idx
+        rep_badge = ' <span class="rep-badge">median</span>' if is_rep else ""
+        row_cls = ' class="rep-row"' if is_rep else ""
+        ple_td = f"<td>{_fmt(tr.get('ple_wait_pct'), 2, '%')}</td>" if has_ple else ""
+        rows.append(
+            f"<tr{row_cls}><td>Trial {_esc(t_num)}{rep_badge}</td>"
+            f"<td>{_fmt(tr.get('output_tok_s'), 1)}</td>"
+            f"<td>{_fmt(tr.get('user_p50_tok_s'), 1)}</td>"
+            f"<td>{_fmt(tr.get('ttft_p50_ms'), 1, 'ms')}</td>"
+            f"<td>{_fmt(tr.get('ttft_p99_ms'), 1, 'ms')}</td>"
+            f"<td>{_fmt(tr.get('stalled_pct'), 1, '%')}</td>"
+            f"<td>{_fmt(tr.get('slo_goodput_pct'), 1, '%')}</td>"
+            f"{ple_td}<td>{_fmt(tr.get('errors'), 0)}</td></tr>"
+        )
+
+    ple_th = "<th>PLE wait %</th>" if has_ple else ""
+    table_html = ""
+    if rows:
+        table_html = (
+            "<table><thead><tr><th>Trial</th><th>Out tok/s</th><th>Per-User p50</th>"
+            f"<th>TTFT p50</th><th>TTFT p99</th><th>Stalled %</th><th>SLO %</th>{ple_th}<th>Err</th></tr></thead>"
+            f'<tbody>{"".join(rows)}</tbody></table>'
+        )
+    return (
+        f'<section class="card">'
+        f'<h2>Multi-Repeat Summary — {_esc(artifact["meta"]["label"])}</h2>'
+        f"{disc_html}{table_html}</section>"
+    )
 
 
 def _delta_badge(base: float | None, cand: float | None, *, lower_is_better: bool = False) -> str:
@@ -301,12 +508,39 @@ def render_html_report(artifacts: list[dict[str, Any]]) -> str:
 
     audit = audit_comparability(artifacts) if is_cmp else []
 
-    # Legend pills
-    legend_html = "".join(
-        f'<span class="legend-pill"><span class="swatch" style="background:{_PALETTE[i % len(_PALETTE)]}"></span>'
-        f'{_esc(a["meta"]["label"])} <span class="muted">({_esc(a["meta"]["engine_detected"])} · {_esc(a["meta"]["model"])})</span></span>'
-        for i, a in enumerate(artifacts)
-    )
+    slo_summaries = [_slo_policy_summary(a) for a in artifacts]
+    if len(set(slo_summaries)) == 1:
+        slo_display = slo_summaries[0]
+    else:
+        slo_display = "; ".join(f"{a['meta']['label']}: {s}" for a, s in zip(artifacts, slo_summaries))
+    slo_caption = f"SLO: {slo_display}"
+
+    # Legend pills (including hardware) & run notes metadata bar
+    legend_pills: list[str] = []
+    note_rows: list[str] = []
+    for i, a in enumerate(artifacts):
+        meta = a["meta"]
+        color = _PALETTE[i % len(_PALETTE)]
+        detail_parts = [str(meta["engine_detected"]), str(meta["model"])]
+        hw = str(meta.get("hardware") or "").strip()
+        if hw:
+            detail_parts.append(hw)
+        detail_str = " · ".join(_esc(p) for p in detail_parts)
+        legend_pills.append(
+            f'<span class="legend-pill"><span class="swatch" style="background:{color}"></span>'
+            f'{_esc(meta["label"])} <span class="muted">({detail_str})</span></span>'
+        )
+        note = str(meta.get("notes") or "").strip()
+        if note:
+            if is_cmp:
+                note_rows.append(
+                    f'<div class="meta-note"><span class="dot" style="background:{color}"></span>'
+                    f'<strong>{_esc(meta["label"])}</strong>: {_esc(note)}</div>'
+                )
+            else:
+                note_rows.append(f'<div class="meta-note"><strong>Notes:</strong> {_esc(note)}</div>')
+    legend_html = "".join(legend_pills)
+    notes_html = f'<div class="meta-notes">{"".join(note_rows)}</div>' if note_rows else ""
 
     # Audit banner
     audit_html = ""
@@ -323,11 +557,25 @@ def render_html_report(artifacts: list[dict[str, Any]]) -> str:
     p0 = artifacts[0]["primary"]
     p1 = artifacts[1]["primary"] if len(artifacts) == 2 else None
 
-    def kpi_card(label: str, v0: Any, v1: Any, *, digits: int = 1, suffix: str = "", lower_is_better: bool = False) -> str:
+    def kpi_card(
+        label: str,
+        v0: Any,
+        v1: Any,
+        *,
+        digits: int = 1,
+        suffix: str = "",
+        lower_is_better: bool = False,
+        caption: str | None = None,
+    ) -> str:
+        cap_html = (
+            f'<div class="muted" style="font-size:11px;margin-top:4px">{_esc(caption)}</div>'
+            if caption
+            else ""
+        )
         if len(artifacts) == 1:
             return (
                 f'<div class="kpi"><div class="kpi-label">{_esc(label)}</div>'
-                f'<div class="kpi-val">{_fmt(v0, digits, suffix)}</div></div>'
+                f'<div class="kpi-val">{_fmt(v0, digits, suffix)}</div>{cap_html}</div>'
             )
         if len(artifacts) == 2:
             badge = _delta_badge(v0, v1, lower_is_better=lower_is_better)
@@ -336,14 +584,14 @@ def render_html_report(artifacts: list[dict[str, Any]]) -> str:
                 f'<div class="kpi-pair">'
                 f'<div><span class="dot" style="background:{_PALETTE[0]}"></span><strong>{_fmt(v0, digits, suffix)}</strong></div>'
                 f'<div><span class="dot" style="background:{_PALETTE[1]}"></span><strong>{_fmt(v1, digits, suffix)}</strong></div>'
-                f'</div></div>'
+                f'</div>{cap_html}</div>'
             )
         vals = "".join(
             f'<div><span class="dot" style="background:{_PALETTE[i % len(_PALETTE)]}"></span>'
             f'<strong>{_fmt(v, digits, suffix)}</strong></div>'
             for i, v in enumerate(v0)
         )
-        return f'<div class="kpi"><div class="kpi-label">{_esc(label)}</div><div class="kpi-pair">{vals}</div></div>'
+        return f'<div class="kpi"><div class="kpi-label">{_esc(label)}</div><div class="kpi-pair">{vals}</div>{cap_html}</div>'
 
     def extract_all(fn: Any) -> tuple[Any, Any]:
         if len(artifacts) <= 2:
@@ -362,19 +610,22 @@ def render_html_report(artifacts: list[dict[str, Any]]) -> str:
         return bg.get(k) if bg.get("count") else p["latency"]["itl_ms"].get(k)
 
     kpi_specs = [
-        ("Output Throughput", lambda p: p["throughput"]["in_window_output_tok_s"], 1, " tok/s", False),
-        ("Per-User Speed p50", lambda p: (p["throughput"].get("user_decode_tok_s") or {}).get("p50"), 1, " tok/s", False),
-        ("Median TPOT", _med_tpot, 1, " ms/tok", True),
-        ("SLO Goodput", lambda p: p["throughput"].get("slo_goodput_pct"), 1, "%", False),
-        ("Prefill Throughput", lambda p: p["throughput"]["in_window_prefill_tok_s"], 0, " tok/s", False),
-        ("TTFT p50", lambda p: p["latency"]["ttft_ms"]["p50"], 1, " ms", True),
-        ("TTFT p99", lambda p: p["latency"]["ttft_ms"]["p99"], 1, " ms", True),
-        ("Decode Time Stalled", lambda p: p["latency"]["stalls"]["pct_decode_time_stalled_gt_250ms"], 1, "%", True),
+        ("Output Throughput", lambda p: p["throughput"]["in_window_output_tok_s"], 1, " tok/s", False, None),
+        ("Per-User Speed p50", lambda p: (p["throughput"].get("user_decode_tok_s") or {}).get("p50"), 1, " tok/s", False, None),
+        ("Median TPOT", _med_tpot, 1, " ms/tok", True, None),
+        ("SLO Goodput", lambda p: p["throughput"].get("slo_goodput_pct"), 1, "%", False, slo_caption),
+        ("Prefill Throughput", lambda p: p["throughput"]["in_window_prefill_tok_s"], 0, " tok/s", False, None),
+        ("TTFT p50", lambda p: p["latency"]["ttft_ms"]["p50"], 1, " ms", True, None),
+        ("TTFT p99", lambda p: p["latency"]["ttft_ms"]["p99"], 1, " ms", True, None),
+        ("Decode Time Stalled", lambda p: p["latency"]["stalls"]["pct_decode_time_stalled_gt_250ms"], 1, "%", True, None),
     ]
     kpis_html = "".join(
-        kpi_card(lbl, *extract_all(fn), digits=d, suffix=s, lower_is_better=lib)
-        for lbl, fn, d, s, lib in kpi_specs
+        kpi_card(lbl, *extract_all(fn), digits=d, suffix=s, lower_is_better=lib, caption=cap)
+        for lbl, fn, d, s, lib, cap in kpi_specs
     )
+
+    # Multi-repeat summary sections (when --repeats or --discard-first was used)
+    repeat_sections = [sec for a in artifacts if (sec := _render_repeats_section(a))]
 
     # Detailed table
     table_metrics = [
@@ -403,13 +654,61 @@ def render_html_report(artifacts: list[dict[str, Any]]) -> str:
     if len(artifacts) == 2:
         th_cols += "<th>Delta (B vs A)</th>"
 
+    has_open_loop = any(
+        isinstance(a["primary"].get("open_loop"), dict) and bool(a["primary"]["open_loop"])
+        for a in artifacts
+    )
+
     tr_rows = []
     for m_label, fn, digs, suf, lib in table_metrics:
         vals = [fn(a["primary"]) for a in artifacts]
         tds = "".join(f"<td>{_fmt(v, digs, suf)}</td>" for v in vals)
         if len(artifacts) == 2:
             tds += f"<td>{_delta_badge(vals[0], vals[1], lower_is_better=lib)}</td>"
-        tr_rows.append(f"<tr><td>{_esc(m_label)}</td>{tds}</tr>")
+        if m_label == "SLO goodput %":
+            label_cell = (
+                f'<td>{_esc(m_label)}'
+                f'<div class="muted" style="font-size:11px;margin-top:4px">{_esc(slo_caption)}</div></td>'
+            )
+        else:
+            label_cell = f"<td>{_esc(m_label)}</td>"
+        tr_rows.append(f"<tr>{label_cell}{tds}</tr>")
+
+        if m_label == "Requests / min" and has_open_loop:
+            rps_tds: list[str] = []
+            qw_tds: list[str] = []
+            ach_vals: list[float | None] = []
+            q99_vals: list[float | None] = []
+            for a in artifacts:
+                ol = a["primary"].get("open_loop")
+                if isinstance(ol, dict) and ol:
+                    ach = ol.get("achieved_rps")
+                    tgt = ol.get("target_rps")
+                    ach_vals.append(ach)
+                    cap_blk = int(ol.get("cap_blocked_count") or 0)
+                    cap_note = f' <span class="muted">({cap_blk:,} cap-blocked)</span>' if cap_blk > 0 else ""
+                    if ach is not None or tgt is not None:
+                        rps_tds.append(f"<td>{_fmt(ach, 2)} / {_fmt(tgt, 2)}{cap_note}</td>")
+                    else:
+                        rps_tds.append("<td>-</td>")
+                    qw = ol.get("queue_wait_ms") or {}
+                    q50 = qw.get("p50")
+                    q99 = qw.get("p99")
+                    q99_vals.append(q99 if q99 is not None else q50)
+                    if q50 is not None or q99 is not None:
+                        qw_tds.append(f"<td>{_fmt(q50, 1)} / {_fmt(q99, 1)}</td>")
+                    else:
+                        qw_tds.append("<td>-</td>")
+                else:
+                    ach_vals.append(None)
+                    q99_vals.append(None)
+                    rps_tds.append("<td>-</td>")
+                    qw_tds.append("<td>-</td>")
+            if len(artifacts) == 2:
+                rps_tds.append(f"<td>{_delta_badge(ach_vals[0], ach_vals[1], lower_is_better=False)}</td>")
+                qw_tds.append(f"<td>{_delta_badge(q99_vals[0], q99_vals[1], lower_is_better=True)}</td>")
+            tr_rows.append(f'<tr><td>Achieved / Target RPS</td>{"".join(rps_tds)}</tr>')
+            tr_rows.append(f'<tr><td>Queue wait p50 / p99 (ms)</td>{"".join(qw_tds)}</tr>')
 
     # Full-Diagnostic Suite Scorecard & Multi-Stage Tables + Engine-Agnostic Client Diagnostics
     extra_sections: list[str] = []
@@ -458,7 +757,7 @@ def render_html_report(artifacts: list[dict[str, Any]]) -> str:
                 f'<section class="card"><h2>Workload Diagnostics — {_esc(a["meta"]["label"])}</h2>{cd_rows}</section>'
             )
 
-    # Flare internal telemetry panels
+    # Flare & Non-Flare server telemetry panels
     flare_sections: list[str] = []
     for idx, a in enumerate(artifacts):
         tel = a["primary"].get("telemetry") or {}
@@ -486,6 +785,41 @@ def render_html_report(artifacts: list[dict[str, Any]]) -> str:
                 f'<div style="margin-top:12px">{findings}</div>'
                 f'</section>'
             )
+        elif (
+            tel.get("engine_detected") in _NON_FLARE_TITLES
+            and isinstance(tel.get("summary"), dict)
+            and any(v is not None for v in tel["summary"].values())
+        ):
+            gs = tel["summary"]
+            tiles: list[str] = []
+            if gs.get("avg_running") is not None or gs.get("max_running") is not None:
+                tiles.append(
+                    f'<div class="kpi"><div class="kpi-label">Active / Running (avg / max)</div>'
+                    f'<div class="kpi-val">{_fmt(gs.get("avg_running"), 1)} / {_fmt_count(gs.get("max_running"))}</div></div>'
+                )
+            if gs.get("avg_waiting") is not None or gs.get("max_waiting") is not None:
+                tiles.append(
+                    f'<div class="kpi"><div class="kpi-label">Queue / Waiting (avg / max)</div>'
+                    f'<div class="kpi-val">{_fmt(gs.get("avg_waiting"), 1)} / {_fmt_count(gs.get("max_waiting"))}</div></div>'
+                )
+            if gs.get("avg_kv_usage_pct") is not None or gs.get("peak_kv_usage_pct") is not None:
+                tiles.append(
+                    f'<div class="kpi"><div class="kpi-label">KV Cache % (avg / peak)</div>'
+                    f'<div class="kpi-val">{_fmt(gs.get("avg_kv_usage_pct"), 1, "%")} / {_fmt(gs.get("peak_kv_usage_pct"), 1, "%")}</div></div>'
+                )
+            if gs.get("prefix_cache_hit_pct") is not None:
+                tiles.append(
+                    f'<div class="kpi"><div class="kpi-label">Prefix Cache Hit %</div>'
+                    f'<div class="kpi-val">{_fmt(gs.get("prefix_cache_hit_pct"), 1, "%")}</div></div>'
+                )
+            if tiles:
+                eng_title = _NON_FLARE_TITLES[tel["engine_detected"]]
+                flare_sections.append(
+                    f'<section class="card">'
+                    f'<h2>{_esc(eng_title)} — {_esc(a["meta"]["label"])}</h2>'
+                    f'<div class="kpi-grid kpi-grid-sm">{"".join(tiles)}</div>'
+                    f'</section>'
+                )
 
     # Rolling checkpoint progression tables (when present)
     checkpoint_sections: list[str] = []
@@ -520,7 +854,8 @@ def render_html_report(artifacts: list[dict[str, Any]]) -> str:
     meta_subtitle = (
         f"Scenario: {cfg0['scenario_name']} ({cfg0['mode']}) · "
         f"Seed: {cfg0['seed']} · Fingerprint: {cfg0['workload_fingerprint']} · "
-        f"Window: {artifacts[0]['primary']['measure_seconds']}s"
+        f"Window: {artifacts[0]['primary']['measure_seconds']}s · "
+        f"SLO: {slo_display}"
     )
 
     return f"""<!DOCTYPE html>
@@ -550,6 +885,8 @@ def render_html_report(artifacts: list[dict[str, Any]]) -> str:
     display: inline-flex; align-items: center; gap: 7px; padding: 5px 10px;
     background: #162033; border: 1px solid #26354d; border-radius: 999px; font-size: 12px;
   }}
+  .meta-notes {{ margin-top: 8px; font-size: 12px; color: var(--muted); display: flex; flex-direction: column; gap: 4px; }}
+  .meta-note strong {{ color: #cbd5e1; }}
   .swatch, .dot {{ display: inline-block; width: 10px; height: 10px; border-radius: 50%; }}
   .dot {{ width: 8px; height: 8px; margin-right: 6px; }}
   .muted {{ color: var(--muted); }}
@@ -571,6 +908,12 @@ def render_html_report(artifacts: list[dict[str, Any]]) -> str:
   .badge-good {{ background: rgba(34, 197, 94, 0.18); color: #86efac; }}
   .badge-bad {{ background: rgba(239, 68, 68, 0.2); color: #fca5a5; }}
   .badge-neutral {{ background: rgba(148, 163, 184, 0.18); color: #cbd5e1; }}
+  .rep-badge {{
+    display: inline-block; font-size: 10px; font-weight: 700; padding: 1px 6px;
+    border-radius: 4px; background: rgba(56, 189, 248, 0.16); color: #7dd3fc; margin-left: 6px;
+  }}
+  .agg-row td {{ background: rgba(56, 189, 248, 0.06); border-bottom: 1px solid #2b3b54; }}
+  .rep-row td:first-child {{ color: #f8fafc; font-weight: 600; }}
   .chart-svg {{ width: 100%; height: auto; display: block; }}
   .audit-row {{
     padding: 8px 10px; border-radius: 6px; margin-bottom: 6px; font-size: 13px; border-left: 3px solid transparent;
@@ -595,11 +938,14 @@ def render_html_report(artifacts: list[dict[str, Any]]) -> str:
     <h1>{_esc(title)}</h1>
     <div class="sub">{_esc(meta_subtitle)}</div>
     <div class="legend">{legend_html}</div>
+    {notes_html}
   </header>
 
   {audit_html}
 
   <div class="kpi-grid">{kpis_html}</div>
+
+  {"".join(repeat_sections)}
 
   <section class="card">
     <h2>Steady-State Throughput &amp; Active Concurrency Timeline</h2>

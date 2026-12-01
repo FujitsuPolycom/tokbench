@@ -899,6 +899,131 @@ class TestTokbench(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
 
+    def test_slo_policy_repeats_discard_first_and_drift(self) -> None:
+        from tokbench.engine import aggregate_stage, build_client_diagnostics
+
+        state = _MockServerState(is_flare=True, model_id="TestModel", ttft_s=0.015, itl_s=0.006)
+        srv, url = _start_mock_server(state)
+        try:
+            art = run_benchmark(
+                base_url=url,
+                scenario=load_scenario("mixed-c4"),
+                label="warm-ab",
+                hardware="4x RTX 6000 Pro",
+                notes="flare run --ple-ram-gb 64",
+                warmup_override=0.2,
+                duration_override=0.7,
+                drain_override=1.0,
+                prompt_scale=0.1,
+                output_scale=0.1,
+                repeats=2,
+                discard_first=True,
+            )
+            # 1. Active SLO policy present in JSON config & primary stage
+            slo_pol = art["config"].get("slo_policy")
+            self.assertIsNotNone(slo_pol)
+            self.assertIn("usr>=15/s", slo_pol["summary"])
+            self.assertEqual(art["primary"]["slo_policy"]["summary"], slo_pol["summary"])
+
+            # 2. Multi-repeat metadata with discarded Run 1 + median/min/max aggregate
+            rep = art.get("repeats")
+            self.assertIsNotNone(rep)
+            self.assertEqual(rep["count"], 2)
+            self.assertTrue(rep["discarded_first"])
+            self.assertIsNotNone(rep["discarded_summary"])
+            self.assertEqual(len(rep["trials"]), 2)
+            self.assertIn("median", rep["aggregate"]["output_tok_s"])
+
+            # 3. Terminal summary card & Markdown compare include SLO rule, notes/hardware, and repeats
+            summary_txt = format_single_summary(art, color=False, width=100)
+            self.assertIn("SLO:", summary_txt)
+            self.assertIn("4x RTX 6000 Pro", summary_txt)
+            self.assertIn("flare run --ple-ram-gb 64", summary_txt)
+            self.assertIn("Multi-Repeat", summary_txt)
+            self.assertIn("Discarded Run 1", summary_txt)
+
+            cmp_md = format_comparison([art, art], markdown=True)
+            self.assertIn("SLO:", cmp_md)
+            self.assertIn("Repeats", cmp_md)
+
+            # 4. HTML report renders SLO rule, notes/hardware, and Multi-Repeat Summary
+            html_out = render_html_report([art])
+            self.assertIn("usr&gt;=15/s", html_out)
+            self.assertIn("4x RTX 6000 Pro", html_out)
+            self.assertIn("Multi-Repeat Summary", html_out)
+            self.assertIn("Discarded cold Run 1", html_out)
+
+            # 5. Cold-cache drift diagnostic triggers on PLE wait or throughput shift
+            diags = build_client_diagnostics(
+                by_class={},
+                stalls={"gt_250ms": 0, "gt_1000ms": 0, "pct_decode_time_stalled_gt_250ms": 0.0},
+                comparability={
+                    "completed_ok": 20,
+                    "errors": 0,
+                    "error_rate_pct": 0.0,
+                    "cancelled_at_shutdown": 0,
+                    "early_eos_pct": 0.0,
+                    "half_window_drift": {
+                        "first_half_output_tok_s": 1000.0,
+                        "second_half_output_tok_s": 1220.0,
+                        "throughput_shift_pct": 22.0,
+                        "first_half_ple_wait_pct": 5.7,
+                        "second_half_ple_wait_pct": 3.1,
+                        "ple_wait_shift_pp": -2.6,
+                    },
+                },
+                user_tok_s={"p10": 35.0, "p50": 45.0},
+                slo_goodput_pct=100.0,
+                window_seconds=60.0,
+            )
+            self.assertTrue(any(d["area"] == "cold_cache_drift" for d in diags))
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_agentic_open_sweep_and_long_context_mixed(self) -> None:
+        # 1. Verify scenarios CLI runs cleanly across all 16 built-in scenarios (incl. rps_stages)
+        proc = subprocess.run(
+            [sys.executable, str(ROOT / "tokbench.py"), "scenarios"],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("agentic-open", proc.stdout)
+        self.assertIn("agentic-open-sweep", proc.stdout)
+        self.assertIn("long-context-mixed", proc.stdout)
+
+        # 2. Verify long-context-mixed covers 32K-128K prompts and custom 30s heavy_prefill SLO
+        lc = load_scenario("long-context-mixed")
+        hp = next(c for c in lc["classes"] if c["name"] == "heavy_prefill")
+        self.assertEqual(hp["prompt_tokens"], [32000, 128000])
+        self.assertEqual(hp["slo_ttft_ms"], 30000.0)
+
+        # 3. Run agentic-open-sweep with custom rps_stages against mock server
+        state = _MockServerState(is_flare=False, model_id="TestModel", ttft_s=0.01, itl_s=0.005)
+        srv, url = _start_mock_server(state)
+        try:
+            art = run_benchmark(
+                base_url=url,
+                scenario=load_scenario("agentic-open-sweep"),
+                label="open-sweep",
+                rps_stages_override=[6.0, 10.0],
+                concurrency_override=8,
+                warmup_override=0.15,
+                duration_override=0.7,
+                drain_override=1.0,
+                prompt_scale=0.05,
+                output_scale=0.1,
+            )
+            self.assertEqual([s["stage_name"] for s in art["stages"]], ["6rps", "10rps"])
+            self.assertIsNotNone(art["primary"].get("open_loop"))
+            txt = format_single_summary(art, color=False)
+            self.assertIn("Open-Loop", txt)
+            html_out = render_html_report([art])
+            self.assertIn("Queue wait p50", html_out)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

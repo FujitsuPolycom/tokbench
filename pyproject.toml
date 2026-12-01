@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "tokbench"
-version = "0.1.0"
+version = "0.2.0"
 description = "Zero-dependency realistic mixed-load benchmark & live TUI diagnostic suite for OpenAI-compatible LLM servers"
 readme = "README.md"
 license = { text = "MIT" }
