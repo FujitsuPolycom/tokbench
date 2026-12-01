@@ -22,7 +22,7 @@ from typing import Any
 
 from .client import OpenAISSEClient
 from .engine import format_duration_short, parse_duration_seconds
-from .scenarios import SCENARIOS
+from .scenarios import SCENARIOS, select_default_mixed_scenario
 from .telemetry import TelemetrySidecar, discover_model
 from .tui import (
     _BLUE,
@@ -275,7 +275,12 @@ def render_launcher_frame(
         eng = probe_state.get("engine", "generic").upper()
         eng_col = _BRIGHT_CYAN if eng == "FLARE" else _GREEN
         mdl = probe_state.get("model") or "(set --model)"
-        status_line = f"{_GREEN}● ONLINE{_RESET}  url={_WHITE}{cfg.base_url}{_RESET}  engine={eng_col}{_BOLD}{eng}{_RESET}  model={_CYAN}{mdl}{_RESET}"
+        mc = probe_state.get("max_concurrency")
+        mc_txt = f"  max_c={_WHITE}{mc}{_RESET}" if isinstance(mc, int) and mc > 0 else ""
+        status_line = (
+            f"{_GREEN}● ONLINE{_RESET}  url={_WHITE}{cfg.base_url}{_RESET}  "
+            f"engine={eng_col}{_BOLD}{eng}{_RESET}  model={_CYAN}{mdl}{_RESET}{mc_txt}"
+        )
     elif st == "probing":
         status_line = f"{_YELLOW}◌ PROBING{_RESET} url={_WHITE}{cfg.base_url}{_RESET} ..."
     else:
@@ -470,11 +475,14 @@ def run_interactive_launcher(
     initial_label: str | None = None,
     insecure_tls: bool = False,
     url_explicit: bool = False,
+    scenario_explicit: bool = False,
 ) -> LaunchConfig:
     """Run the interactive TUI launcher menu and return the chosen LaunchConfig."""
     enable_windows_vt100()
     scenario_names = list(SCENARIOS.keys())
     selected_idx = scenario_names.index(initial_scenario) if initial_scenario in scenario_names else 0
+    user_picked_scenario = bool(scenario_explicit)
+    user_picked_concurrency = initial_concurrency is not None
 
     effective_url = initial_url
     raw_url = (initial_url or "").strip()
@@ -500,7 +508,12 @@ def run_interactive_launcher(
         prefs["last_url"] = url
         save_saved_prefs(prefs)
 
-    probe_state: dict[str, Any] = {"status": "probing", "engine": "generic", "model": initial_model}
+    probe_state: dict[str, Any] = {
+        "status": "probing",
+        "engine": "generic",
+        "model": initial_model,
+        "max_concurrency": None,
+    }
     probe_lock = threading.Lock()
     probe_seq = [0]
     probe_version = [0]
@@ -510,16 +523,17 @@ def run_interactive_launcher(
             probe_seq[0] += 1
             my_seq = probe_seq[0]
             probe_state["status"] = "probing"
+            probe_state["max_concurrency"] = None
             probe_version[0] += 1
             target_url = cfg.base_url
             target_key = cfg.api_key
 
         def _worker() -> None:
+            client = OpenAISSEClient(
+                target_url, api_key=target_key, timeout_seconds=3.0, insecure_tls=insecure_tls
+            )
             try:
-                client = OpenAISSEClient(
-                    target_url, api_key=target_key, timeout_seconds=3.0, insecure_tls=insecure_tls
-                )
-                mdl, _, _ = discover_model(client)
+                mdl, _, caps = discover_model(client)
                 tel = TelemetrySidecar(client)
                 eng = tel.probe()
                 online = mdl is not None or eng != "generic"
@@ -528,12 +542,16 @@ def run_interactive_launcher(
                         probe_state["status"] = "online" if online else "offline"
                         probe_state["engine"] = eng
                         probe_state["model"] = cfg.model or mdl
+                        probe_state["max_concurrency"] = caps.get("max_concurrency")
                         probe_version[0] += 1
             except Exception:
                 with probe_lock:
                     if probe_seq[0] == my_seq:
                         probe_state["status"] = "offline"
+                        probe_state["max_concurrency"] = None
                         probe_version[0] += 1
+            finally:
+                client.close()
 
         threading.Thread(target=_worker, name="launcher-probe", daemon=True).start()
 
@@ -562,6 +580,16 @@ def run_interactive_launcher(
             with probe_lock:
                 cur_probe_version = probe_version[0]
                 ps = dict(probe_state)
+            if cur_probe_version != last_probe_version and ps.get("status") == "online":
+                mc = ps.get("max_concurrency")
+                if not user_picked_scenario and isinstance(mc, int) and mc > 0:
+                    auto_scen, auto_c = select_default_mixed_scenario(mc)
+                    if auto_scen in scenario_names:
+                        selected_idx = scenario_names.index(auto_scen)
+                        cfg.scenario = auto_scen
+                        if not user_picked_concurrency:
+                            cfg.concurrency = auto_c
+                        dirty = True
             if dirty or cur_probe_version != last_probe_version or (cols, rows) != last_size:
                 recent = list_recent_runs()
                 frame = render_launcher_frame(
@@ -594,10 +622,16 @@ def run_interactive_launcher(
             if key == "UP" or k_low == "k":
                 selected_idx = (selected_idx - 1) % len(scenario_names)
                 cfg.scenario = scenario_names[selected_idx]
+                user_picked_scenario = True
+                if not user_picked_concurrency:
+                    cfg.concurrency = None
                 dirty = True
             elif key == "DOWN" or k_low == "j":
                 selected_idx = (selected_idx + 1) % len(scenario_names)
                 cfg.scenario = scenario_names[selected_idx]
+                user_picked_scenario = True
+                if not user_picked_concurrency:
+                    cfg.concurrency = None
                 dirty = True
             elif key == "RIGHT":
                 if not narrow and len(scenario_names) > 10:
@@ -605,6 +639,9 @@ def run_interactive_launcher(
                     if selected_idx + half < len(scenario_names):
                         selected_idx += half
                         cfg.scenario = scenario_names[selected_idx]
+                        user_picked_scenario = True
+                        if not user_picked_concurrency:
+                            cfg.concurrency = None
                         dirty = True
             elif key == "LEFT":
                 if not narrow and len(scenario_names) > 10:
@@ -612,6 +649,9 @@ def run_interactive_launcher(
                     if selected_idx - half >= 0:
                         selected_idx -= half
                         cfg.scenario = scenario_names[selected_idx]
+                        user_picked_scenario = True
+                        if not user_picked_concurrency:
+                            cfg.concurrency = None
                         dirty = True
             elif key.isdigit():
                 n = int(key)
@@ -619,6 +659,9 @@ def run_interactive_launcher(
                 if 0 <= idx < len(scenario_names):
                     selected_idx = idx
                     cfg.scenario = scenario_names[selected_idx]
+                    user_picked_scenario = True
+                    if not user_picked_concurrency:
+                        cfg.concurrency = None
                     dirty = True
             elif key == "ENTER":
                 _save_last_url(cfg.base_url)
@@ -648,8 +691,10 @@ def run_interactive_launcher(
                 if val == "":
                     nxt = c_cycle[(c_cycle.index(cur_c) + 1) % len(c_cycle)] if cur_c in c_cycle else 32
                     cfg.concurrency = nxt
+                    user_picked_concurrency = True
                 elif val.isdigit() and int(val) > 0:
                     cfg.concurrency = int(val)
+                    user_picked_concurrency = True
             elif k_low == "d":
                 cur_d = cfg.duration or format_duration_short(SCENARIOS[cfg.scenario].get("duration_seconds", 90))
                 val = _prompt_line("Duration (Enter to cycle 30s/1m/90s/2m/3m/5m, or type e.g. 4m)", cur_d)

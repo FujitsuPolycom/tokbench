@@ -70,21 +70,53 @@ def parse_prometheus_text(text: str) -> list[tuple[str, dict[str, str], float]]:
     return out
 
 
+def _server_root_prefix(metrics_path: str) -> str:
+    if metrics_path.endswith("/metrics"):
+        return metrics_path[: -len("/metrics")]
+    return ""
+
+
 def discover_model(client: OpenAISSEClient) -> tuple[str | None, list[str], dict[str, Any]]:
-    """Query GET /v1/models to discover available model IDs and optional Flare metadata."""
+    """Query GET /v1/models (and optional server capability endpoints) for model IDs & max concurrency."""
     try:
         status, data = client.get_json(client.models_path, timeout=5.0)
         if status == 200 and isinstance(data, dict) and isinstance(data.get("data"), list):
             ids = [item.get("id") for item in data["data"] if isinstance(item, dict) and isinstance(item.get("id"), str)]
             extra: dict[str, Any] = {}
             if data["data"] and isinstance(data["data"][0], dict):
-                if isinstance(data["data"][0].get("flare"), dict):
-                    fl = data["data"][0]["flare"]
-                    extra = {
-                        "max_concurrency": fl.get("max_concurrency"),
+                first = data["data"][0]
+                if isinstance(first.get("max_model_len"), int) and first["max_model_len"] > 0:
+                    extra["max_model_len"] = first["max_model_len"]
+                if isinstance(first.get("flare"), dict):
+                    fl = first["flare"]
+                    max_c = fl.get("max_concurrency")
+                    extra.update({
+                        "max_concurrency": int(max_c) if isinstance(max_c, int) and max_c > 0 else None,
                         "prefill_chunk_size": fl.get("prefill_chunk_size"),
                         "vocab_size": fl.get("vocab_size"),
-                    }
+                    })
+                    if extra.get("max_concurrency"):
+                        extra["max_concurrency_source"] = "flare:/v1/models"
+
+            # If server is online and didn't advertise max_concurrency in /v1/models,
+            # probe llama.cpp (/props) and SGLang (/get_server_info) quickly.
+            if not extra.get("max_concurrency"):
+                prefix = _server_root_prefix(client.metrics_path)
+                for path, key, src in (
+                    (f"{prefix}/props", "total_slots", "llamacpp:/props"),
+                    (f"{prefix}/get_server_info", "max_running_requests", "sglang:/get_server_info"),
+                ):
+                    try:
+                        st_p, p_data = client.get_json(path, timeout=1.5)
+                        if st_p == 200 and isinstance(p_data, dict):
+                            val = p_data.get(key)
+                            if isinstance(val, int) and val > 0:
+                                extra["max_concurrency"] = val
+                                extra["max_concurrency_source"] = src
+                                break
+                    except Exception:
+                        continue
+
             return (ids[0] if ids else None), ids, extra
     except Exception:
         pass

@@ -1024,6 +1024,93 @@ class TestTokbench(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
 
+    def test_auto_select_mixed_scenario_from_server_capabilities(self) -> None:
+        from tokbench.client import OpenAISSEClient
+        from tokbench.scenarios import select_default_mixed_scenario
+        from tokbench.telemetry import discover_model
+
+        # 1. Pure ladder mapping checks
+        self.assertEqual(select_default_mixed_scenario(None), ("mixed-c32", None))
+        self.assertEqual(select_default_mixed_scenario(4), ("mixed-c4", None))
+        self.assertEqual(select_default_mixed_scenario(8), ("mixed-c8", None))
+        self.assertEqual(select_default_mixed_scenario(16), ("mixed-c16", None))
+        self.assertEqual(select_default_mixed_scenario(24), ("mixed-c32", 24))
+        self.assertEqual(select_default_mixed_scenario(32), ("mixed-c32", None))
+        self.assertEqual(select_default_mixed_scenario(64), ("mixed-c64", None))
+        self.assertEqual(select_default_mixed_scenario(512), ("mixed-c64", None))
+
+        # 2. Probe Flare (/v1/models), llama.cpp (/props), and SGLang (/get_server_info)
+        for kind, expected_mc in (("flare", 8), ("llamacpp", 16), ("sglang", 256)):
+            class CapHandler(BaseHTTPRequestHandler):
+                def log_message(self, fmt: str, *args: Any) -> None:
+                    pass
+
+                def do_GET(self) -> None:
+                    if self.path == "/v1/models":
+                        item: dict[str, Any] = {"id": "CapModel"}
+                        if kind == "flare":
+                            item["flare"] = {"max_concurrency": 8, "prefill_chunk_size": 16384}
+                        body = json.dumps({"object": "list", "data": [item]}).encode()
+                    elif kind == "llamacpp" and self.path == "/props":
+                        body = json.dumps({"total_slots": 16}).encode()
+                    elif kind == "sglang" and self.path == "/get_server_info":
+                        body = json.dumps({"max_running_requests": 256}).encode()
+                    else:
+                        self.send_response(404)
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+                        return
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+
+                def do_POST(self) -> None:
+                    length = int(self.headers.get("Content-Length", "0"))
+                    _ = self.rfile.read(length)
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.end_headers()
+                    self.wfile.write(
+                        b'data: {"choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":"stop"}],'
+                        b'"usage":{"prompt_tokens":16,"completion_tokens":4}}\n\n'
+                        b"data: [DONE]\n\n"
+                    )
+                    self.wfile.flush()
+
+            srv = ThreadingHTTPServer(("127.0.0.1", 0), CapHandler)
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            client = OpenAISSEClient(f"http://127.0.0.1:{srv.server_port}", keep_alive=False)
+            try:
+                mdl, _, caps = discover_model(client)
+                self.assertEqual(mdl, "CapModel")
+                self.assertEqual(caps.get("max_concurrency"), expected_mc)
+                if kind == "flare":
+                    # End-to-end zero-scenario CLI run auto-selects mixed-c8!
+                    with tempfile.TemporaryDirectory() as td:
+                        out_json = Path(td) / "auto.json"
+                        proc = subprocess.run(
+                            [
+                                sys.executable, str(ROOT / "tokbench.py"),
+                                f"http://127.0.0.1:{srv.server_port}",
+                                "--warmup", "0.1", "-d", "0.5", "--drain", "0.5",
+                                "--prompt-scale", "0.05", "--output-scale", "0.1",
+                                "--no-tui", "--no-color", "-o", str(out_json),
+                            ],
+                            capture_output=True, text=True, check=False,
+                        )
+                        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                        self.assertIn("Auto-selected mixed-c8", proc.stderr)
+                        saved = json.loads(out_json.read_text(encoding="utf-8"))
+                        self.assertEqual(saved["config"]["scenario_name"], "mixed-c8")
+                        self.assertEqual(saved["primary"]["concurrency"], 8)
+            finally:
+                client.close()
+                srv.shutdown()
+                srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

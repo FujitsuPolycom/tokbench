@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from . import __version__
+from .client import OpenAISSEClient
 from .compare import (
     evaluate_regression,
     format_baseline_delta,
@@ -25,7 +26,8 @@ from .compare import (
 )
 from .engine import parse_duration_seconds, run_benchmark
 from .report import write_html_report
-from .scenarios import SCENARIOS, load_scenario
+from .scenarios import SCENARIOS, load_scenario, select_default_mixed_scenario
+from .telemetry import discover_model
 from .tui import should_use_tui
 from .tui_launcher import run_interactive_launcher
 
@@ -127,6 +129,7 @@ def cmd_run(args: argparse.Namespace) -> int:
             raise SystemExit(f"Error: failed to load --baseline {baseline_path!r}: {exc}")
 
     base_url = _ensure_http_url(args.base_url or args.url)
+    scenario_explicit = args.scenario is not None
 
     # Interactive menu if explicitly requested via --menu (or zero-arg TTY launch)
     if getattr(args, "menu", False):
@@ -135,7 +138,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         else:
             choice = run_interactive_launcher(
                 initial_url=base_url,
-                initial_scenario=args.scenario,
+                initial_scenario=args.scenario or "mixed-c32",
                 initial_concurrency=args.concurrency,
                 initial_duration=args.duration,
                 initial_checkpoint=args.checkpoint,
@@ -144,6 +147,7 @@ def cmd_run(args: argparse.Namespace) -> int:
                 initial_label=args.label,
                 insecure_tls=args.insecure,
                 url_explicit=bool(args.base_url or args.url),
+                scenario_explicit=scenario_explicit,
             )
             if choice.action == "quit":
                 return 0
@@ -166,6 +170,37 @@ def cmd_run(args: argparse.Namespace) -> int:
                 args.api_key = choice.api_key
             if choice.model is not None:
                 args.model = choice.model
+
+    if args.scenario is None:
+        if args.concurrency is not None and args.concurrency > 0:
+            args.scenario, _ = select_default_mixed_scenario(args.concurrency)
+        else:
+            caps: dict[str, Any] = {}
+            probe_client = OpenAISSEClient(
+                base_url,
+                api_key=args.api_key,
+                timeout_seconds=min(3.0, max(0.5, float(args.timeout))),
+                insecure_tls=args.insecure,
+                keep_alive=False,
+            )
+            try:
+                _, _, caps = discover_model(probe_client)
+            except Exception:
+                caps = {}
+            finally:
+                probe_client.close()
+            mc = caps.get("max_concurrency")
+            auto_scen, auto_c = select_default_mixed_scenario(mc if isinstance(mc, int) else None)
+            args.scenario = auto_scen
+            if auto_c is not None:
+                args.concurrency = auto_c
+            if isinstance(mc, int) and mc > 0 and not args.quiet:
+                eff_c = auto_c or SCENARIOS[auto_scen]["concurrency"]
+                src = caps.get("max_concurrency_source") or "server"
+                sys.stderr.write(
+                    f"Auto-selected {auto_scen} (C={eff_c}, server max_concurrency={mc} via {src})\n"
+                )
+                sys.stderr.flush()
 
     scenario = load_scenario(args.scenario)
     extra_body: dict[str, Any] | None = None
@@ -380,7 +415,11 @@ def build_parser() -> argparse.ArgumentParser:
     sp_run.add_argument("--base-url", default=None, help="Server base URL (overrides positional url; default: http://127.0.0.1:8000)")
     sp_run.add_argument("--model", help="Model ID (auto-discovered from GET /v1/models if omitted)")
     sp_run.add_argument("--api-key", help="Optional Bearer API key")
-    sp_run.add_argument("--scenario", default="mixed-c32", help="Built-in scenario name or path to custom scenario JSON (default: mixed-c32)")
+    sp_run.add_argument(
+        "--scenario",
+        default=None,
+        help="Built-in scenario name or path to custom scenario JSON (default: auto-match server max concurrency, fallback mixed-c32)",
+    )
     sp_run.add_argument("--mode", choices=("closed-loop", "open-loop", "sweep", "suite"), help="Override scenario driving mode")
     sp_run.add_argument("-c", "--concurrency", type=int, help="Override concurrency (or max in-flight cap in open-loop)")
     sp_run.add_argument("--rps", type=float, help="Override request arrival rate (req/s) for open-loop mode")

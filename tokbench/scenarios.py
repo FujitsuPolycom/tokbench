@@ -710,3 +710,32 @@ def assign_lanes(classes: list[dict[str, Any]], concurrency: int) -> list[dict[s
                 if len(assigned) == concurrency:
                     break
     return assigned
+
+
+_MIXED_CONCURRENCY_LADDER: tuple[tuple[int, str], ...] = (
+    (4, "mixed-c4"),
+    (8, "mixed-c8"),
+    (16, "mixed-c16"),
+    (32, "mixed-c32"),
+    (64, "mixed-c64"),
+)
+
+
+def select_default_mixed_scenario(max_concurrency: int | None) -> tuple[str, int | None]:
+    """Pick the built-in mixed-load scenario matching a server's advertised max concurrency.
+
+    Returns ``(scenario_name, concurrency_override)``:
+    - Unknown / invalid ``max_concurrency`` -> ``("mixed-c32", None)``.
+    - Caps auto-selection at ``64`` (``mixed-c64``) so huge server limits (e.g. 256/1024)
+      don't spawn hundreds of client threads on a zero-flag run.
+    - Exact powers of two (4, 8, 16, 32, 64) select the matching ``mixed-cN`` with no override.
+    - Non-ladder values (e.g. 24 or 12) select the smallest ladder template ``>= C`` with
+      ``concurrency_override = C`` so lane weights preserve balanced traffic proportions at exact C.
+    """
+    if max_concurrency is None or max_concurrency <= 0:
+        return "mixed-c32", None
+    capped = min(int(max_concurrency), 64)
+    for tier_c, name in _MIXED_CONCURRENCY_LADDER:
+        if capped <= tier_c:
+            return name, (None if capped == tier_c else capped)
+    return "mixed-c64", None
