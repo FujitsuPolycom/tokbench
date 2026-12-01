@@ -34,6 +34,11 @@ _CLASS_COLOR = {
     "agentic_multiturn": _MAGENTA,
     "heavy_prefill": _YELLOW,
     "long_decode": _BLUE,
+    "structured_json": _GREEN,
+    "vision": _CYAN,
+    "doc_small": _BRIGHT_CYAN,
+    "doc_medium": _YELLOW,
+    "doc_large": _MAGENTA,
 }
 
 _NON_FLARE_INTERNALS_TITLES = {
@@ -48,6 +53,11 @@ _SLO_CLASS_LABELS = {
     "agentic_multiturn": "Code",
     "long_decode": "Long",
     "heavy_prefill": "Docs",
+    "structured_json": "JSON",
+    "vision": "Vis",
+    "doc_small": "DocS",
+    "doc_medium": "DocM",
+    "doc_large": "DocL",
 }
 
 _SLO_DEFAULT_TTFT_MS_BY_CLASS: dict[str, float] = {
@@ -55,6 +65,11 @@ _SLO_DEFAULT_TTFT_MS_BY_CLASS: dict[str, float] = {
     "agentic_multiturn": 3000.0,
     "long_decode": 3000.0,
     "heavy_prefill": 10000.0,
+    "structured_json": 3000.0,
+    "vision": 6000.0,
+    "doc_small": 3000.0,
+    "doc_medium": 8000.0,
+    "doc_large": 20000.0,
 }
 _SLO_DEFAULT_TTFT_MS = 2500.0
 _SLO_DEFAULT_MIN_USER_TOK_S = 15.0
@@ -481,6 +496,39 @@ def _fmt_med_range(stat: dict[str, Any] | None, *, digits: int = 1, suffix: str 
     return f"{med} [{lo}..{hi}]"
 
 
+def _path_basename(raw: Any) -> str:
+    text = str(raw or "").strip()
+    if not text:
+        return ""
+    norm = text.replace("\\", "/")
+    return Path(norm).name or text
+
+
+def _sanity_json_valid_pct(sanity: dict[str, Any] | None) -> float | None:
+    if not isinstance(sanity, dict):
+        return None
+    j_chk = int(sanity.get("json_checked") or 0)
+    if j_chk <= 0:
+        return None
+    if sanity.get("json_valid_pct") is not None:
+        return float(sanity["json_valid_pct"])
+    return int(sanity.get("json_valid_count") or 0) / j_chk * 100.0
+
+
+def _format_canary_label(canary: dict[str, Any]) -> tuple[str, bool]:
+    passed = bool(canary.get("passed"))
+    total = int(canary.get("total_probes") or 0)
+    post_ok = int(canary.get("post_passed") or 0)
+    if passed:
+        lbl = f"PASS {post_ok}/{total}" if total > 0 else "PASS"
+        return lbl, True
+    lbl = f"FAIL {post_ok}/{total}" if total > 0 else "FAIL"
+    drift = int(canary.get("drift_count") or 0)
+    if drift > 0:
+        lbl = f"{lbl} ({drift} drift)"
+    return lbl, False
+
+
 def format_single_summary(
     artifact: dict[str, Any],
     *,
@@ -539,14 +587,24 @@ def format_single_summary(
         else f"{st['measure_seconds']}s"
     )
     partial_hdr_badge = f"  {st_c.wrap('[PARTIAL]', _BOLD, _YELLOW)}" if stopped_early else ""
+    meta_line_parts = [
+        f"Window {win_lbl} (wall {artifact['wall_elapsed_seconds']}s)",
+        f"Seed {cfg['seed']}",
+        f"fp {cfg['workload_fingerprint']}",
+    ]
+    if cfg.get("transport") == "async":
+        meta_line_parts.append("transport async")
+    prompts_base = _path_basename(cfg.get("prompts_file"))
+    if prompts_base:
+        meta_line_parts.append(f"trace {prompts_base}")
+    corpus_base = _path_basename(cfg.get("corpus_dir"))
+    if corpus_base:
+        meta_line_parts.append(f"corpus {corpus_base}")
     lines: list[str] = [
         f"{st_c.wrap('TOKBENCH', _BOLD, _WHITE)}  {st_c.dim('│')}  {id_hdr}  {st_c.dim('│')}  "
         f"{st_c.wrap(cfg['scenario_name'], _CYAN)} ({st['stage_name']} · {cfg['mode']})  {st_c.dim('│')}  "
         f"{st_c.wrap(eng.upper(), _BOLD, eng_col)}{partial_hdr_badge}",
-        st_c.dim(
-            f"Window {win_lbl} (wall {artifact['wall_elapsed_seconds']}s) · "
-            f"Seed {cfg['seed']} · fp {cfg['workload_fingerprint']}"
-        ) + hw_note,
+        st_c.dim(" · ".join(meta_line_parts)) + hw_note,
     ]
 
     # Full-Diagnostic Suite Scorecard (when mode == "suite")
@@ -701,6 +759,40 @@ def format_single_summary(
             f"queue wait p50 {q50} p99 {q99} · "
             f"cap-blocked {cap_s}"
         )
+
+    sanity = st.get("sanity") if isinstance(st.get("sanity"), dict) else None
+    canary = artifact.get("canary") if isinstance(artifact.get("canary"), dict) and artifact.get("canary") else None
+    if sanity and int(sanity.get("checked_count") or 0) > 0:
+        clean_pct = float(sanity.get("clean_pct", 100.0))
+        clean_col = _GREEN if clean_pct >= 99.0 else (_YELLOW if clean_pct >= 95.0 else _RED)
+        loops_n = int(sanity.get("loop_count") or 0)
+        garb_n = int(sanity.get("garbled_count") or 0)
+        empty_n = int(sanity.get("empty_count") or 0)
+        loops_s = st_c.wrap(f"{loops_n} loops", _BOLD, _RED) if loops_n else "0 loops"
+        garb_s = st_c.wrap(f"{garb_n} garbled", _BOLD, _RED) if garb_n else "0 garbled"
+        empty_s = st_c.wrap(f"{empty_n} empty", _BOLD, _RED) if empty_n else "0 empty"
+        san_line = (
+            f"  {st_c.dim('Sanity    ')} "
+            f"{st_c.wrap(f'{clean_pct:.1f}%', _BOLD, clean_col)} clean "
+            f"({loops_s} · {garb_s} · {empty_s})"
+        )
+        json_pct = _sanity_json_valid_pct(sanity)
+        json_trunc = int(sanity.get("json_truncated_count") or 0)
+        if json_pct is not None:
+            json_s = st_c.grade_pct_high_good(json_pct, good=99.0, warn=95.0)
+            trunc_s = st_c.dim(f" ({json_trunc} trunc)") if json_trunc else ""
+            san_line += f" · JSON {json_s}{trunc_s}"
+        elif json_trunc > 0:
+            san_line += f" · JSON {st_c.wrap(f'n/a ({json_trunc} trunc)', _YELLOW)}"
+        if canary is not None:
+            can_lbl, can_ok = _format_canary_label(canary)
+            can_s = st_c.wrap(can_lbl, _BOLD, _GREEN if can_ok else _RED)
+            san_line += f" · Canary {can_s}"
+        lines.append(san_line)
+    elif canary is not None:
+        can_lbl, can_ok = _format_canary_label(canary)
+        can_s = st_c.wrap(can_lbl, _BOLD, _GREEN if can_ok else _RED)
+        lines.append(f"  {st_c.dim('Canary    ')} {can_s}")
 
     # Multi-Repeat Summary (when --repeats > 1 or --discard-first)
     rep = artifact.get("repeats")
@@ -986,11 +1078,27 @@ def format_single_summary(
     all_diags: list[dict[str, Any]] = list(st.get("client_diagnostics") or [])
     if tel.get("diagnostics"):
         all_diags.extend(tel["diagnostics"])
-    if all_diags:
+    sanity_issues = list((sanity.get("sample_issues") or [])[:3]) if sanity else []
+    if all_diags or sanity_issues:
         lines.append("")
         lines.append(st_c.section("Workload Diagnostics"))
         for d in all_diags:
             lines.extend(_wrap_finding(st_c.badge(d["severity"]), d["area"], d["message"], width=bar_w, st_c=st_c))
+        for iss in sanity_issues:
+            if not isinstance(iss, dict):
+                continue
+            req_id = str(iss.get("request_id") or "?")
+            cls_s = str(iss.get("class") or "")
+            tags = ", ".join(str(x) for x in (iss.get("issues") or [])) or "issue"
+            raw_exc = str(iss.get("excerpt") or "").replace("\r", " ").replace("\n", " ").strip()
+            if len(raw_exc) > 72:
+                raw_exc = raw_exc[:69] + "..."
+            cls_part = f"/{cls_s}" if cls_s else ""
+            exc_part = f': "{raw_exc}"' if raw_exc else ""
+            lines.append(
+                f"  {st_c.wrap('!', _BOLD, _YELLOW)} {st_c.dim('sanity')} "
+                f"[{req_id}{cls_part}] {st_c.wrap(tags, _RED)}{exc_part}"
+            )
 
     if cmp_d.get("sample_errors"):
         lines.append("")
@@ -1264,6 +1372,37 @@ def _format_share_card(
             )
         )
 
+    sanity_card = st.get("sanity") if isinstance(st.get("sanity"), dict) else None
+    canary_card = artifact.get("canary") if isinstance(artifact.get("canary"), dict) and artifact.get("canary") else None
+    has_san_card = bool(sanity_card and int(sanity_card.get("checked_count") or 0) > 0)
+    clean_card_pct = float(sanity_card.get("clean_pct", 100.0)) if has_san_card else 100.0
+    json_card_pct = _sanity_json_valid_pct(sanity_card) if has_san_card else None
+    json_card_trunc = int(sanity_card.get("json_truncated_count") or 0) if has_san_card else 0
+    if (
+        (has_san_card and (clean_card_pct < 100.0 or json_card_pct is not None or json_card_trunc > 0))
+        or (canary_card is not None)
+    ):
+        int_parts: list[str] = []
+        if has_san_card:
+            c_col = _GREEN if clean_card_pct >= 99.0 else (_YELLOW if clean_card_pct >= 95.0 else _RED)
+            int_parts.append(f"{st_c.wrap(f'{clean_card_pct:.1f}%', _BOLD, c_col)} clean")
+            if json_card_pct is not None:
+                j_s = st_c.grade_pct_high_good(json_card_pct, good=99.0, warn=95.0)
+                t_s = st_c.dim(f" ({json_card_trunc} trunc)") if json_card_trunc else ""
+                int_parts.append(f"{st_c.dim('JSON')} {j_s}{t_s}")
+            elif json_card_trunc > 0:
+                int_parts.append(f"{st_c.dim('JSON')} {st_c.wrap(f'n/a ({json_card_trunc} trunc)', _YELLOW)}")
+        if canary_card is not None:
+            can_lbl, can_ok = _format_canary_label(canary_card)
+            can_styled = st_c.wrap(can_lbl, _BOLD, _GREEN if can_ok else _RED)
+            if has_san_card:
+                int_parts.append(f"{st_c.dim('Canary')} {can_styled}")
+            else:
+                int_parts.append(can_styled)
+        row_lbl = "Sanity  " if has_san_card else "Canary  "
+        sep_dot = f" {st_c.dim('·')} "
+        out.append(_box_row(f"{st_c.dim(row_lbl)} {sep_dot.join(int_parts)}"))
+
     avg_in_s = _fmt_short_tok(cmp_d.get("avg_prompt_tokens"))
     avg_out_s = _fmt_short_tok(cmp_d.get("avg_completion_tokens"))
     eos_v = cmp_d.get("early_eos_pct")
@@ -1352,6 +1491,55 @@ def format_comparison(
     add_metric("Cache hit % (reported)", lambda p: p["comparability"]["reported_cache_hit_pct"], suffix="%", neutral=True)
     add_metric("Early EOS %", lambda p: p["comparability"]["early_eos_pct"], suffix="%", neutral=True)
     add_metric("Error rate %", lambda p: p["comparability"]["error_rate_pct"], suffix="%", lower_is_better=True)
+
+    has_sanity = any(
+        isinstance(p.get("sanity"), dict) and int(p["sanity"].get("checked_count") or 0) > 0
+        for p in primaries
+    )
+    if has_sanity:
+        add_metric(
+            "Sanity clean %",
+            lambda p: (
+                p["sanity"].get("clean_pct")
+                if isinstance(p.get("sanity"), dict) and int(p["sanity"].get("checked_count") or 0) > 0
+                else None
+            ),
+            suffix="%",
+            lower_is_better=False,
+        )
+
+    has_json_sanity = any(
+        isinstance(p.get("sanity"), dict) and int(p["sanity"].get("json_checked") or 0) > 0
+        for p in primaries
+    )
+    if has_json_sanity:
+        add_metric(
+            "JSON valid %",
+            lambda p: _sanity_json_valid_pct(p.get("sanity")),
+            suffix="%",
+            lower_is_better=False,
+        )
+
+    has_canary = any(isinstance(a.get("canary"), dict) and bool(a["canary"]) for a in artifacts)
+    if has_canary:
+        canary_cells: list[str] = []
+        canary_bools: list[bool | None] = []
+        for a in artifacts:
+            c = a.get("canary")
+            if isinstance(c, dict) and c:
+                can_lbl, can_ok = _format_canary_label(c)
+                canary_cells.append(can_lbl)
+                canary_bools.append(can_ok)
+            else:
+                canary_cells.append("-")
+                canary_bools.append(None)
+        can_delta, can_sent = "-", "neutral"
+        if len(canary_bools) == 2 and canary_bools[0] is not None and canary_bools[1] is not None:
+            if canary_bools[0] and not canary_bools[1]:
+                can_delta, can_sent = "REGRESSED", "bad"
+            elif not canary_bools[0] and canary_bools[1]:
+                can_delta, can_sent = "FIXED", "good"
+        rows.append(("Canary", canary_cells, can_delta, can_sent))
 
     has_repeats = any(
         isinstance(a.get("repeats"), dict)
@@ -1678,6 +1866,62 @@ def evaluate_regression(
         is_pp=True,
         unit="%",
     )
+
+    b_san = b_pri.get("sanity") if isinstance(b_pri.get("sanity"), dict) else None
+    c_san = c_pri.get("sanity") if isinstance(c_pri.get("sanity"), dict) else None
+    b_clean = (
+        float(b_san["clean_pct"])
+        if (b_san and int(b_san.get("checked_count") or 0) > 0 and b_san.get("clean_pct") is not None)
+        else None
+    )
+    c_clean = (
+        float(c_san["clean_pct"])
+        if (c_san and int(c_san.get("checked_count") or 0) > 0 and c_san.get("clean_pct") is not None)
+        else None
+    )
+    if b_clean is not None and c_clean is not None:
+        san_diff = round(c_clean - b_clean, 2)
+        san_reg = ((b_clean - c_clean) > 2.0) or (b_clean >= 98.0 and c_clean < 95.0)
+        checks.append({
+            "metric": "Sanity clean %",
+            "baseline": b_clean,
+            "candidate": c_clean,
+            "delta_pct": san_diff,
+            "regressed": san_reg,
+            "unit": "%",
+        })
+        if san_reg:
+            s_sign = "+" if san_diff >= 0 else ""
+            failures.append(
+                f"Sanity clean % regressed {s_sign}{san_diff:.1f}pp "
+                f"({b_clean:.1f}% -> {c_clean:.1f}%; limit -2.0pp, floor 95.0%)"
+            )
+
+    b_can = baseline.get("canary") if isinstance(baseline.get("canary"), dict) and baseline.get("canary") else None
+    c_can = candidate.get("canary") if isinstance(candidate.get("canary"), dict) and candidate.get("canary") else None
+    if c_can is not None:
+        can_failed = c_can.get("passed") is False
+        b_can_val = (1.0 if b_can.get("passed") else 0.0) if (b_can is not None and "passed" in b_can) else None
+        c_can_val = 0.0 if can_failed else 1.0
+        checks.append({
+            "metric": "Canary",
+            "baseline": b_can_val,
+            "candidate": c_can_val,
+            "delta_pct": None,
+            "regressed": can_failed,
+            "unit": "",
+        })
+        if can_failed:
+            tot_p = int(c_can.get("total_probes") or 0)
+            post_p = int(c_can.get("post_passed") or 0)
+            drift_n = int(c_can.get("drift_count") or 0)
+            det_parts: list[str] = []
+            if tot_p > 0:
+                det_parts.append(f"{post_p}/{tot_p} post-load passed")
+            if drift_n > 0:
+                det_parts.append(f"{drift_n} drifted")
+            det_txt = f" ({', '.join(det_parts)})" if det_parts else ""
+            failures.append(f"Canary integrity check FAILED{det_txt}")
 
     # Check matching stages when both artifacts are multi-stage (e.g., full-diagnostic / sweep)
     b_stages = baseline.get("stages") or []

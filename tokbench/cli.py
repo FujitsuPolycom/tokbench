@@ -108,6 +108,22 @@ def _ensure_http_url(raw: str | None) -> str:
 
 
 def cmd_run(args: argparse.Namespace) -> int:
+    # Validate --prompts, --replay-timing, --corpus-dir, and --template before running
+    prompts_file = getattr(args, "prompts", None)
+    replay_timing = bool(getattr(args, "replay_timing", False))
+    corpus_dir = getattr(args, "corpus_dir", None)
+    prompt_template = getattr(args, "template", None)
+    if corpus_dir and prompts_file:
+        raise SystemExit("Error: --corpus-dir cannot be combined with --prompts.")
+    if prompt_template and not corpus_dir:
+        raise SystemExit("Error: --template requires --corpus-dir <folder>.")
+    if replay_timing and not prompts_file:
+        raise SystemExit("Error: --replay-timing requires --prompts <file>.")
+    if prompts_file and not Path(prompts_file).is_file():
+        raise SystemExit(f"Error: --prompts file not found: {prompts_file}")
+    if corpus_dir and not Path(corpus_dir).is_dir():
+        raise SystemExit(f"Error: --corpus-dir folder not found: {corpus_dir}")
+
     # Validate --baseline and --fail-on-regression before running the benchmark
     baseline_path = getattr(args, "baseline", None)
     fail_on_reg_raw = getattr(args, "fail_on_regression", None)
@@ -172,7 +188,27 @@ def cmd_run(args: argparse.Namespace) -> int:
                 args.model = choice.model
 
     if args.scenario is None:
-        if args.concurrency is not None and args.concurrency > 0:
+        if corpus_dir:
+            args.scenario = "doc-analysis"
+            if args.concurrency is None:
+                caps: dict[str, Any] = {}
+                probe_client = OpenAISSEClient(
+                    base_url,
+                    api_key=args.api_key,
+                    timeout_seconds=min(3.0, max(0.5, float(args.timeout))),
+                    insecure_tls=args.insecure,
+                    keep_alive=False,
+                )
+                try:
+                    _, _, caps = discover_model(probe_client)
+                except Exception:
+                    caps = {}
+                finally:
+                    probe_client.close()
+                mc = caps.get("max_concurrency")
+                if isinstance(mc, int) and 0 < mc < SCENARIOS["doc-analysis"]["concurrency"]:
+                    args.concurrency = mc
+        elif args.concurrency is not None and args.concurrency > 0:
             args.scenario, _ = select_default_mixed_scenario(args.concurrency)
         else:
             caps: dict[str, Any] = {}
@@ -286,6 +322,12 @@ def cmd_run(args: argparse.Namespace) -> int:
         checkpoint_cb=None if use_tui else _make_checkpoint_printer(args.quiet),
         repeats=args.repeats,
         discard_first=args.discard_first,
+        prompts_file=prompts_file,
+        replay_timing=replay_timing,
+        corpus_dir=corpus_dir,
+        prompt_template=prompt_template,
+        transport=getattr(args, "transport", "auto"),
+        run_canary=bool(getattr(args, "canary", False)),
     )
 
     if not args.quiet and not use_tui:
@@ -459,6 +501,37 @@ def build_parser() -> argparse.ArgumentParser:
     sp_run.add_argument("--temperature", type=float, help="Override sampling temperature (default: 0.0 for deterministic comparability)")
     sp_run.add_argument("--echo-assistant", action="store_true", help="Echo real server replies in multi-turn sessions (enabled by default on built-in agentic classes)")
     sp_run.add_argument("--extra-body", help="Optional JSON object merged into every chat completion request body")
+    sp_run.add_argument(
+        "--prompts",
+        default=None,
+        help="Replay real prompts from a JSONL/JSON trace (OpenAI chat, ShareGPT, or simple prompt format)",
+    )
+    sp_run.add_argument(
+        "--replay-timing",
+        action="store_true",
+        help="Replay trace timestamp_s arrival offsets in open-loop mode (requires --prompts)",
+    )
+    sp_run.add_argument(
+        "--corpus-dir",
+        default=None,
+        help="Recursively load local text documents/reports from a folder as one-shot analysis prompts",
+    )
+    sp_run.add_argument(
+        "--template",
+        default=None,
+        help="Prompt template for --corpus-dir supporting {{doc}}/{{this}} and {{filename}}",
+    )
+    sp_run.add_argument(
+        "--transport",
+        choices=("auto", "async", "threads"),
+        default="auto",
+        help="HTTP client transport (auto switches to asyncio at C>=64 for high concurrency)",
+    )
+    sp_run.add_argument(
+        "--canary",
+        action="store_true",
+        help="Run deterministic pre/post integrity canary probes to detect load-induced output corruption",
+    )
     sp_run.add_argument("--no-stream-options", action="store_true", help="Do not send stream_options={include_usage:true}")
     sp_run.add_argument("--insecure", action="store_true", help="Skip TLS certificate verification for self-signed HTTPS servers")
     sp_run.add_argument("--timeout", type=float, default=180.0, help="Per-request HTTP socket timeout in seconds")

@@ -9,10 +9,14 @@ process the exact same token streams.
 
 from __future__ import annotations
 
+import copy
 import hashlib
+import json
 import random
 from dataclasses import dataclass, field
 from typing import Any
+
+from .media import generate_synthetic_png_data_uri
 
 # Calibrated ~3.05 chars/token for dense Rust/telemetry technical blocks on
 # DeepSeek/Qwen/Llama BPE tokenizers (prevents +25-40% prompt overshoot).
@@ -53,6 +57,159 @@ AGENTIC_TOOLS: list[dict[str, Any]] = [
         },
     },
 ]
+
+# Deterministic nested strict JSON Schemas for `structured_json` workloads.
+# Every object level declares `required` + `additionalProperties: False` so
+# strict constrained-decoding backends (xgrammar, llguidance, outlines, OpenAI)
+# compile and enforce the grammar cleanly.
+STRUCTURED_SCHEMAS: dict[str, dict[str, Any]] = {
+    "incident_triage": {
+        "type": "object",
+        "properties": {
+            "incident_id": {"type": "string"},
+            "severity": {"type": "string", "enum": ["sev1", "sev2", "sev3", "sev4"]},
+            "primary_subsystem": {"type": "string"},
+            "root_cause": {
+                "type": "object",
+                "properties": {
+                    "category": {
+                        "type": "string",
+                        "enum": ["scheduling", "kv_memory", "transport", "kernel_stall", "config"],
+                    },
+                    "summary": {"type": "string"},
+                    "confidence_pct": {"type": "integer", "minimum": 0, "maximum": 100},
+                },
+                "required": ["category", "summary", "confidence_pct"],
+                "additionalProperties": False,
+            },
+            "metrics_snapshot": {
+                "type": "object",
+                "properties": {
+                    "ttft_p99_ms": {"type": "number"},
+                    "itl_p99_ms": {"type": "number"},
+                    "gpu_busy_pct": {"type": "number"},
+                },
+                "required": ["ttft_p99_ms", "itl_p99_ms", "gpu_busy_pct"],
+                "additionalProperties": False,
+            },
+            "remediation_steps": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "step": {"type": "string"},
+                        "owner_subsystem": {"type": "string"},
+                        "estimated_risk": {"type": "string", "enum": ["low", "medium", "high"]},
+                    },
+                    "required": ["step", "owner_subsystem", "estimated_risk"],
+                    "additionalProperties": False,
+                },
+            },
+            "requires_rollback": {"type": "boolean"},
+        },
+        "required": [
+            "incident_id",
+            "severity",
+            "primary_subsystem",
+            "root_cause",
+            "metrics_snapshot",
+            "remediation_steps",
+            "requires_rollback",
+        ],
+        "additionalProperties": False,
+    },
+    "service_config_audit": {
+        "type": "object",
+        "properties": {
+            "audit_id": {"type": "string"},
+            "compliant": {"type": "boolean"},
+            "risk_score": {"type": "integer", "minimum": 0, "maximum": 100},
+            "findings": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "module_id": {"type": "string"},
+                        "severity": {"type": "string", "enum": ["info", "warn", "critical"]},
+                        "parameter": {"type": "string"},
+                        "recommendation": {"type": "string"},
+                    },
+                    "required": ["module_id", "severity", "parameter", "recommendation"],
+                    "additionalProperties": False,
+                },
+            },
+            "resource_budget": {
+                "type": "object",
+                "properties": {
+                    "max_concurrency": {"type": "integer", "minimum": 1},
+                    "kv_headroom_pct": {"type": "number"},
+                    "chunk_tokens": {"type": "integer", "minimum": 64},
+                },
+                "required": ["max_concurrency", "kv_headroom_pct", "chunk_tokens"],
+                "additionalProperties": False,
+            },
+            "next_review_hours": {"type": "integer", "minimum": 1},
+        },
+        "required": [
+            "audit_id",
+            "compliant",
+            "risk_score",
+            "findings",
+            "resource_budget",
+            "next_review_hours",
+        ],
+        "additionalProperties": False,
+    },
+    "perf_patch_plan": {
+        "type": "object",
+        "properties": {
+            "plan_id": {"type": "string"},
+            "target_operation": {"type": "string"},
+            "expected_impact": {
+                "type": "object",
+                "properties": {
+                    "ttft_reduction_pct": {"type": "number"},
+                    "throughput_gain_pct": {"type": "number"},
+                    "memory_delta_mb": {"type": "number"},
+                },
+                "required": ["ttft_reduction_pct", "throughput_gain_pct", "memory_delta_mb"],
+                "additionalProperties": False,
+            },
+            "edits": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "module": {"type": "string"},
+                        "change_type": {
+                            "type": "string",
+                            "enum": ["lock_removal", "batching", "caching", "memory_layout", "admission"],
+                        },
+                        "description": {"type": "string"},
+                    },
+                    "required": ["module", "change_type", "description"],
+                    "additionalProperties": False,
+                },
+            },
+            "verification_tests": {
+                "type": "array",
+                "items": {"type": "string"},
+            },
+            "safe_for_canary": {"type": "boolean"},
+        },
+        "required": [
+            "plan_id",
+            "target_operation",
+            "expected_impact",
+            "edits",
+            "verification_tests",
+            "safe_for_canary",
+        ],
+        "additionalProperties": False,
+    },
+}
+
+_STRUCTURED_SCHEMA_NAMES: tuple[str, ...] = tuple(STRUCTURED_SCHEMAS.keys())
 
 _SUBSYSTEMS = (
     "scheduler", "kv-allocator", "ring-transport", "prefix-index", "page-reclaimer",
@@ -127,6 +284,31 @@ _AGENTIC_FOLLOWUPS = (
     "Turn {turn}: Code review flagged a lifetime hazard in `{op}` under concurrent cancellation when `{sub}` runs near capacity. Here are the updated benchmark counters and failing test output. Revise the patch while preserving the constraint: {con}",
     "Turn {turn}: We re-ran C=32 with telemetry enabled. GPU busy moved to {gpu_pct}%, while median ITL changed to {itl_ms}ms and stalls >250ms occurred {stalls} times. Inspect the new module excerpt below and recommend the next targeted optimization.",
     "Turn {turn}: Integrating `{op}` with `{sub}` exposed an edge case when prefix reuse exceeds {reuse_pct}% under memory pressure. Review the stack snapshot below and emit the corrected code and regression test.",
+)
+
+_STRUCTURED_JSON_TASKS: dict[str, str] = {
+    "incident_triage": (
+        "Analyze the telemetry snapshot and source excerpt below and emit ONLY a single strict JSON object "
+        "matching the `incident_triage` schema (no markdown fences, no prose). Populate `incident_id`, "
+        "`severity`, `primary_subsystem`, nested `root_cause`, `metrics_snapshot`, `remediation_steps`, "
+        "and `requires_rollback` accurately from the evidence."
+    ),
+    "service_config_audit": (
+        "Audit the service configuration and telemetry excerpt below and emit ONLY a single strict JSON object "
+        "matching the `service_config_audit` schema (no markdown fences, no prose). Populate `audit_id`, "
+        "`compliant`, `risk_score`, `findings`, nested `resource_budget`, and `next_review_hours`."
+    ),
+    "perf_patch_plan": (
+        "Inspect the performance trace and module code below and emit ONLY a single strict JSON object "
+        "matching the `perf_patch_plan` schema (no markdown fences, no prose). Populate `plan_id`, "
+        "`target_operation`, nested `expected_impact`, concrete `edits`, `verification_tests`, and `safe_for_canary`."
+    ),
+}
+
+_VISION_TASKS = (
+    "Inspect the attached diagnostic telemetry heatmap and layout snapshot. Describe the visual grid structure, color-coded hotspot blocks, and any spatial anomalies relative to the telemetry context below.",
+    "Examine the attached hardware topology and latency distribution image alongside the runtime excerpt below. Identify the dominant visual regions, grid quadrants, and concrete root-cause observations.",
+    "Analyze the attached profiling capture image together with the incident context below. Summarize the key color-band gradients, highlighted rectangular regions, and recommended remediation steps.",
 )
 
 
@@ -214,6 +396,39 @@ def build_technical_body(rng: random.Random, target_tokens: int, *, tag: str) ->
     return text
 
 
+def _hash_message_content(h: Any, content: Any) -> None:
+    """Hash text or multimodal list message content deterministically and fast."""
+    if isinstance(content, str):
+        h.update(content.encode("utf-8"))
+        return
+    if isinstance(content, list):
+        h.update(b"\x02list\x02")
+        for part in content:
+            if isinstance(part, dict):
+                ptype = str(part.get("type", ""))
+                h.update(ptype.encode("utf-8"))
+                h.update(b"\x03")
+                if "text" in part:
+                    h.update(str(part.get("text", "")).encode("utf-8"))
+                elif "image_url" in part:
+                    img_obj = part.get("image_url")
+                    url = img_obj.get("url", "") if isinstance(img_obj, dict) else str(img_obj)
+                    if isinstance(url, str) and len(url) > 2048:
+                        # Fast O(1) deterministic digest of large base64 data URIs
+                        mid = len(url) // 2
+                        sample = f"len={len(url)}|{url[:256]}|{url[mid - 128 : mid + 128]}|{url[-256:]}"
+                        h.update(sample.encode("utf-8"))
+                    else:
+                        h.update(str(url).encode("utf-8"))
+                else:
+                    h.update(json.dumps(part, sort_keys=True, default=str).encode("utf-8"))
+            else:
+                h.update(str(part).encode("utf-8"))
+            h.update(b"\x04")
+        return
+    h.update(str(content if content is not None else "").encode("utf-8"))
+
+
 @dataclass
 class GeneratedRequest:
     """A single deterministic OpenAI chat-completion request ready to send."""
@@ -229,6 +444,8 @@ class GeneratedRequest:
     messages: list[dict[str, Any]]
     tools: list[dict[str, Any]] | None = None
     prompt_fingerprint: str = ""
+    response_format: dict[str, Any] | None = None
+    expected_schema: dict[str, Any] | None = None
 
     def __post_init__(self) -> None:
         if not self.prompt_fingerprint:
@@ -236,8 +453,11 @@ class GeneratedRequest:
             for msg in self.messages:
                 h.update(str(msg.get("role", "")).encode("utf-8"))
                 h.update(b"\x00")
-                h.update(str(msg.get("content", "")).encode("utf-8"))
+                _hash_message_content(h, msg.get("content", ""))
                 h.update(b"\x01")
+            if self.response_format is not None:
+                h.update(b"\x05rf\x05")
+                h.update(json.dumps(self.response_format, sort_keys=True, default=str).encode("utf-8"))
             self.prompt_fingerprint = h.hexdigest()[:16]
 
 
@@ -366,6 +586,10 @@ class DeterministicPromptFactory:
 
         if kind == "agentic_multiturn":
             return self._next_agentic(lane_id, seq, rng, class_spec, max_tokens, req_id)
+        if kind == "structured_json":
+            return self._next_structured_json(lane_id, seq, rng, class_spec, max_tokens, req_id)
+        if kind == "vision":
+            return self._next_vision(lane_id, seq, rng, class_spec, max_tokens, req_id)
 
         target_prompt = self._scale_prompt(self._sample_range(rng, p_min, p_max, skew=skew))
         session_id = f"{self.run_nonce}-{cls_name}-l{lane_id}-s{seq}"
@@ -375,6 +599,12 @@ class DeterministicPromptFactory:
             task = rng.choice(_HEAVY_PREFILL_TASKS)
         elif cls_name == "long_decode":
             task = rng.choice(_LONG_DECODE_TASKS)
+        elif cls_name in ("doc_small", "doc_medium", "doc_large"):
+            task = (
+                "Analyze and give me a concise, structured summary of the supplied technical artifact/report below. "
+                "Cover: (1) core behavior, indicators, or rules defined, (2) key risks, triggers, or anomalies, "
+                "and (3) concrete detection or remediation actions."
+            )
         else:
             task = rng.choice(_INTERACTIVE_TASKS)
 
@@ -407,6 +637,143 @@ class DeterministicPromptFactory:
             turn_index=0,
             session_id=session_id,
             expected_cache_mode=expected_cache,
+            target_prompt_tokens=target_prompt,
+            max_tokens=max_tokens,
+            messages=messages,
+        )
+
+    def _next_structured_json(
+        self,
+        lane_id: int,
+        seq: int,
+        rng: random.Random,
+        class_spec: dict[str, Any],
+        max_tokens: int,
+        req_id: str,
+    ) -> GeneratedRequest:
+        cls_name = class_spec["name"]
+        p_min, p_max = class_spec["prompt_tokens"]
+        skew = class_spec.get("length_skew", "log")
+        target_prompt = self._scale_prompt(self._sample_range(rng, p_min, p_max, skew=skew))
+        session_id = f"{self.run_nonce}-{cls_name}-l{lane_id}-s{seq}"
+        tag = f"{session_id} class={cls_name}"
+
+        requested_schema = class_spec.get("schema_name")
+        if isinstance(requested_schema, str) and requested_schema in STRUCTURED_SCHEMAS:
+            schema_name = requested_schema
+        else:
+            schema_name = rng.choice(_STRUCTURED_SCHEMA_NAMES)
+        schema_obj = copy.deepcopy(STRUCTURED_SCHEMAS[schema_name])
+        task = _STRUCTURED_JSON_TASKS[schema_name]
+
+        shared_pool = class_spec.get("shared_prefix_pool")
+        shared_toks = self._scale_prompt(int(class_spec.get("shared_prefix_tokens", 0))) if shared_pool else 0
+        if shared_pool and shared_toks > 0:
+            pool_slots = max(1, int(class_spec.get("shared_prefix_slots", 2)))
+            slot_idx = self._class_rank(cls_name, lane_id) % pool_slots
+            sys_content = self._get_shared_prefix(str(shared_pool), slot_idx, shared_toks)
+            body_budget = max(64, target_prompt - shared_toks - estimate_tokens(task) - 16)
+            expected_cache = "shared_prefix"
+        else:
+            sys_content = (
+                "You are a precise systems reliability analyzer. "
+                "Respond exclusively with valid JSON conforming strictly to the requested JSON Schema."
+            )
+            body_budget = max(40, target_prompt - estimate_tokens(task) - 16)
+            expected_cache = "cold"
+
+        context = build_technical_body(rng, body_budget, tag=tag)
+        user_content = f"{task}\n\n{context}"
+        messages = [
+            {"role": "system", "content": sys_content},
+            {"role": "user", "content": user_content},
+        ]
+        response_format: dict[str, Any] = {
+            "type": "json_schema",
+            "json_schema": {
+                "name": schema_name,
+                "strict": True,
+                "schema": schema_obj,
+            },
+        }
+        return GeneratedRequest(
+            request_id=req_id,
+            traffic_class=cls_name,
+            lane_id=lane_id,
+            turn_index=0,
+            session_id=session_id,
+            expected_cache_mode=expected_cache,
+            target_prompt_tokens=target_prompt,
+            max_tokens=max_tokens,
+            messages=messages,
+            response_format=response_format,
+            expected_schema=schema_obj,
+        )
+
+    def _pick_image_size(self, rng: random.Random, class_spec: dict[str, Any]) -> tuple[int, int]:
+        raw = class_spec.get("image_sizes")
+        if raw is None:
+            raw = class_spec.get("image_size")
+        if isinstance(raw, (list, tuple)) and raw:
+            if isinstance(raw[0], (list, tuple)) and len(raw[0]) >= 2:
+                chosen = rng.choice(raw)
+                return max(16, int(chosen[0])), max(16, int(chosen[1]))
+            if len(raw) >= 2 and isinstance(raw[0], (int, float)) and isinstance(raw[1], (int, float)):
+                return max(16, int(raw[0])), max(16, int(raw[1]))
+        return 512, 512
+
+    def _next_vision(
+        self,
+        lane_id: int,
+        seq: int,
+        rng: random.Random,
+        class_spec: dict[str, Any],
+        max_tokens: int,
+        req_id: str,
+    ) -> GeneratedRequest:
+        cls_name = class_spec["name"]
+        p_min, p_max = class_spec["prompt_tokens"]
+        skew = class_spec.get("length_skew", "log")
+        target_prompt = self._scale_prompt(self._sample_range(rng, p_min, p_max, skew=skew))
+        session_id = f"{self.run_nonce}-{cls_name}-l{lane_id}-s{seq}"
+        tag = f"{session_id} class={cls_name}"
+
+        img_w, img_h = self._pick_image_size(rng, class_spec)
+        images_per_req = max(1, int(class_spec.get("images_per_request", 1)))
+        # Keep deterministic image seeds inside a bounded pool so repeated lanes
+        # hit media.py's LRU cache instead of re-encoding identical PNGs.
+        img_pool = max(images_per_req, int(class_spec.get("image_pool_size", 16)))
+        base_slot = rng.randrange(img_pool)
+        data_uris: list[str] = []
+        for img_i in range(images_per_req):
+            slot = (base_slot + img_i) % img_pool
+            img_seed = (self.seed * 1315423911 + slot * 2654435761) & 0x7FFFFFFF
+            data_uris.append(generate_synthetic_png_data_uri(img_seed, width=img_w, height=img_h))
+
+        task = rng.choice(_VISION_TASKS)
+        sys_content = (
+            "You are a multimodal systems performance analyst. "
+            "Inspect all attached diagnostic images and telemetry excerpts accurately."
+        )
+        body_budget = max(40, target_prompt - estimate_tokens(task) - 16)
+        context = build_technical_body(rng, body_budget, tag=tag)
+        user_text = f"{task}\n\n[ImageSpec: count={images_per_req} size={img_w}x{img_h}]\n{context}"
+
+        user_parts: list[dict[str, Any]] = [{"type": "text", "text": user_text}]
+        for uri in data_uris:
+            user_parts.append({"type": "image_url", "image_url": {"url": uri}})
+
+        messages: list[dict[str, Any]] = [
+            {"role": "system", "content": sys_content},
+            {"role": "user", "content": user_parts},
+        ]
+        return GeneratedRequest(
+            request_id=req_id,
+            traffic_class=cls_name,
+            lane_id=lane_id,
+            turn_index=0,
+            session_id=session_id,
+            expected_cache_mode="cold",
             target_prompt_tokens=target_prompt,
             max_tokens=max_tokens,
             messages=messages,

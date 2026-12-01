@@ -62,6 +62,10 @@ _SCENARIO_CATCHES: dict[str, str] = {
     "0x90-heavy-mix": "50/50 C=16 heavy-mix (8× 150K-250K 0%-cache cold prefills + 8× multi-turn agents) — tests HoL queueing, aged SRPT & decode floors.",
     "mixed-open": "Open-loop Poisson arrivals with explicit client queue-wait tracking — reveals true queueing & TTFT collapse under load.",
     "sweep-quick": "Staircase (C=1 → 4 → 8 → 16 → 32) mapping throughput scaling vs latency degradation.",
+    "structured-json": "C=24 constrained decoding (16 strict JSON Schema lanes + 8 Chat canaries) — exposes CPU grammar-mask overhead & JSON validity rate.",
+    "vision-mixed": "C=8 multimodal mix (4 synthetic-PNG Vision lanes up to 1024x768 + 4 Chat canaries) — exposes vision encoder HoL decode stalls.",
+    "doc-analysis": "C=16 pure one-shot cold document/TTP/report analysis (1.2K-64K docs, 0% prefix reuse) — exposes bimodal prefill HoL & sustained summary decode.",
+    "high-c128": "High-concurrency C=128 mixed load (40 Chat, 48 Code, 12 Docs, 28 Long) built for large multi-GPU clusters via asyncio client.",
 }
 
 _CLASS_META = {
@@ -69,6 +73,11 @@ _CLASS_META = {
     "agentic_multiturn": ("Code", "Multi-Turn Coding Agent", _MAGENTA),
     "heavy_prefill": ("Docs", "Heavy Prefill", _YELLOW),
     "long_decode": ("Long", "Long Output", _BLUE),
+    "structured_json": ("JSON", "Structured JSON", _GREEN),
+    "vision": ("Vis", "Multimodal Vision", _CYAN),
+    "doc_small": ("DocS", "Small Doc/Rule (1-5K)", _BRIGHT_CYAN),
+    "doc_medium": ("DocM", "Medium Report (6-20K)", _YELLOW),
+    "doc_large": ("DocL", "Large Bundle (22-64K)", _MAGENTA),
 }
 
 

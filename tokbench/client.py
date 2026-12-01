@@ -23,6 +23,18 @@ _STALE_CONN_ERRORS = (
     ssl.SSLZeroReturnError,
 )
 
+MAX_CAPTURE_TEXT_CHARS = 16384
+
+
+def _append_capped_text(parts: list[str], current_len: int, text: str, limit: int = MAX_CAPTURE_TEXT_CHARS) -> int:
+    """Append text into parts without exceeding limit characters total."""
+    if not text or current_len >= limit:
+        return current_len
+    rem = limit - current_len
+    chunk = text if len(text) <= rem else text[:rem]
+    parts.append(chunk)
+    return current_len + len(chunk)
+
 
 @dataclass
 class StreamEvent:
@@ -397,6 +409,9 @@ class OpenAISSEClient:
             body["stream_options"] = {"include_usage": True}
         if req.tools:
             body["tools"] = req.tools
+        response_format = getattr(req, "response_format", None)
+        if response_format:
+            body["response_format"] = response_format
         if self.extra_body:
             for k, v in self.extra_body.items():
                 if k != "stream":  # never allow extra_body to disable SSE streaming
@@ -497,6 +512,8 @@ class OpenAISSEClient:
         saw_done = False
         content_parts: list[str] = []
         reasoning_parts: list[str] = []
+        content_len = 0
+        reasoning_len = 0
         try:
             resp: http.client.HTTPResponse | None = None
             for _attempt in range(2):
@@ -617,10 +634,10 @@ class OpenAISSEClient:
                             raw_count = len(token_ids)
                             if capture_text and isinstance(delta, dict):
                                 if isinstance(delta.get("content"), str) and delta["content"]:
-                                    content_parts.append(delta["content"])
+                                    content_len = _append_capped_text(content_parts, content_len, delta["content"])
                                 r_txt = delta.get("reasoning_content") or delta.get("reasoning")
                                 if isinstance(r_txt, str) and r_txt:
-                                    reasoning_parts.append(r_txt)
+                                    reasoning_len = _append_capped_text(reasoning_parts, reasoning_len, r_txt)
                         elif isinstance(delta, dict):
                             content = delta.get("content")
                             reasoning = delta.get("reasoning_content") or delta.get("reasoning")
@@ -629,13 +646,13 @@ class OpenAISSEClient:
                                 has_content = True
                                 raw_count = 1
                                 if capture_text:
-                                    content_parts.append(content)
+                                    content_len = _append_capped_text(content_parts, content_len, content)
                             elif isinstance(reasoning, str) and len(reasoning) > 0:
                                 has_content = True
                                 is_reasoning = True
                                 raw_count = 1
                                 if capture_text:
-                                    reasoning_parts.append(reasoning)
+                                    reasoning_len = _append_capped_text(reasoning_parts, reasoning_len, reasoning)
                             elif isinstance(tool_calls, list) and len(tool_calls) > 0:
                                 has_content = True
                                 raw_count = 1

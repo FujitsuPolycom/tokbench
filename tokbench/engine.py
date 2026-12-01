@@ -22,6 +22,7 @@ from typing import Any
 from . import SCHEMA_VERSION, __version__
 from .client import OpenAISSEClient, RequestRecord
 from .corpus import DeterministicPromptFactory, GeneratedRequest
+from .sanity import evaluate_canary_pair, run_canary_suite, summarize_sanity
 from .scenarios import assign_lanes
 from .telemetry import TelemetrySidecar, discover_model, flare_kv_stats
 from .tui import LiveMonitor
@@ -31,6 +32,11 @@ SLO_TTFT_MS_BY_CLASS: dict[str, float] = {
     "agentic_multiturn": 3000.0,
     "long_decode": 3000.0,
     "heavy_prefill": 10000.0,
+    "structured_json": 3000.0,
+    "vision": 6000.0,
+    "doc_small": 3000.0,
+    "doc_medium": 8000.0,
+    "doc_large": 20000.0,
 }
 SLO_DEFAULT_TTFT_MS = 2500.0
 SLO_MIN_USER_TOK_S = 15.0
@@ -40,6 +46,11 @@ _SLO_CLASS_TAGS: dict[str, str] = {
     "agentic_multiturn": "Code",
     "heavy_prefill": "Docs",
     "long_decode": "Long",
+    "structured_json": "JSON",
+    "vision": "Vis",
+    "doc_small": "DocS",
+    "doc_medium": "DocM",
+    "doc_large": "DocL",
 }
 
 
@@ -171,6 +182,7 @@ def build_client_diagnostics(
     open_loop_info: dict[str, Any] | None = None,
     window_seconds: float = 0.0,
     stopped_early: bool = False,
+    sanity: dict[str, Any] | None = None,
 ) -> list[dict[str, str]]:
     """Engine-agnostic bottleneck findings derived purely from client SSE observations."""
     findings: list[dict[str, str]] = []
@@ -301,6 +313,54 @@ def build_client_diagnostics(
                 "message": (
                     f"Half-window drift detected (1st half -> 2nd half): {detail}. "
                     "Likely cold-cache warming or non-stationary load; run with --discard-first --repeats 2 for warm-to-warm A/B runs."
+                ),
+            })
+
+    if isinstance(sanity, dict):
+        checked_n = int(sanity.get("checked_count") or 0)
+        clean_pct = float(sanity.get("clean_pct", 100.0))
+        json_pct = sanity.get("json_valid_pct")
+        json_checked = int(sanity.get("json_checked") or 0)
+        json_valid_n = int(sanity.get("json_valid_count") or 0)
+        json_trunc_n = int(sanity.get("json_truncated_count") or 0)
+        json_invalid_n = max(0, json_checked - json_valid_n)
+        if checked_n >= 5 and (clean_pct < 98.0 or (json_pct is not None and float(json_pct) < 95.0)):
+            sev = (
+                "high"
+                if (clean_pct < 90.0 or (json_pct is not None and float(json_pct) < 85.0))
+                else "medium"
+            )
+            detail_parts: list[str] = []
+            loops_n = int(sanity.get("loop_count") or 0)
+            empty_n = int(sanity.get("empty_count") or 0)
+            garb_n = int(sanity.get("garbled_count") or 0)
+            if loops_n:
+                detail_parts.append(f"{loops_n} repetition loop(s)")
+            if empty_n:
+                detail_parts.append(f"{empty_n} empty")
+            if garb_n:
+                detail_parts.append(f"{garb_n} garbled UTF-8")
+            if json_invalid_n:
+                detail_parts.append(f"{json_invalid_n}/{json_checked} invalid JSON/schema")
+            breakdown = ", ".join(detail_parts) if detail_parts else "output anomalies detected"
+            json_note = f"; JSON valid {float(json_pct):.1f}%" if json_pct is not None else ""
+            findings.append({
+                "severity": sev,
+                "area": "output_corruption",
+                "message": (
+                    f"Output sanity degraded: {clean_pct:.1f}% clean across {checked_n} completed responses"
+                    f"{json_note} ({breakdown}). Inspect sample issues or run with --canary."
+                ),
+            })
+        json_total = json_checked + json_trunc_n
+        if json_trunc_n > 0 and (json_checked == 0 or (json_trunc_n / max(1, json_total)) >= 0.15):
+            findings.append({
+                "severity": "info",
+                "area": "json_truncated",
+                "message": (
+                    f"{json_trunc_n}/{json_total} structured-JSON responses hit max_tokens before finishing "
+                    "(often thinking/reasoning preamble exhausting output budget — not output corruption). "
+                    "Raise --output-scale (e.g. 2.0) or disable thinking via --extra-body."
                 ),
             })
 
@@ -675,6 +735,17 @@ def compute_checkpoint_stability(
     }
 
 
+def _hash_file_sha256(path: str) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while True:
+            chunk = f.read(65536)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()[:16]
+
+
 def compute_workload_fingerprint(
     scenario: dict[str, Any],
     seed: int,
@@ -686,6 +757,8 @@ def compute_workload_fingerprint(
     echo_assistant: bool = False,
     warmup_seconds: float = 0.0,
     duration_seconds: float = 0.0,
+    prompts_file_hash: str | None = None,
+    replay_timing: bool = False,
 ) -> str:
     """Stable hash of the workload shape + options for apples-to-apples comparability."""
     canonical = {
@@ -708,6 +781,10 @@ def compute_workload_fingerprint(
     }
     if scenario.get("rps_stages") is not None:
         canonical["rps_stages"] = scenario.get("rps_stages")
+    if prompts_file_hash is not None:
+        canonical["prompts_file_hash"] = prompts_file_hash
+    if replay_timing:
+        canonical["replay_timing"] = True
     raw = json.dumps(canonical, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(raw).hexdigest()[:16]
 
@@ -742,6 +819,7 @@ def aggregate_stage(
     slo_policy: dict[str, Any] | None = None,
     stopped_early: bool = False,
     planned_measure_seconds: float | None = None,
+    expected_schemas: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Compute unbiased steady-state metrics, per-class stats, stalls, and 1s time-series."""
     measure_s = max(0.001, window_end_perf - window_start_perf)
@@ -1102,6 +1180,7 @@ def aggregate_stage(
         "sample_errors": [r.error_message for r in errors[:5] if r.error_message],
         "half_window_drift": half_window_drift,
     }
+    sanity = summarize_sanity(completed_ok, expected_schemas)
     client_diags = build_client_diagnostics(
         by_class=by_class,
         stalls=stalls_dict,
@@ -1111,6 +1190,7 @@ def aggregate_stage(
         open_loop_info=open_loop_info,
         window_seconds=measure_s,
         stopped_early=stopped_early,
+        sanity=sanity,
     )
 
     out: dict[str, Any] = {
@@ -1146,6 +1226,7 @@ def aggregate_stage(
             "burst_gap_histogram": burst_gap_hist,
         },
         "comparability": comparability_dict,
+        "sanity": sanity,
         "client_diagnostics": client_diags,
         "by_class": by_class,
         "checkpoints": checkpoints,
@@ -1303,25 +1384,31 @@ def _run_closed_loop_stage(
     checkpoint_seconds: float = 0.0,
     checkpoint_cb: Any = None,
     stop_early: threading.Event | None = None,
+    transport: str = "threads",
+    insecure_tls: bool = False,
+    trace_entries: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     lane_classes = assign_lanes(scenario["classes"], concurrency)
-    factory = DeterministicPromptFactory(
-        seed=seed,
-        run_nonce=run_nonce,
-        prompt_scale=prompt_scale,
-        output_scale=output_scale,
-        echo_assistant=echo_assistant,
-        lane_classes=lane_classes,
-    )
-    factory_lock = threading.Lock()
-    records: list[RequestRecord] = []
-    records_lock = threading.Lock()
+    if trace_entries is not None:
+        from .replay import TracePromptFactory
 
-    drain_stop = threading.Event()
-    hard_cancel = threading.Event()
-    inflight_counter = [0]
-    in_window_active = [0]
-    inflight_lock = threading.Lock()
+        factory: Any = TracePromptFactory(
+            trace_entries,
+            seed=seed,
+            run_nonce=run_nonce,
+            prompt_scale=prompt_scale,
+            output_scale=output_scale,
+            echo_assistant=echo_assistant,
+        )
+    else:
+        factory = DeterministicPromptFactory(
+            seed=seed,
+            run_nonce=run_nonce,
+            prompt_scale=prompt_scale,
+            output_scale=output_scale,
+            echo_assistant=echo_assistant,
+            lane_classes=lane_classes,
+        )
 
     telemetry = TelemetrySidecar(
         client,
@@ -1337,7 +1424,6 @@ def _run_closed_loop_stage(
     stage_start_perf = time.perf_counter()
     window_start_perf = stage_start_perf + warmup_seconds
     window_end_perf = window_start_perf + duration_seconds
-    scale_est = _ChunkScaleEstimator()
     cp_tracker = _LiveCheckpointTracker(
         interval_s=checkpoint_seconds,
         window_start_perf=window_start_perf,
@@ -1347,167 +1433,221 @@ def _run_closed_loop_stage(
 
     telemetry.start(window_start_perf)
 
-    def lane_worker(lane_id: int, cls_spec: dict[str, Any]) -> None:
-        if stagger_seconds > 0 and concurrency > 1:
-            delay = (lane_id / float(concurrency)) * stagger_seconds
-            if drain_stop.wait(delay):
-                return
+    if transport == "async":
+        from .async_client import run_async_closed_loop_records
 
-        think_min, think_max = cls_spec.get("think_time_ms", [0, 0])
-        think_rng = random.Random(seed ^ (lane_id * 0x9E3779B1))
-        need_echo = (
-            cls_spec.get("kind") == "agentic_multiturn"
-            and (echo_assistant or bool(cls_spec.get("echo_assistant", False)))
-        )
+        try:
+            (
+                records,
+                effective_start_perf,
+                effective_end_perf,
+                effective_warmup_s,
+                stopped_early,
+                expected_schemas,
+            ) = run_async_closed_loop_records(
+                base_url=f"{client.origin}{client.chat_path}",
+                api_key=client.api_key,
+                timeout_seconds=client.timeout_seconds,
+                insecure_tls=insecure_tls,
+                include_stream_options=client._include_stream_options,
+                temperature=client.temperature,
+                seed=seed,
+                extra_body=client.extra_body,
+                model=model,
+                lane_classes=lane_classes,
+                factory=factory,
+                telemetry=telemetry,
+                cp_tracker=cp_tracker,
+                concurrency=concurrency,
+                warmup_seconds=warmup_seconds,
+                duration_seconds=duration_seconds,
+                drain_seconds=drain_seconds,
+                stagger_seconds=stagger_seconds,
+                echo_assistant=echo_assistant,
+                capture_text=True,
+                progress_cb=progress_cb,
+                monitor=monitor,
+                stage_prefix=stage_prefix,
+                stop_early=stop_early,
+            )
+        finally:
+            telemetry.stop()
+    else:
+        factory_lock = threading.Lock()
+        records = []
+        expected_schemas = {}
+        records_lock = threading.Lock()
 
-        while not drain_stop.is_set() and not hard_cancel.is_set():
-            now_dispatch = time.perf_counter()
-            is_cooldown = now_dispatch >= window_end_perf
-            # During cooldown, stop spawning once all in-window requests have finished!
-            if is_cooldown:
+        drain_stop = threading.Event()
+        hard_cancel = threading.Event()
+        inflight_counter = [0]
+        in_window_active = [0]
+        inflight_lock = threading.Lock()
+        scale_est = _ChunkScaleEstimator()
+
+        def lane_worker(lane_id: int, cls_spec: dict[str, Any]) -> None:
+            if stagger_seconds > 0 and concurrency > 1:
+                delay = (lane_id / float(concurrency)) * stagger_seconds
+                if drain_stop.wait(delay):
+                    return
+
+            think_min, think_max = cls_spec.get("think_time_ms", [0, 0])
+            think_rng = random.Random(seed ^ (lane_id * 0x9E3779B1))
+            need_echo = (
+                cls_spec.get("kind") == "agentic_multiturn"
+                and (echo_assistant or bool(cls_spec.get("echo_assistant", False)))
+            )
+
+            while not drain_stop.is_set() and not hard_cancel.is_set():
+                now_dispatch = time.perf_counter()
+                is_cooldown = now_dispatch >= window_end_perf
+                # During cooldown, stop spawning once all in-window requests have finished!
+                if is_cooldown:
+                    with inflight_lock:
+                        if in_window_active[0] <= 0:
+                            break
+
+                with factory_lock:
+                    req = factory.next_request(lane_id, cls_spec)
+                exp_schema = getattr(req, "expected_schema", None)
+                if exp_schema is not None:
+                    with records_lock:
+                        expected_schemas[req.request_id] = exp_schema
+
+                is_in_win = (not is_cooldown) and (window_start_perf <= now_dispatch < window_end_perf)
                 with inflight_lock:
-                    if in_window_active[0] <= 0:
+                    inflight_counter[0] += 1
+                    if is_in_win:
+                        in_window_active[0] += 1
+
+                if monitor:
+                    monitor.on_request_start(
+                        lane_id, req.traffic_class, req.max_tokens, req.turn_index, req.target_prompt_tokens
+                    )
+                req_sent = time.perf_counter()
+                req_state = [None]
+
+                def _on_tok(cnt: int, is_r: bool, _lid: int = lane_id, _sent: float = req_sent, _st: list[Any] = req_state) -> None:
+                    now_t = time.perf_counter()
+                    scaled_cnt = cnt * scale_est.current_scale() if cnt == 1 else float(cnt)
+                    if monitor:
+                        monitor.on_token(_lid, scaled_cnt, is_r)
+                    if checkpoint_seconds > 0:
+                        if _st[0] is None:
+                            cp_tracker.on_token(scaled_cnt, first_ttft_ms=(now_t - _sent) * 1000.0)
+                        else:
+                            cp_tracker.on_token(scaled_cnt, gap_ms=(now_t - _st[0]) * 1000.0)
+                        _st[0] = now_t
+
+                try:
+                    tok_cb = _on_tok if (monitor or checkpoint_seconds > 0) else None
+                    rec = client.send_streaming(
+                        model,
+                        req,
+                        cancel_event=hard_cancel,
+                        on_token=tok_cb,
+                        capture_text=True,
+                        is_cooldown=is_cooldown,
+                    )
+                finally:
+                    with inflight_lock:
+                        inflight_counter[0] -= 1
+                        if is_in_win:
+                            in_window_active[0] = max(0, in_window_active[0] - 1)
+
+                scale_est.observe(rec)
+                if need_echo and rec.status == "ok":
+                    with factory_lock:
+                        factory.record_assistant_reply(lane_id, rec.assistant_content, rec.assistant_reasoning)
+
+                if monitor:
+                    monitor.observe_prompt_tokens(rec.prompt_tokens, req.target_prompt_tokens, rec.cached_tokens)
+                    monitor.on_request_end(lane_id, rec.status)
+                if not is_cooldown:
+                    cp_tracker.on_request_end(rec.status)
+
+                with records_lock:
+                    records.append(rec)
+
+                if drain_stop.is_set() or hard_cancel.is_set():
+                    break
+                if think_max > 0:
+                    pause_s = think_rng.uniform(think_min, think_max) / 1000.0
+                    if drain_stop.wait(pause_s):
                         break
 
-            with factory_lock:
-                req = factory.next_request(lane_id, cls_spec)
-
-            is_in_win = (not is_cooldown) and (window_start_perf <= now_dispatch < window_end_perf)
-            with inflight_lock:
-                inflight_counter[0] += 1
-                if is_in_win:
-                    in_window_active[0] += 1
-
+        def _emit_phase(phase: str, elapsed: float, total: float) -> None:
+            label_p = f"{stage_prefix}{phase}" if stage_prefix else phase
             if monitor:
-                monitor.on_request_start(
-                    lane_id, req.traffic_class, req.max_tokens, req.turn_index, req.target_prompt_tokens
-                )
-            req_sent = time.perf_counter()
-            req_state = [None]
+                monitor.set_phase(label_p, elapsed, total)
+            if progress_cb:
+                progress_cb(label_p, elapsed, total, inflight_counter[0], len(records))
 
-            def _on_tok(cnt: int, is_r: bool, _lid: int = lane_id, _sent: float = req_sent, _st: list[Any] = req_state) -> None:
-                now_t = time.perf_counter()
-                scaled_cnt = cnt * scale_est.current_scale() if cnt == 1 else float(cnt)
-                if monitor:
-                    monitor.on_token(_lid, scaled_cnt, is_r)
-                if checkpoint_seconds > 0:
-                    if _st[0] is None:
-                        cp_tracker.on_token(scaled_cnt, first_ttft_ms=(now_t - _sent) * 1000.0)
-                    else:
-                        cp_tracker.on_token(scaled_cnt, gap_ms=(now_t - _st[0]) * 1000.0)
-                    _st[0] = now_t
-
-            try:
-                tok_cb = _on_tok if (monitor or checkpoint_seconds > 0) else None
-                rec = client.send_streaming(
-                    model,
-                    req,
-                    cancel_event=hard_cancel,
-                    on_token=tok_cb,
-                    capture_text=need_echo,
-                    is_cooldown=is_cooldown,
-                )
-            finally:
-                with inflight_lock:
-                    inflight_counter[0] -= 1
-                    if is_in_win:
-                        in_window_active[0] = max(0, in_window_active[0] - 1)
-
-            scale_est.observe(rec)
-            if need_echo and rec.status == "ok":
-                with factory_lock:
-                    factory.record_assistant_reply(lane_id, rec.assistant_content, rec.assistant_reasoning)
-
-            if monitor:
-                monitor.observe_prompt_tokens(rec.prompt_tokens, req.target_prompt_tokens, rec.cached_tokens)
-                monitor.on_request_end(lane_id, rec.status)
-            if not is_cooldown:
-                cp_tracker.on_request_end(rec.status)
-
-            with records_lock:
-                records.append(rec)
-
-            if drain_stop.is_set() or hard_cancel.is_set():
-                break
-            if think_max > 0:
-                pause_s = think_rng.uniform(think_min, think_max) / 1000.0
-                if drain_stop.wait(pause_s):
-                    break
-
-    def _emit_phase(phase: str, elapsed: float, total: float) -> None:
-        label_p = f"{stage_prefix}{phase}" if stage_prefix else phase
-        if monitor:
-            monitor.set_phase(label_p, elapsed, total)
-        if progress_cb:
-            progress_cb(label_p, elapsed, total, inflight_counter[0], len(records))
-
-    pool = concurrent.futures.ThreadPoolExecutor(max_workers=concurrency)
-    futures = [pool.submit(lane_worker, i, lane_classes[i]) for i in range(concurrency)]
-    stopped_early = False
-    stopped_in_warmup = False
-    effective_start_perf = window_start_perf
-    effective_end_perf = window_end_perf
-    effective_warmup_s = warmup_seconds
-    try:
-        # Phase 1: Warmup
-        while time.perf_counter() < window_start_perf:
-            if stop_early is not None and stop_early.is_set():
-                stopped_early = True
-                stopped_in_warmup = True
-                break
-            now = time.perf_counter()
-            _emit_phase("warmup", now - stage_start_perf, warmup_seconds)
-            time.sleep(min(0.15, max(0.02, window_start_perf - now)))
-
-        if not stopped_early:
-            # Phase 2: Steady-State Measurement Window
-            telemetry.mark_window_start()
-            while time.perf_counter() < window_end_perf:
+        pool = concurrent.futures.ThreadPoolExecutor(max_workers=concurrency)
+        futures = [pool.submit(lane_worker, i, lane_classes[i]) for i in range(concurrency)]
+        stopped_early = False
+        effective_start_perf = window_start_perf
+        effective_end_perf = window_end_perf
+        effective_warmup_s = warmup_seconds
+        try:
+            # Phase 1: Warmup
+            while time.perf_counter() < window_start_perf:
                 if stop_early is not None and stop_early.is_set():
                     stopped_early = True
-                    effective_end_perf = max(window_start_perf + 0.1, time.perf_counter())
                     break
                 now = time.perf_counter()
-                el = now - window_start_perf
-                cp_tracker.poll(el, telemetry)
-                _emit_phase("measure", el, duration_seconds)
-                time.sleep(min(0.15, max(0.02, window_end_perf - now)))
-
-            actual_meas = max(0.1, effective_end_perf - window_start_perf)
-            cp_tracker.poll(actual_meas, telemetry)
-            cp_tracker.flush_final(actual_meas, telemetry)
-            telemetry.mark_window_end()
+                _emit_phase("warmup", now - stage_start_perf, warmup_seconds)
+                time.sleep(min(0.15, max(0.02, window_start_perf - now)))
 
             if not stopped_early:
-                # Phase 3: Loaded Cooldown Drain (keep full C until in-window requests finish!)
-                drain_deadline = time.perf_counter() + drain_seconds
-                while time.perf_counter() < drain_deadline:
+                # Phase 2: Steady-State Measurement Window
+                telemetry.mark_window_start()
+                while time.perf_counter() < window_end_perf:
                     if stop_early is not None and stop_early.is_set():
+                        stopped_early = True
+                        effective_end_perf = max(window_start_perf + 0.1, time.perf_counter())
                         break
-                    with inflight_lock:
-                        rem_in_win = in_window_active[0]
-                    if rem_in_win <= 0:
-                        break
-                    _emit_phase("drain", time.perf_counter() - window_end_perf, drain_seconds)
-                    time.sleep(0.15)
-        else:
-            # Stopped during warmup: aggregate whatever ran so far cleanly
-            effective_start_perf = stage_start_perf
-            effective_end_perf = max(stage_start_perf + 0.1, time.perf_counter())
-            effective_warmup_s = 0.0
-            telemetry.mark_window_end()
-    except KeyboardInterrupt:
-        drain_stop.set()
-        hard_cancel.set()
-        client.abort_all_inflight()
-        raise
-    finally:
-        drain_stop.set()
-        hard_cancel.set()
-        client.abort_all_inflight()
-        concurrent.futures.wait(futures, timeout=3.0)
-        pool.shutdown(wait=False, cancel_futures=True)
-        telemetry.stop()
+                    now = time.perf_counter()
+                    el = now - window_start_perf
+                    cp_tracker.poll(el, telemetry)
+                    _emit_phase("measure", el, duration_seconds)
+                    time.sleep(min(0.15, max(0.02, window_end_perf - now)))
+
+                actual_meas = max(0.1, effective_end_perf - window_start_perf)
+                cp_tracker.poll(actual_meas, telemetry)
+                cp_tracker.flush_final(actual_meas, telemetry)
+                telemetry.mark_window_end()
+
+                if not stopped_early:
+                    # Phase 3: Loaded Cooldown Drain (keep full C until in-window requests finish!)
+                    drain_deadline = time.perf_counter() + drain_seconds
+                    while time.perf_counter() < drain_deadline:
+                        if stop_early is not None and stop_early.is_set():
+                            break
+                        with inflight_lock:
+                            rem_in_win = in_window_active[0]
+                        if rem_in_win <= 0:
+                            break
+                        _emit_phase("drain", time.perf_counter() - window_end_perf, drain_seconds)
+                        time.sleep(0.15)
+            else:
+                # Stopped during warmup: aggregate whatever ran so far cleanly
+                effective_start_perf = stage_start_perf
+                effective_end_perf = max(stage_start_perf + 0.1, time.perf_counter())
+                effective_warmup_s = 0.0
+                telemetry.mark_window_end()
+        except KeyboardInterrupt:
+            drain_stop.set()
+            hard_cancel.set()
+            client.abort_all_inflight()
+            raise
+        finally:
+            drain_stop.set()
+            hard_cancel.set()
+            client.abort_all_inflight()
+            concurrent.futures.wait(futures, timeout=3.0)
+            pool.shutdown(wait=False, cancel_futures=True)
+            telemetry.stop()
 
     actual_window_s = max(0.1, effective_end_perf - effective_start_perf)
     tel_summary = telemetry.summarize(window_seconds=actual_window_s, target_concurrency=concurrency)
@@ -1522,6 +1662,7 @@ def _run_closed_loop_stage(
         slo_policy=build_slo_policy(scenario),
         stopped_early=stopped_early,
         planned_measure_seconds=duration_seconds if stopped_early else None,
+        expected_schemas=expected_schemas,
     )
 
 
@@ -1546,8 +1687,12 @@ def _run_open_loop_stage(
     checkpoint_seconds: float = 0.0,
     checkpoint_cb: Any = None,
     stop_early: threading.Event | None = None,
+    transport: str = "threads",
+    insecure_tls: bool = False,
+    trace_entries: list[dict[str, Any]] | None = None,
+    replay_timing: bool = False,
 ) -> dict[str, Any]:
-    if rps <= 0:
+    if not replay_timing and rps <= 0:
         raise ValueError("open-loop --rps must be > 0")
 
     classes = scenario["classes"]
@@ -1557,25 +1702,46 @@ def _run_open_loop_stage(
     for lid, cspec in enumerate(lane_classes):
         class_to_lanes.setdefault(cspec["name"], []).append(lid)
 
-    factory = DeterministicPromptFactory(
-        seed=seed,
-        run_nonce=run_nonce,
-        prompt_scale=prompt_scale,
-        output_scale=output_scale,
-        echo_assistant=echo_assistant,
-        lane_classes=lane_classes,
-    )
-    factory_lock = threading.Lock()
-    records: list[RequestRecord] = []
-    records_lock = threading.Lock()
+    if trace_entries is not None:
+        from .replay import TracePromptFactory
 
-    hard_cancel = threading.Event()
-    sem = threading.Semaphore(max_inflight)
-    inflight_counter = [0]
-    inflight_lock = threading.Lock()
-    free_slots: list[int] = list(range(max_inflight - 1, -1, -1))
-    busy_virtual_lanes: set[int] = set()
-    next_ephemeral_lane = [len(lane_classes) + 100]
+        factory: Any = TracePromptFactory(
+            trace_entries,
+            seed=seed,
+            run_nonce=run_nonce,
+            prompt_scale=prompt_scale,
+            output_scale=output_scale,
+            echo_assistant=echo_assistant,
+        )
+    else:
+        factory = DeterministicPromptFactory(
+            seed=seed,
+            run_nonce=run_nonce,
+            prompt_scale=prompt_scale,
+            output_scale=output_scale,
+            echo_assistant=echo_assistant,
+            lane_classes=lane_classes,
+        )
+
+    arrival_rng = random.Random(seed ^ 0x51A7BEEF)
+    if replay_timing:
+        if not hasattr(factory, "has_timestamps") or not factory.has_timestamps():
+            raise ValueError("--replay-timing requires a prompt trace containing timestamps")
+        schedule = factory.build_replay_schedule(
+            warmup_seconds=warmup_seconds,
+            duration_seconds=duration_seconds,
+        )
+        total_issue_s = max(0.001, warmup_seconds + duration_seconds)
+        effective_rps = (len(schedule) / total_issue_s) if schedule else max(0.01, float(rps or 1.0))
+    else:
+        effective_rps = float(rps)
+        schedule = []
+        t_cursor = 0.0
+        total_issue_s = warmup_seconds + duration_seconds
+        while t_cursor < total_issue_s:
+            cls_spec = arrival_rng.choices(classes, weights=weights, k=1)[0]
+            schedule.append((t_cursor, cls_spec))
+            t_cursor += arrival_rng.expovariate(effective_rps)
 
     telemetry = TelemetrySidecar(
         client,
@@ -1585,12 +1751,12 @@ def _run_open_loop_stage(
     detected_engine = telemetry.probe()
     if monitor:
         monitor.set_engine(detected_engine)
-        monitor.set_stage(stage_prefix.strip() or f"open@{rps:.1f}rps", max_inflight)
+        default_stage_lbl = f"replay@{effective_rps:.1f}rps" if replay_timing else f"open@{effective_rps:.1f}rps"
+        monitor.set_stage(stage_prefix.strip() or default_stage_lbl, max_inflight)
 
     stage_start_perf = time.perf_counter()
     window_start_perf = stage_start_perf + warmup_seconds
     window_end_perf = window_start_perf + duration_seconds
-    scale_est = _ChunkScaleEstimator()
     cp_tracker = _LiveCheckpointTracker(
         interval_s=checkpoint_seconds,
         window_start_perf=window_start_perf,
@@ -1599,90 +1765,202 @@ def _run_open_loop_stage(
     )
     telemetry.start(window_start_perf)
 
-    arrival_rng = random.Random(seed ^ 0x51A7BEEF)
-    schedule: list[tuple[float, dict[str, Any]]] = []
-    t_cursor = 0.0
-    total_issue_s = warmup_seconds + duration_seconds
-    while t_cursor < total_issue_s:
-        cls_spec = arrival_rng.choices(classes, weights=weights, k=1)[0]
-        schedule.append((t_cursor, cls_spec))
-        t_cursor += arrival_rng.expovariate(rps)
+    if transport == "async":
+        from .async_client import run_async_open_loop_records
 
-    cap_blocked_count = 0
-    in_window_dispatched = 0
-
-    def run_one(req: GeneratedRequest, vis_slot: int, virt_lane: int, need_echo: bool, sched_perf: float) -> None:
-        if monitor:
-            monitor.on_request_start(
-                vis_slot, req.traffic_class, req.max_tokens, req.turn_index, req.target_prompt_tokens
-            )
-        req_sent = time.perf_counter()
-        req_state = [None]
-
-        def _on_tok(cnt: int, is_r: bool, _s: int = vis_slot, _sent: float = req_sent, _st: list[Any] = req_state) -> None:
-            now_t = time.perf_counter()
-            scaled_cnt = cnt * scale_est.current_scale() if cnt == 1 else float(cnt)
-            if monitor:
-                monitor.on_token(_s, scaled_cnt, is_r)
-            if checkpoint_seconds > 0:
-                if _st[0] is None:
-                    cp_tracker.on_token(scaled_cnt, first_ttft_ms=(now_t - _sent) * 1000.0)
-                else:
-                    cp_tracker.on_token(scaled_cnt, gap_ms=(now_t - _st[0]) * 1000.0)
-                _st[0] = now_t
-
-        rec_status = "client_error"
         try:
-            tok_cb = _on_tok if (monitor or checkpoint_seconds > 0) else None
-            rec = client.send_streaming(
-                model,
-                req,
-                cancel_event=hard_cancel,
-                on_token=tok_cb,
-                capture_text=need_echo,
-                scheduled_perf=sched_perf,
+            (
+                records,
+                effective_start_perf,
+                effective_end_perf,
+                effective_warmup_s,
+                stopped_early,
+                open_loop_extra,
+                expected_schemas,
+            ) = run_async_open_loop_records(
+                base_url=f"{client.origin}{client.chat_path}",
+                api_key=client.api_key,
+                timeout_seconds=client.timeout_seconds,
+                insecure_tls=insecure_tls,
+                include_stream_options=client._include_stream_options,
+                temperature=client.temperature,
+                seed=seed,
+                extra_body=client.extra_body,
+                model=model,
+                schedule=schedule,
+                class_to_lanes=class_to_lanes,
+                factory=factory,
+                telemetry=telemetry,
+                cp_tracker=cp_tracker,
+                max_inflight=max_inflight,
+                rps=effective_rps,
+                warmup_seconds=warmup_seconds,
+                duration_seconds=duration_seconds,
+                drain_seconds=drain_seconds,
+                echo_assistant=echo_assistant,
+                capture_text=True,
+                progress_cb=progress_cb,
+                monitor=monitor,
+                stage_prefix=stage_prefix,
+                stop_early=stop_early,
             )
-            rec_status = rec.status
-            scale_est.observe(rec)
-            if monitor:
-                monitor.observe_prompt_tokens(rec.prompt_tokens, req.target_prompt_tokens, rec.cached_tokens)
-            if need_echo and rec.status == "ok":
-                with factory_lock:
-                    factory.record_assistant_reply(virt_lane, rec.assistant_content, rec.assistant_reasoning)
-            with records_lock:
-                records.append(rec)
         finally:
+            telemetry.stop()
+        in_window_dispatched = int(open_loop_extra.get("in_window_dispatched", 0))
+        cap_blocked_count = int(open_loop_extra.get("cap_blocked_count", 0))
+    else:
+        factory_lock = threading.Lock()
+        records = []
+        expected_schemas = {}
+        records_lock = threading.Lock()
+
+        hard_cancel = threading.Event()
+        sem = threading.Semaphore(max_inflight)
+        inflight_counter = [0]
+        inflight_lock = threading.Lock()
+        free_slots: list[int] = list(range(max_inflight - 1, -1, -1))
+        busy_virtual_lanes: set[int] = set()
+        next_ephemeral_lane = [len(lane_classes) + 100]
+        scale_est = _ChunkScaleEstimator()
+
+        cap_blocked_count = 0
+        in_window_dispatched = 0
+
+        def run_one(req: GeneratedRequest, vis_slot: int, virt_lane: int, need_echo: bool, sched_perf: float) -> None:
             if monitor:
-                monitor.on_request_end(vis_slot, rec_status)
-            cp_tracker.on_request_end(rec_status)
-            with inflight_lock:
-                inflight_counter[0] -= 1
-                free_slots.append(vis_slot)
-                busy_virtual_lanes.discard(virt_lane)
-            sem.release()
+                monitor.on_request_start(
+                    vis_slot, req.traffic_class, req.max_tokens, req.turn_index, req.target_prompt_tokens
+                )
+            req_sent = time.perf_counter()
+            req_state = [None]
 
-    def _emit_phase(phase: str, elapsed: float, total: float) -> None:
-        label_p = f"{stage_prefix}{phase}" if stage_prefix else phase
-        if monitor:
-            monitor.set_phase(label_p, elapsed, total)
-        if progress_cb:
-            progress_cb(label_p, elapsed, total, inflight_counter[0], len(records))
+            def _on_tok(cnt: int, is_r: bool, _s: int = vis_slot, _sent: float = req_sent, _st: list[Any] = req_state) -> None:
+                now_t = time.perf_counter()
+                scaled_cnt = cnt * scale_est.current_scale() if cnt == 1 else float(cnt)
+                if monitor:
+                    monitor.on_token(_s, scaled_cnt, is_r)
+                if checkpoint_seconds > 0:
+                    if _st[0] is None:
+                        cp_tracker.on_token(scaled_cnt, first_ttft_ms=(now_t - _sent) * 1000.0)
+                    else:
+                        cp_tracker.on_token(scaled_cnt, gap_ms=(now_t - _st[0]) * 1000.0)
+                    _st[0] = now_t
 
-    pool = concurrent.futures.ThreadPoolExecutor(max_workers=max_inflight)
-    futures: list[concurrent.futures.Future[Any]] = []
-    window_started_marked = False
-    stopped_early = False
-    effective_start_perf = window_start_perf
-    effective_end_perf = window_end_perf
-    effective_warmup_s = warmup_seconds
+            rec_status = "client_error"
+            try:
+                tok_cb = _on_tok if (monitor or checkpoint_seconds > 0) else None
+                rec = client.send_streaming(
+                    model,
+                    req,
+                    cancel_event=hard_cancel,
+                    on_token=tok_cb,
+                    capture_text=True,
+                    scheduled_perf=sched_perf,
+                )
+                rec_status = rec.status
+                scale_est.observe(rec)
+                if monitor:
+                    monitor.observe_prompt_tokens(rec.prompt_tokens, req.target_prompt_tokens, rec.cached_tokens)
+                if need_echo and rec.status == "ok":
+                    with factory_lock:
+                        factory.record_assistant_reply(virt_lane, rec.assistant_content, rec.assistant_reasoning)
+                with records_lock:
+                    records.append(rec)
+            finally:
+                if monitor:
+                    monitor.on_request_end(vis_slot, rec_status)
+                cp_tracker.on_request_end(rec_status)
+                with inflight_lock:
+                    inflight_counter[0] -= 1
+                    free_slots.append(vis_slot)
+                    busy_virtual_lanes.discard(virt_lane)
+                sem.release()
 
-    try:
-        for offset_s, cls_spec in schedule:
-            if stop_early is not None and stop_early.is_set():
-                stopped_early = True
-                break
-            target_t = stage_start_perf + offset_s
-            while True:
+        def _emit_phase(phase: str, elapsed: float, total: float) -> None:
+            label_p = f"{stage_prefix}{phase}" if stage_prefix else phase
+            if monitor:
+                monitor.set_phase(label_p, elapsed, total)
+            if progress_cb:
+                progress_cb(label_p, elapsed, total, inflight_counter[0], len(records))
+
+        pool = concurrent.futures.ThreadPoolExecutor(max_workers=max_inflight)
+        futures: list[concurrent.futures.Future[Any]] = []
+        window_started_marked = False
+        stopped_early = False
+        effective_start_perf = window_start_perf
+        effective_end_perf = window_end_perf
+        effective_warmup_s = warmup_seconds
+
+        try:
+            for offset_s, cls_spec in schedule:
+                if stop_early is not None and stop_early.is_set():
+                    stopped_early = True
+                    break
+                target_t = stage_start_perf + offset_s
+                while True:
+                    if stop_early is not None and stop_early.is_set():
+                        stopped_early = True
+                        break
+                    now = time.perf_counter()
+                    if not window_started_marked and now >= window_start_perf:
+                        telemetry.mark_window_start()
+                        window_started_marked = True
+                    if now >= target_t:
+                        break
+                    phase = "warmup" if now < window_start_perf else "measure"
+                    elapsed = (now - stage_start_perf) if phase == "warmup" else (now - window_start_perf)
+                    total = warmup_seconds if phase == "warmup" else duration_seconds
+                    if phase == "measure":
+                        cp_tracker.poll(elapsed, telemetry)
+                    _emit_phase(phase, elapsed, total)
+                    time.sleep(min(0.15, target_t - now))
+
+                if stopped_early or time.perf_counter() >= window_end_perf:
+                    break
+
+                # Detect cap-blocking explicitly so coordinated omission is never hidden
+                acquired = sem.acquire(blocking=False)
+                if not acquired:
+                    if time.perf_counter() >= window_start_perf:
+                        cap_blocked_count += 1
+                    while time.perf_counter() < window_end_perf:
+                        if stop_early is not None and stop_early.is_set():
+                            stopped_early = True
+                            break
+                        if sem.acquire(timeout=min(0.15, max(0.02, window_end_perf - time.perf_counter()))):
+                            acquired = True
+                            break
+                    if not acquired:
+                        break
+
+                if time.perf_counter() >= window_start_perf:
+                    in_window_dispatched += 1
+
+                with inflight_lock:
+                    inflight_counter[0] += 1
+                    vis_slot = free_slots.pop() if free_slots else 0
+                    candidates = class_to_lanes.get(cls_spec["name"]) or []
+                    idle_lanes = [l for l in candidates if l not in busy_virtual_lanes]
+                    if idle_lanes:
+                        virt_lane = arrival_rng.choice(idle_lanes)
+                    else:
+                        virt_lane = next_ephemeral_lane[0]
+                        next_ephemeral_lane[0] += 1
+                    busy_virtual_lanes.add(virt_lane)
+
+                need_echo = (
+                    cls_spec.get("kind") == "agentic_multiturn"
+                    and (echo_assistant or bool(cls_spec.get("echo_assistant", False)))
+                )
+                with factory_lock:
+                    req = factory.next_request(virt_lane, cls_spec)
+                exp_schema = getattr(req, "expected_schema", None)
+                if exp_schema is not None:
+                    with records_lock:
+                        expected_schemas[req.request_id] = exp_schema
+                futures.append(pool.submit(run_one, req, vis_slot, virt_lane, need_echo, target_t))
+
+            while not stopped_early and time.perf_counter() < window_end_perf:
                 if stop_early is not None and stop_early.is_set():
                     stopped_early = True
                     break
@@ -1690,104 +1968,45 @@ def _run_open_loop_stage(
                 if not window_started_marked and now >= window_start_perf:
                     telemetry.mark_window_start()
                     window_started_marked = True
-                if now >= target_t:
-                    break
-                phase = "warmup" if now < window_start_perf else "measure"
-                elapsed = (now - stage_start_perf) if phase == "warmup" else (now - window_start_perf)
-                total = warmup_seconds if phase == "warmup" else duration_seconds
-                if phase == "measure":
-                    cp_tracker.poll(elapsed, telemetry)
-                _emit_phase(phase, elapsed, total)
-                time.sleep(min(0.15, target_t - now))
+                el = now - window_start_perf
+                cp_tracker.poll(el, telemetry)
+                _emit_phase("measure", el, duration_seconds)
+                time.sleep(min(0.15, max(0.02, window_end_perf - now)))
 
-            if stopped_early or time.perf_counter() >= window_end_perf:
-                break
-
-            # Detect cap-blocking explicitly so coordinated omission is never hidden
-            acquired = sem.acquire(blocking=False)
-            if not acquired:
-                if time.perf_counter() >= window_start_perf:
-                    cap_blocked_count += 1
-                while time.perf_counter() < window_end_perf:
-                    if stop_early is not None and stop_early.is_set():
-                        stopped_early = True
-                        break
-                    if sem.acquire(timeout=min(0.15, max(0.02, window_end_perf - time.perf_counter()))):
-                        acquired = True
-                        break
-                if not acquired:
-                    break
-
-            if time.perf_counter() >= window_start_perf:
-                in_window_dispatched += 1
-
-            with inflight_lock:
-                inflight_counter[0] += 1
-                vis_slot = free_slots.pop() if free_slots else 0
-                candidates = class_to_lanes[cls_spec["name"]]
-                idle_lanes = [l for l in candidates if l not in busy_virtual_lanes]
-                if idle_lanes:
-                    virt_lane = arrival_rng.choice(idle_lanes)
+            if stopped_early:
+                now_stop = time.perf_counter()
+                if now_stop < window_start_perf:
+                    effective_start_perf = stage_start_perf
+                    effective_end_perf = max(stage_start_perf + 0.1, now_stop)
+                    effective_warmup_s = 0.0
                 else:
-                    virt_lane = next_ephemeral_lane[0]
-                    next_ephemeral_lane[0] += 1
-                busy_virtual_lanes.add(virt_lane)
+                    effective_end_perf = max(window_start_perf + 0.1, now_stop)
 
-            need_echo = (
-                cls_spec.get("kind") == "agentic_multiturn"
-                and (echo_assistant or bool(cls_spec.get("echo_assistant", False)))
-            )
-            with factory_lock:
-                req = factory.next_request(virt_lane, cls_spec)
-            futures.append(pool.submit(run_one, req, vis_slot, virt_lane, need_echo, target_t))
+            actual_meas = max(0.1, effective_end_perf - effective_start_perf)
+            if effective_start_perf >= window_start_perf:
+                cp_tracker.poll(actual_meas, telemetry)
+                cp_tracker.flush_final(actual_meas, telemetry)
+            telemetry.mark_window_end()
 
-        while not stopped_early and time.perf_counter() < window_end_perf:
-            if stop_early is not None and stop_early.is_set():
-                stopped_early = True
-                break
-            now = time.perf_counter()
-            if not window_started_marked and now >= window_start_perf:
-                telemetry.mark_window_start()
-                window_started_marked = True
-            el = now - window_start_perf
-            cp_tracker.poll(el, telemetry)
-            _emit_phase("measure", el, duration_seconds)
-            time.sleep(min(0.15, max(0.02, window_end_perf - now)))
-
-        if stopped_early:
-            now_stop = time.perf_counter()
-            if now_stop < window_start_perf:
-                effective_start_perf = stage_start_perf
-                effective_end_perf = max(stage_start_perf + 0.1, now_stop)
-                effective_warmup_s = 0.0
-            else:
-                effective_end_perf = max(window_start_perf + 0.1, now_stop)
-
-        actual_meas = max(0.1, effective_end_perf - effective_start_perf)
-        if effective_start_perf >= window_start_perf:
-            cp_tracker.poll(actual_meas, telemetry)
-            cp_tracker.flush_final(actual_meas, telemetry)
-        telemetry.mark_window_end()
-
-        if not stopped_early:
-            drain_deadline = time.perf_counter() + drain_seconds
-            while time.perf_counter() < drain_deadline:
-                if stop_early is not None and stop_early.is_set():
-                    break
-                if all(f.done() for f in futures):
-                    break
-                _emit_phase("drain", time.perf_counter() - window_end_perf, drain_seconds)
-                time.sleep(0.15)
-    except KeyboardInterrupt:
-        hard_cancel.set()
-        client.abort_all_inflight()
-        raise
-    finally:
-        hard_cancel.set()
-        client.abort_all_inflight()
-        concurrent.futures.wait(futures, timeout=3.0)
-        pool.shutdown(wait=False, cancel_futures=True)
-        telemetry.stop()
+            if not stopped_early:
+                drain_deadline = time.perf_counter() + drain_seconds
+                while time.perf_counter() < drain_deadline:
+                    if stop_early is not None and stop_early.is_set():
+                        break
+                    if all(f.done() for f in futures):
+                        break
+                    _emit_phase("drain", time.perf_counter() - window_end_perf, drain_seconds)
+                    time.sleep(0.15)
+        except KeyboardInterrupt:
+            hard_cancel.set()
+            client.abort_all_inflight()
+            raise
+        finally:
+            hard_cancel.set()
+            client.abort_all_inflight()
+            concurrent.futures.wait(futures, timeout=3.0)
+            pool.shutdown(wait=False, cancel_futures=True)
+            telemetry.stop()
 
     actual_window_s = max(0.1, effective_end_perf - effective_start_perf)
     q_waits = [
@@ -1796,7 +2015,7 @@ def _run_open_loop_stage(
         if r.queue_wait_ms is not None and effective_start_perf <= r.sent_perf < effective_end_perf
     ]
     open_info = {
-        "target_rps": round(rps, 3),
+        "target_rps": round(effective_rps, 3),
         "achieved_rps": round(in_window_dispatched / max(0.001, actual_window_s), 3),
         "cap_blocked_count": cap_blocked_count,
         "queue_wait_ms": summarize_dist(q_waits),
@@ -1815,8 +2034,9 @@ def _run_open_loop_stage(
         slo_policy=build_slo_policy(scenario),
         stopped_early=stopped_early,
         planned_measure_seconds=duration_seconds if stopped_early else None,
+        expected_schemas=expected_schemas,
     )
-    stage["target_rps"] = rps
+    stage["target_rps"] = effective_rps
     return stage
 
 
@@ -1888,21 +2108,64 @@ def _run_benchmark_once(
     checkpoint_cb: Any = None,
     trial_tag: str | None = None,
     stop_early: threading.Event | None = None,
+    prompts_file: str | None = None,
+    replay_timing: bool = False,
+    corpus_dir: str | None = None,
+    prompt_template: str | None = None,
+    transport: str = "auto",
+    run_canary: bool = False,
 ) -> dict[str, Any]:
     """Execute a single benchmark trial (closed-loop, open-loop, sweep, or suite)."""
+    if transport not in ("auto", "async", "threads"):
+        raise ValueError(f"transport must be 'auto', 'async', or 'threads', got {transport!r}")
+    if corpus_dir and prompts_file:
+        raise ValueError("corpus_dir cannot be combined with prompts_file")
+    if replay_timing and not prompts_file:
+        raise ValueError("replay_timing=True requires prompts_file")
+
     mode = mode_override or scenario["mode"]
     warmup_s = scenario.get("warmup_seconds", 12.0) if warmup_override is None else warmup_override
     duration_s = scenario.get("duration_seconds", 75.0) if duration_override is None else duration_override
     drain_s = scenario.get("drain_seconds", 15.0) if drain_override is None else drain_override
     stagger_s = scenario.get("stagger_seconds", 3.0)
     temperature = scenario.get("temperature", 0.0) if temperature_override is None else temperature_override
+
+    resolved_nonce = uuid.uuid4().hex[:10] if run_nonce == "auto" else run_nonce
+    nonce_mode = "auto" if run_nonce == "auto" else "custom"
+
+    trace_entries: list[dict[str, Any]] | None = None
+    prompts_file_hash: str | None = None
+    if prompts_file is not None:
+        from .replay import TracePromptFactory, load_prompt_trace
+
+        trace_entries = load_prompt_trace(prompts_file)
+        prompts_file_hash = _hash_file_sha256(prompts_file)
+        if replay_timing:
+            probe_factory = TracePromptFactory(
+                trace_entries,
+                seed=seed,
+                run_nonce=resolved_nonce,
+                prompt_scale=prompt_scale,
+                output_scale=output_scale,
+                echo_assistant=echo_assistant,
+            )
+            if not probe_factory.has_timestamps():
+                raise ValueError(
+                    f"replay_timing=True requires timestamps in prompt trace {prompts_file!r}"
+                )
+            mode = "open-loop"
+    elif corpus_dir is not None:
+        from .replay import load_corpus_dir
+
+        trace_entries, prompts_file_hash = load_corpus_dir(
+            corpus_dir,
+            template=prompt_template,
+        )
+
     if checkpoint_seconds is None:
         resolved_cp_s = 60.0 if (mode not in ("sweep", "suite") and duration_s >= 90.0) else 0.0
     else:
         resolved_cp_s = max(0.0, float(checkpoint_seconds))
-
-    resolved_nonce = uuid.uuid4().hex[:10] if run_nonce == "auto" else run_nonce
-    nonce_mode = "auto" if run_nonce == "auto" else "custom"
 
     client = OpenAISSEClient(
         base_url,
@@ -1942,7 +2205,20 @@ def _run_benchmark_once(
             raise ValueError(f"rps_stages must be a non-empty list of positive floats, got {raw_rps_stages!r}")
         effective_scenario["rps_stages"] = rps_list
 
-    slo_policy = build_slo_policy(effective_scenario)
+    if corpus_dir is not None and trace_entries:
+        seen_doc_classes: list[str] = []
+        for te in trace_entries:
+            tc = te.get("traffic_class")
+            if isinstance(tc, str) and tc and tc not in seen_doc_classes:
+                seen_doc_classes.append(tc)
+        if seen_doc_classes:
+            slo_scen = dict(effective_scenario)
+            slo_scen["classes"] = [{"name": c} for c in seen_doc_classes]
+            slo_policy = build_slo_policy(slo_scen)
+        else:
+            slo_policy = build_slo_policy(effective_scenario)
+    else:
+        slo_policy = build_slo_policy(effective_scenario)
     workload_fp = compute_workload_fingerprint(
         effective_scenario,
         seed,
@@ -1953,19 +2229,37 @@ def _run_benchmark_once(
         echo_assistant=echo_assistant,
         warmup_seconds=warmup_s,
         duration_seconds=duration_s,
+        prompts_file_hash=prompts_file_hash,
+        replay_timing=replay_timing,
     )
     started_utc = datetime.now(timezone.utc).isoformat()
     wall_t0 = time.perf_counter()
 
     if mode == "suite":
         init_c = int(effective_scenario["suite_stages"][0]["concurrency"])
+        eff_max_c = max(
+            (int(st.get("concurrency", 1)) for st in effective_scenario["suite_stages"]),
+            default=init_c,
+        )
     elif mode == "sweep":
         if rps_list:
             init_c = int(concurrency_override or effective_scenario.get("concurrency", 64))
+            eff_max_c = init_c
         else:
-            init_c = int((effective_scenario.get("stages") or [1])[0])
+            stage_cs = effective_scenario.get("stages") or [1]
+            init_c = int(stage_cs[0])
+            eff_max_c = max((int(c) for c in stage_cs), default=init_c)
+    elif mode == "open-loop":
+        init_c = int(concurrency_override or effective_scenario.get("concurrency", 64))
+        eff_max_c = init_c
     else:
         init_c = int(concurrency_override or effective_scenario.get("concurrency", 32))
+        eff_max_c = init_c
+
+    if transport == "async" or (transport == "auto" and eff_max_c >= 64):
+        effective_transport = "async"
+    else:
+        effective_transport = "threads"
 
     eff_progress_cb = progress_cb
     if trial_tag and progress_cb is not None and not use_tui:
@@ -1994,7 +2288,12 @@ def _run_benchmark_once(
         monitor.start()
 
     stages: list[dict[str, Any]] = []
+    pre_canary: list[dict[str, Any]] | None = None
+    post_canary: list[dict[str, Any]] | None = None
     try:
+        if run_canary and not stop_event.is_set():
+            pre_canary = run_canary_suite(client, resolved_model)
+
         if mode == "suite":
             suite_stages = effective_scenario["suite_stages"]
             for idx, st_spec in enumerate(suite_stages):
@@ -2027,6 +2326,9 @@ def _run_benchmark_once(
                     checkpoint_seconds=resolved_cp_s,
                     checkpoint_cb=None if use_tui else checkpoint_cb,
                     stop_early=stop_event,
+                    transport=effective_transport,
+                    insecure_tls=insecure_tls,
+                    trace_entries=trace_entries,
                 )
                 res["stage_name"] = st_spec["name"]
                 res["axis"] = st_spec.get("axis", st_spec["name"])
@@ -2064,6 +2366,9 @@ def _run_benchmark_once(
                         checkpoint_seconds=resolved_cp_s,
                         checkpoint_cb=None if use_tui else checkpoint_cb,
                         stop_early=stop_event,
+                        transport=effective_transport,
+                        insecure_tls=insecure_tls,
+                        trace_entries=trace_entries,
                     )
                     res["stage_name"] = stage_label
                     stages.append(res)
@@ -2097,6 +2402,9 @@ def _run_benchmark_once(
                         checkpoint_seconds=resolved_cp_s,
                         checkpoint_cb=None if use_tui else checkpoint_cb,
                         stop_early=stop_event,
+                        transport=effective_transport,
+                        insecure_tls=insecure_tls,
+                        trace_entries=trace_entries,
                     )
                     res["stage_name"] = f"C={c}"
                     stages.append(res)
@@ -2124,8 +2432,13 @@ def _run_benchmark_once(
                 checkpoint_seconds=resolved_cp_s,
                 checkpoint_cb=None if use_tui else checkpoint_cb,
                 stop_early=stop_event,
+                transport=effective_transport,
+                insecure_tls=insecure_tls,
+                trace_entries=trace_entries,
+                replay_timing=replay_timing,
             )
-            res["stage_name"] = f"open-loop@{rps:.2f}rps"
+            eff_stage_rps = float(res.get("target_rps", rps))
+            res["stage_name"] = f"replay@{eff_stage_rps:.2f}rps" if replay_timing else f"open-loop@{rps:.2f}rps"
             stages.append(res)
         else:
             c = int(concurrency_override or effective_scenario.get("concurrency", 32))
@@ -2148,9 +2461,15 @@ def _run_benchmark_once(
                 checkpoint_seconds=resolved_cp_s,
                 checkpoint_cb=None if use_tui else checkpoint_cb,
                 stop_early=stop_event,
+                transport=effective_transport,
+                insecure_tls=insecure_tls,
+                trace_entries=trace_entries,
             )
             res["stage_name"] = f"C={c}"
             stages.append(res)
+
+        if run_canary and not stop_event.is_set():
+            post_canary = run_canary_suite(client, resolved_model)
     finally:
         if monitor is not None:
             monitor.stop()
@@ -2204,11 +2523,24 @@ def _run_benchmark_once(
             "workload_fingerprint": workload_fp,
             "slo_policy": slo_policy,
             "classes": effective_scenario.get("classes"),
+            "transport": effective_transport,
+            "prompts_file": prompts_file,
+            "replay_timing": bool(replay_timing),
+            "corpus_dir": corpus_dir,
+            "prompt_template": prompt_template,
+            "canary_enabled": bool(run_canary),
         },
         "stages": stages,
         "suite_scorecard": scorecard,
         "primary": stages[-1],
     }
+    if run_canary and pre_canary is not None:
+        if post_canary is not None:
+            art["canary"] = evaluate_canary_pair(pre_canary, post_canary)
+        else:
+            canary_partial = evaluate_canary_pair(pre_canary, [])
+            canary_partial["post_skipped"] = True
+            art["canary"] = canary_partial
     if was_stopped_early:
         art["stopped_early"] = True
     return art
@@ -2247,6 +2579,12 @@ def run_benchmark(
     repeats: int = 1,
     discard_first: bool = False,
     stop_early: threading.Event | None = None,
+    prompts_file: str | None = None,
+    replay_timing: bool = False,
+    corpus_dir: str | None = None,
+    prompt_template: str | None = None,
+    transport: str = "auto",
+    run_canary: bool = False,
 ) -> dict[str, Any]:
     """Run a single-stage, sweep, open-loop, or full-diagnostic suite benchmark."""
     if repeats < 1:
@@ -2283,6 +2621,12 @@ def run_benchmark(
         "checkpoint_seconds": checkpoint_seconds,
         "checkpoint_cb": checkpoint_cb,
         "stop_early": shared_stop,
+        "prompts_file": prompts_file,
+        "replay_timing": replay_timing,
+        "corpus_dir": corpus_dir,
+        "prompt_template": prompt_template,
+        "transport": transport,
+        "run_canary": run_canary,
     }
 
     if repeats == 1 and not discard_first:

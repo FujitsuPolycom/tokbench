@@ -45,6 +45,12 @@ _CLASS_TAG = {
     "agentic_multiturn": ("Code", _MAGENTA),
     "heavy_prefill": ("Docs", _YELLOW),
     "long_decode": ("Long", _BLUE),
+    "structured_json": ("JSON", _GREEN),
+    "vision": ("Vis", _CYAN),
+    "doc_small": ("DocS", _BRIGHT_CYAN),
+    "doc_medium": ("DocM", _YELLOW),
+    "doc_large": ("DocL", _MAGENTA),
+    "replay": ("Trce", _WHITE),
 }
 
 
@@ -883,7 +889,10 @@ class LiveMonitor:
                 n_idle += 1
 
         type_pills: list[str] = []
-        for tc_key in ("interactive", "agentic_multiturn", "heavy_prefill", "long_decode"):
+        for tc_key in (
+            "interactive", "agentic_multiturn", "heavy_prefill", "long_decode",
+            "structured_json", "vision", "doc_small", "doc_medium", "doc_large", "replay",
+        ):
             tot_tc = type_total.get(tc_key, 0)
             if tot_tc > 0:
                 tag, col = _CLASS_TAG[tc_key]

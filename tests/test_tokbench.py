@@ -1283,6 +1283,475 @@ class TestTokbench(unittest.TestCase):
         self.assertLess(mon_f._peak_prefill_tok_s, 35000.0)
         self.assertIn("24,", pf_line_f)
 
+    def test_tb2_trace_replay_and_replay_timing(self) -> None:
+        from tokbench.replay import load_prompt_trace
+
+        with tempfile.TemporaryDirectory() as td:
+            trace_path = Path(td) / "mix_trace.jsonl"
+            trace_lines = [
+                json.dumps({"messages": [{"role": "user", "content": "Explain KV paging."}], "max_tokens": 16, "timestamp_s": 0.0}),
+                json.dumps({"conversations": [{"from": "human", "value": "First Q"}, {"from": "gpt", "value": "First A"}, {"from": "human", "value": "Follow-up Q"}], "timestamp_s": 0.1}),
+                json.dumps({"prompt": "Summarize CUDA graphs.", "max_tokens": 16, "timestamp_s": 0.2}),
+            ]
+            trace_path.write_text("\n".join(trace_lines) + "\n", encoding="utf-8")
+            entries = load_prompt_trace(trace_path)
+            self.assertEqual(len(entries), 3)
+            self.assertEqual(entries[1]["messages"][-1]["role"], "user")
+
+            state = _MockServerState(is_flare=False, model_id="ReplayModel", ttft_s=0.01, itl_s=0.004)
+            srv, url = _start_mock_server(state)
+            try:
+                art = run_benchmark(
+                    base_url=url,
+                    scenario=load_scenario("mixed-c4"),
+                    label="trace-replay",
+                    prompts_file=str(trace_path),
+                    replay_timing=True,
+                    concurrency_override=4,
+                    warmup_override=0.1,
+                    duration_override=0.7,
+                    drain_override=1.0,
+                )
+                self.assertEqual(art["config"]["mode"], "open-loop")
+                self.assertEqual(art["config"]["prompts_file"], str(trace_path))
+                self.assertTrue(art["config"]["replay_timing"])
+                self.assertGreater(art["primary"]["comparability"]["completed_ok"], 0)
+                txt = format_single_summary(art, color=False, width=100)
+                self.assertIn("mix_trace.jsonl", txt)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+    def test_tb2_vision_and_structured_json_schema_validation(self) -> None:
+        seen_image_urls: list[str] = []
+        seen_response_formats: list[dict[str, Any]] = []
+        emit_invalid_json = [False]
+
+        class MultimodalJsonHandler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, fmt: str, *args: Any) -> None:
+                pass
+
+            def do_GET(self) -> None:
+                if self.path == "/v1/models":
+                    body = json.dumps({"object": "list", "data": [{"id": "VLMModel"}]}).encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                self.send_response(404)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length", "0"))
+                req = json.loads(self.rfile.read(length).decode("utf-8"))
+                for m in req.get("messages") or []:
+                    c = m.get("content")
+                    if isinstance(c, list):
+                        for part in c:
+                            if isinstance(part, dict) and part.get("type") == "image_url":
+                                seen_image_urls.append(part["image_url"]["url"])
+                rf = req.get("response_format")
+                if rf:
+                    seen_response_formats.append(rf)
+                    schema = (rf.get("json_schema") or {}).get("schema") or {}
+                    if emit_invalid_json[0]:
+                        reply = "{not valid json!!!"
+                    else:
+                        props = schema.get("properties") or {}
+                        obj: dict[str, Any] = {}
+                        for k, spec in props.items():
+                            t = spec.get("type")
+                            if t == "string":
+                                obj[k] = "ok"
+                            elif t == "integer":
+                                obj[k] = 1
+                            elif t == "number":
+                                obj[k] = 1.5
+                            elif t == "boolean":
+                                obj[k] = True
+                            elif t == "array":
+                                obj[k] = ["item"]
+                            elif t == "object":
+                                obj[k] = {}
+                            else:
+                                obj[k] = "ok"
+                        reply = json.dumps(obj)
+                else:
+                    reply = "Image analyzed cleanly with no defects."
+
+                payload = (
+                    f'data: {json.dumps({"choices": [{"index": 0, "delta": {"content": reply}, "finish_reason": "stop"}], "usage": {"prompt_tokens": 64, "completion_tokens": 12}})}\n\n'
+                    "data: [DONE]\n\n"
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+                self.wfile.flush()
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), MultimodalJsonHandler)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        url = f"http://127.0.0.1:{srv.server_port}"
+        try:
+            # 1. vision-mixed sends real PNG data URIs
+            art_vis = run_benchmark(
+                base_url=url,
+                scenario=load_scenario("vision-mixed"),
+                label="vlm",
+                concurrency_override=4,
+                warmup_override=0.1,
+                duration_override=0.6,
+                drain_override=1.0,
+                output_scale=0.1,
+            )
+            self.assertGreater(len(seen_image_urls), 0)
+            self.assertTrue(all(u.startswith("data:image/png;base64,") for u in seen_image_urls))
+            self.assertEqual(art_vis["primary"]["sanity"]["clean_pct"], 100.0)
+
+            # 2. structured-json sends response_format and validates 100% JSON schema compliance
+            art_json = run_benchmark(
+                base_url=url,
+                scenario=load_scenario("structured-json"),
+                label="json-ok",
+                concurrency_override=4,
+                warmup_override=0.1,
+                duration_override=0.6,
+                drain_override=1.0,
+                output_scale=0.1,
+            )
+            self.assertGreater(len(seen_response_formats), 0)
+            san_ok = art_json["primary"]["sanity"]
+            self.assertGreater(san_ok["json_checked"], 0)
+            self.assertEqual(san_ok["json_valid_pct"], 100.0)
+            txt_ok = format_single_summary(art_json, color=False, width=100)
+            self.assertIn("JSON", txt_ok)
+
+            # 3. Corrupted JSON drops json_valid_pct and triggers output_corruption diagnostic
+            emit_invalid_json[0] = True
+            art_bad = run_benchmark(
+                base_url=url,
+                scenario=load_scenario("structured-json"),
+                label="json-bad",
+                concurrency_override=4,
+                warmup_override=0.1,
+                duration_override=0.6,
+                drain_override=1.0,
+                output_scale=0.1,
+            )
+            san_bad = art_bad["primary"]["sanity"]
+            self.assertLess(san_bad["json_valid_pct"], 50.0)
+            self.assertTrue(any(d["area"] == "output_corruption" for d in art_bad["primary"]["client_diagnostics"]))
+
+            # 4. Reasoning-only / mid-JSON max_tokens truncation is NOT flagged as output_corruption
+            from tokbench.sanity import check_response_sanity
+            test_schema = {"type": "object", "required": ["status"], "properties": {"status": {"type": "string"}}}
+            r_think_trunc = check_response_sanity(
+                "",
+                "We need answer only JSON matching schema. Analyzing snapshot...",
+                finish_reason="length",
+                expected_schema=test_schema,
+            )
+            self.assertTrue(r_think_trunc["clean"])
+            self.assertTrue(r_think_trunc["json_truncated"])
+            self.assertIsNone(r_think_trunc["json_valid"])
+
+            r_mid_json = check_response_sanity(
+                '{"status": "ok", "details": "cut off mid',
+                "",
+                finish_reason="length",
+                expected_schema=test_schema,
+            )
+            self.assertTrue(r_mid_json["clean"])
+            self.assertTrue(r_mid_json["json_truncated"])
+            self.assertIsNone(r_mid_json["json_valid"])
+
+            # Non-JSON prose STILL fails invalid_json even if finish_reason == "length"
+            r_prose = check_response_sanity(
+                "Sure! Here is my plain English summary instead of JSON.",
+                "",
+                finish_reason="length",
+                expected_schema=test_schema,
+            )
+            self.assertFalse(r_prose["clean"])
+            self.assertFalse(r_prose["json_truncated"])
+            self.assertFalse(r_prose["json_valid"])
+            self.assertIn("invalid_json", r_prose["issues"])
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_tb2_async_transport_canary_and_corruption_gate(self) -> None:
+        from tokbench.compare import evaluate_regression
+
+        corrupt_after_load = [False]
+        emit_loop = [False]
+
+        class AsyncCanaryHandler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, fmt: str, *args: Any) -> None:
+                pass
+
+            def do_GET(self) -> None:
+                if self.path == "/v1/models":
+                    body = json.dumps({"object": "list", "data": [{"id": "AsyncModel"}]}).encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                self.send_response(404)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length", "0"))
+                req = json.loads(self.rfile.read(length).decode("utf-8"))
+                user_msg = str((req.get("messages") or [{}])[-1].get("content") or "")
+                if "347 * 29 + 18" in user_msg:
+                    reply = "99999" if corrupt_after_load[0] else "10081"
+                elif "'status'" in user_msg and "42" in user_msg:
+                    reply = '{"status": "ok", "sum": 42}'
+                elif "hyperflare" in user_msg:
+                    reply = "5"
+                elif emit_loop[0]:
+                    reply = "scheduler stall detected in batch loop " * 8
+                else:
+                    reply = "Healthy response with normal token output."
+
+                chunk1 = f'data: {json.dumps({"choices": [{"index": 0, "delta": {"content": reply}, "finish_reason": "stop"}], "usage": {"prompt_tokens": 32, "completion_tokens": 10}})}\n\n'.encode("utf-8")
+                chunk2 = b"data: [DONE]\n\n"
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Transfer-Encoding", "chunked")
+                self.send_header("Connection", "keep-alive")
+                self.end_headers()
+                for c in (chunk1, chunk2):
+                    self.wfile.write(f"{len(c):x}\r\n".encode("ascii") + c + b"\r\n")
+                self.wfile.write(b"0\r\n\r\n")
+                self.wfile.flush()
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), AsyncCanaryHandler)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        url = f"http://127.0.0.1:{srv.server_port}"
+        try:
+            # 1. Async transport + passing pre/post canary
+            art_clean = run_benchmark(
+                base_url=url,
+                scenario=load_scenario("mixed-c4"),
+                label="async-clean",
+                concurrency_override=12,
+                warmup_override=0.1,
+                duration_override=0.6,
+                drain_override=1.0,
+                prompt_scale=0.05,
+                output_scale=0.1,
+                transport="async",
+                run_canary=True,
+            )
+            self.assertEqual(art_clean["config"]["transport"], "async")
+            self.assertEqual(art_clean["primary"]["comparability"]["errors"], 0)
+            self.assertEqual(art_clean["primary"]["sanity"]["clean_pct"], 100.0)
+            self.assertTrue(art_clean["canary"]["passed"])
+            self.assertEqual(art_clean["canary"]["drift_count"], 0)
+            txt = format_single_summary(art_clean, color=False, width=100)
+            self.assertIn("transport async", txt)
+            self.assertIn("Canary", txt)
+            html_out = render_html_report([art_clean])
+            self.assertIn("Canary", html_out)
+
+            # 2. Loop corruption + failing canary trips --fail-on-regression gate!
+            emit_loop[0] = True
+            corrupt_after_load[0] = True
+            art_corrupt = run_benchmark(
+                base_url=url,
+                scenario=load_scenario("mixed-c4"),
+                label="async-corrupt",
+                concurrency_override=8,
+                warmup_override=0.1,
+                duration_override=0.6,
+                drain_override=1.0,
+                prompt_scale=0.05,
+                output_scale=0.1,
+                transport="async",
+                run_canary=True,
+            )
+            self.assertGreater(art_corrupt["primary"]["sanity"]["loop_count"], 0)
+            self.assertFalse(art_corrupt["canary"]["passed"])
+            reg = evaluate_regression(art_clean, art_corrupt, max_regression_pct=50.0)
+            self.assertFalse(reg["passed"])
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_tb2_corpus_dir_and_doc_analysis(self) -> None:
+        from tokbench.cli import main as cli_main
+        from tokbench.replay import load_corpus_dir
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "ttp_reports"
+            (root / "yara").mkdir(parents=True)
+            (root / "reports").mkdir(parents=True)
+            (root / ".git").mkdir(parents=True)
+
+            # Small (~120 tok), medium (~5.5K tok), large (~18K tok)
+            (root / "yara" / "rule1.yar").write_text(
+                "rule suspicious_loader {\n  strings:\n    $a = \"beacon_init_v4\"\n"
+                "  condition:\n    $a and filesize < 500KB\n}\n" + ("// indicator note\n" * 12),
+                encoding="utf-8",
+            )
+            (root / "reports" / "incident_med.md").write_text(
+                "# Incident Report\n" + ("Observed lateral movement via SMB named pipe and token impersonation. " * 320),
+                encoding="utf-8",
+            )
+            (root / "reports" / "bundle_large.json").write_text(
+                '{"type":"bundle","objects":[' + ",".join(
+                    f'{{"id":"indicator--{i}","pattern":"[ipv4-addr:value = \'10.0.{i % 255}.{(i * 7) % 255}\']"}}'
+                    for i in range(950)
+                ) + "]}",
+                encoding="utf-8",
+            )
+            # Files that must be skipped
+            (root / ".git" / "config").write_text("[core]\n\trepositoryformatversion = 0\n" * 10, encoding="utf-8")
+            (root / ".hidden.md").write_text("hidden secret file " * 20, encoding="utf-8")
+            (root / "logo.png").write_bytes(b"\x89PNG\r\n\x1a\n" + b"x" * 200)
+            (root / "blob.dat").write_bytes(b"header\x00binary payload " * 30)
+            (root / "tiny.txt").write_text("too short", encoding="utf-8")
+
+            tmpl = "analyze and give me a summary of {{this}} supplied ttp/report (file={{filename}})"
+            entries, h1 = load_corpus_dir(root, template=tmpl)
+            self.assertEqual(len(entries), 3)
+            classes_seen = {e["traffic_class"] for e in entries}
+            self.assertEqual(classes_seen, {"doc_small", "doc_medium", "doc_large"})
+            user_texts = [e["messages"][-1]["content"] for e in entries]
+            self.assertTrue(any("rule suspicious_loader" in t and "file=yara/rule1.yar" in t for t in user_texts))
+            self.assertTrue(all("supplied ttp/report" in t for t in user_texts))
+
+            # Different template changes corpus hash; fallback without placeholder appends doc
+            entries_fb, h2 = load_corpus_dir(root, template="Summarize this artifact:")
+            self.assertNotEqual(h1, h2)
+            self.assertTrue(any("rule suspicious_loader" in e["messages"][-1]["content"] for e in entries_fb))
+
+            # End-to-end mock server run with --corpus-dir and --template
+            seen_prompts: list[str] = []
+            seen_lock = threading.Lock()
+
+            class CorpusHandler(BaseHTTPRequestHandler):
+                def log_message(self, fmt: str, *args: object) -> None:
+                    return
+
+                def do_GET(self) -> None:
+                    if self.path == "/v1/models":
+                        body = json.dumps({"object": "list", "data": [{"id": "mock-doc-model"}]}).encode("utf-8")
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(body)))
+                        self.end_headers()
+                        self.wfile.write(body)
+                        return
+                    self.send_response(404)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+
+                def do_POST(self) -> None:
+                    length = int(self.headers.get("Content-Length", "0"))
+                    req = json.loads(self.rfile.read(length).decode("utf-8"))
+                    u = str((req.get("messages") or [{}])[-1].get("content") or "")
+                    with seen_lock:
+                        seen_prompts.append(u)
+                    reply = "Summary: identified loader indicator, lateral SMB pipe, and IPv4 IOCs."
+                    c1 = f'data: {json.dumps({"choices": [{"index": 0, "delta": {"content": reply}, "finish_reason": "stop"}], "usage": {"prompt_tokens": 120, "completion_tokens": 16}})}\n\n'.encode("utf-8")
+                    c2 = b"data: [DONE]\n\n"
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.send_header("Content-Length", str(len(c1) + len(c2)))
+                    self.end_headers()
+                    self.wfile.write(c1 + c2)
+                    self.wfile.flush()
+
+            srv = ThreadingHTTPServer(("127.0.0.1", 0), CorpusHandler)
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            url = f"http://127.0.0.1:{srv.server_port}"
+            try:
+                # 1. Corpus-dir run
+                art_corpus = run_benchmark(
+                    base_url=url,
+                    scenario=load_scenario("doc-analysis"),
+                    label="corpus-test",
+                    concurrency_override=4,
+                    warmup_override=0.1,
+                    duration_override=0.5,
+                    drain_override=1.0,
+                    corpus_dir=str(root),
+                    prompt_template=tmpl,
+                )
+                self.assertEqual(art_corpus["primary"]["comparability"]["errors"], 0)
+                self.assertGreater(art_corpus["primary"]["comparability"]["completed_ok"], 0)
+                self.assertEqual(art_corpus["config"]["corpus_dir"], str(root))
+                self.assertEqual(art_corpus["config"]["prompt_template"], tmpl)
+                self.assertTrue(any("supplied ttp/report" in p for p in seen_prompts))
+                by_cls = art_corpus["primary"]["by_class"]
+                self.assertTrue(set(by_cls.keys()).issubset({"doc_small", "doc_medium", "doc_large"}))
+                self.assertIn("DocS", art_corpus["config"]["slo_policy"]["summary"])
+                txt = format_single_summary(art_corpus, color=False, width=100)
+                self.assertIn("corpus ttp_reports", txt)
+                html_out = render_html_report([art_corpus])
+                self.assertIn("Corpus: ttp_reports", html_out)
+
+                # 2. Built-in synthetic doc-analysis scenario run
+                seen_prompts.clear()
+                art_doc = run_benchmark(
+                    base_url=url,
+                    scenario=load_scenario("doc-analysis"),
+                    label="doc-analysis-test",
+                    concurrency_override=4,
+                    warmup_override=0.1,
+                    duration_override=0.5,
+                    drain_override=1.0,
+                    prompt_scale=0.05,
+                    output_scale=0.1,
+                )
+                self.assertEqual(art_doc["primary"]["comparability"]["errors"], 0)
+                self.assertGreater(art_doc["primary"]["comparability"]["completed_ok"], 0)
+                self.assertTrue(any("supplied technical artifact/report" in p for p in seen_prompts))
+
+                # 3. CLI default scenario auto-selects doc-analysis when --corpus-dir is set
+                out_json = Path(td) / "cli_corpus.json"
+                rc = cli_main([
+                    "run", url,
+                    "--corpus-dir", str(root),
+                    "--template", "Summarize {{this}}",
+                    "-c", "2", "--warmup", "0.1", "-d", "0.4", "--drain", "1.0",
+                    "-o", str(out_json), "--no-tui", "--no-color", "-q",
+                ])
+                self.assertEqual(rc, 0)
+                cli_art = json.loads(out_json.read_text(encoding="utf-8"))
+                self.assertEqual(cli_art["config"]["scenario_name"], "doc-analysis")
+                self.assertEqual(cli_art["config"]["corpus_dir"], str(root))
+
+                # 4. CLI fail-fast validation checks
+                dummy_trace = Path(td) / "trace.jsonl"
+                dummy_trace.write_text('{"prompt": "hi"}\n', encoding="utf-8")
+                with self.assertRaises(SystemExit):
+                    cli_main(["run", url, "--corpus-dir", str(root), "--prompts", str(dummy_trace), "--no-tui", "--no-save"])
+                with self.assertRaises(SystemExit):
+                    cli_main(["run", url, "--template", "Summarize {{this}}", "--no-tui", "--no-save"])
+                with self.assertRaises(SystemExit):
+                    cli_main(["run", url, "--corpus-dir", str(Path(td) / "does-not-exist"), "--no-tui", "--no-save"])
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

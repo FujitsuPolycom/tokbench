@@ -729,7 +729,146 @@ SCENARIOS: dict[str, dict[str, Any]] = {
         "temperature": 0.0,
         "classes": _mixed_classes(10, 12, 4, 6),
     },
+    "structured-json": {
+        "name": "structured-json",
+        "description": (
+            "C=24 constrained-decoding workload (16 strict JSON Schema lanes + 8 interactive canary lanes) "
+            "to expose CPU grammar-mask overhead, decode slowdown, and JSON schema validity rate."
+        ),
+        "mode": "closed-loop",
+        "concurrency": 24,
+        "warmup_seconds": 12.0,
+        "duration_seconds": 75.0,
+        "drain_seconds": 18.0,
+        "stagger_seconds": 3.0,
+        "temperature": 0.0,
+        "classes": [
+            {
+                "name": "structured_json",
+                "weight": 16,
+                "kind": "structured_json",
+                "prompt_tokens": [800, 3500],
+                "output_tokens": [512, 1024],
+                "think_time_ms": [50, 200],
+                "slo_ttft_ms": 3000.0,
+            },
+            {
+                "name": "interactive",
+                "weight": 8,
+                "kind": "cold",
+                "prompt_tokens": [400, 1200],
+                "output_tokens": [128, 256],
+                "think_time_ms": [50, 250],
+            },
+        ],
+    },
+    "vision-mixed": {
+        "name": "vision-mixed",
+        "description": (
+            "C=8 multimodal workload (4 deterministic synthetic-PNG vision lanes across 512x512, 768x512, "
+            "and 1024x768 + 4 interactive text canary lanes) to expose vision encoder head-of-line decode stalls."
+        ),
+        "mode": "closed-loop",
+        "concurrency": 8,
+        "warmup_seconds": 10.0,
+        "duration_seconds": 75.0,
+        "drain_seconds": 20.0,
+        "stagger_seconds": 2.5,
+        "temperature": 0.0,
+        "classes": [
+            {
+                "name": "vision",
+                "weight": 4,
+                "kind": "vision",
+                "image_sizes": [[512, 512], [768, 512], [1024, 768]],
+                "images_per_request": 1,
+                "prompt_tokens": [256, 768],
+                "output_tokens": [128, 320],
+                "think_time_ms": [100, 400],
+                "slo_ttft_ms": 6000.0,
+            },
+            {
+                "name": "interactive",
+                "weight": 4,
+                "kind": "cold",
+                "prompt_tokens": [400, 1400],
+                "output_tokens": [128, 280],
+                "think_time_ms": [50, 250],
+            },
+        ],
+    },
+    "doc-analysis": {
+        "name": "doc-analysis",
+        "description": (
+            "C=16 one-shot cold document/TTP/report analysis mix (0% prefix reuse): "
+            "log-skewed small 1.2K-5K rules/configs, medium 6K-20K incident reports, and "
+            "large 22K-64K JSON/log bundles, each requesting a substantive 250-650 token summary."
+        ),
+        "mode": "closed-loop",
+        "concurrency": 16,
+        "warmup_seconds": 15.0,
+        "duration_seconds": 90.0,
+        "drain_seconds": 25.0,
+        "stagger_seconds": 4.0,
+        "temperature": 0.0,
+        "classes": [
+            {
+                "name": "doc_small",
+                "weight": 6,
+                "kind": "cold",
+                "length_skew": "log",
+                "prompt_tokens": [1200, 5000],
+                "output_tokens": [250, 480],
+                "think_time_ms": [50, 200],
+                "slo_ttft_ms": 3000.0,
+            },
+            {
+                "name": "doc_medium",
+                "weight": 6,
+                "kind": "cold",
+                "length_skew": "log",
+                "prompt_tokens": [6000, 20000],
+                "output_tokens": [300, 560],
+                "think_time_ms": [100, 300],
+                "slo_ttft_ms": 8000.0,
+            },
+            {
+                "name": "doc_large",
+                "weight": 4,
+                "kind": "cold",
+                "length_skew": "log",
+                "prompt_tokens": [22000, 64000],
+                "output_tokens": [350, 650],
+                "think_time_ms": [150, 400],
+                "slo_ttft_ms": 20000.0,
+            },
+        ],
+    },
+    "high-c128": {
+        "name": "high-c128",
+        "description": (
+            "High-concurrency C=128 mixed workload (40 interactive, 48 multi-turn agents, 12 heavy prefill, "
+            "28 long decode) built for large multi-GPU clusters using the asyncio high-concurrency client."
+        ),
+        "mode": "closed-loop",
+        "concurrency": 128,
+        "warmup_seconds": 15.0,
+        "duration_seconds": 75.0,
+        "drain_seconds": 25.0,
+        "stagger_seconds": 6.0,
+        "temperature": 0.0,
+        "classes": _mixed_classes(40, 48, 12, 28),
+    },
 }
+
+
+VALID_CLASS_KINDS: tuple[str, ...] = (
+    "cold",
+    "agentic_multiturn",
+    "vision",
+    "structured_json",
+    "replay",
+)
 
 
 def load_scenario(name_or_path: str) -> dict[str, Any]:
@@ -754,6 +893,11 @@ def _validate_classes(classes: Any, ctx: str) -> None:
                 raise ValueError(f"{ctx} traffic class missing required key '{req_key}': {cls}")
         if cls["weight"] <= 0:
             raise ValueError(f"{ctx} traffic class weight must be positive: {cls['name']}")
+        kind = cls.get("kind", "cold")
+        if kind not in VALID_CLASS_KINDS:
+            raise ValueError(
+                f"{ctx} invalid kind '{kind}' for {cls['name']} (expected one of {VALID_CLASS_KINDS})"
+            )
         for rng_key in ("prompt_tokens", "output_tokens"):
             bounds = cls[rng_key]
             if (
@@ -763,6 +907,20 @@ def _validate_classes(classes: Any, ctx: str) -> None:
                 or bounds[1] < bounds[0]
             ):
                 raise ValueError(f"{ctx} invalid {rng_key} bounds for {cls['name']}: {bounds}")
+        for img_key in ("image_size", "image_sizes"):
+            if img_key in cls and cls[img_key] is not None:
+                raw_sz = cls[img_key]
+                if not isinstance(raw_sz, (list, tuple)) or not raw_sz:
+                    raise ValueError(f"{ctx} invalid {img_key} for {cls['name']}: {raw_sz}")
+                pairs = raw_sz if isinstance(raw_sz[0], (list, tuple)) else [raw_sz]
+                for pair in pairs:
+                    if (
+                        not isinstance(pair, (list, tuple))
+                        or len(pair) != 2
+                        or int(pair[0]) <= 0
+                        or int(pair[1]) <= 0
+                    ):
+                        raise ValueError(f"{ctx} invalid {img_key} entry for {cls['name']}: {pair}")
 
 
 def validate_scenario(spec: dict[str, Any]) -> None:

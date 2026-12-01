@@ -231,6 +231,160 @@ def _render_repeats_section(artifact: dict[str, Any]) -> str:
     )
 
 
+def _path_basename(raw: Any) -> str:
+    text = str(raw or "").strip()
+    if not text:
+        return ""
+    return Path(text.replace("\\", "/")).name or text
+
+
+def _sanity_clean_pct(primary: dict[str, Any]) -> float | None:
+    san = primary.get("sanity")
+    if not isinstance(san, dict) or int(san.get("checked_count") or 0) <= 0:
+        return None
+    if san.get("clean_pct") is not None:
+        return float(san["clean_pct"])
+    return int(san.get("clean_count") or 0) / int(san["checked_count"]) * 100.0
+
+
+def _sanity_json_pct(primary: dict[str, Any]) -> float | None:
+    san = primary.get("sanity")
+    if not isinstance(san, dict) or int(san.get("json_checked") or 0) <= 0:
+        return None
+    if san.get("json_valid_pct") is not None:
+        return float(san["json_valid_pct"])
+    return int(san.get("json_valid_count") or 0) / int(san["json_checked"]) * 100.0
+
+
+def _render_sanity_canary_section(artifact: dict[str, Any]) -> str:
+    """Render compact Output Sanity & Canary Integrity card when noteworthy."""
+    primary = artifact.get("primary") or {}
+    sanity = primary.get("sanity")
+    if not isinstance(sanity, dict) or int(sanity.get("checked_count") or 0) <= 0:
+        sanity = None
+    canary = artifact.get("canary")
+    if not isinstance(canary, dict) or not canary:
+        canary = None
+
+    clean_pct = _sanity_clean_pct(primary) if sanity is not None else None
+    json_pct = _sanity_json_pct(primary) if sanity is not None else None
+    json_checked = int(sanity.get("json_checked") or 0) if sanity is not None else 0
+    json_trunc = int(sanity.get("json_truncated_count") or 0) if sanity is not None else 0
+
+    show = canary is not None or (
+        sanity is not None and ((clean_pct is not None and clean_pct < 100.0) or json_checked > 0 or json_trunc > 0)
+    )
+    if not show:
+        return ""
+
+    tiles: list[str] = []
+    if sanity is not None:
+        chk = int(sanity.get("checked_count") or 0)
+        cln = int(sanity.get("clean_count") or 0)
+        loops = int(sanity.get("loop_count") or 0)
+        garb = int(sanity.get("garbled_count") or 0)
+        empty = int(sanity.get("empty_count") or 0)
+        clean_cls = (
+            "badge-good"
+            if (clean_pct is not None and clean_pct >= 99.0)
+            else ("badge-neutral" if (clean_pct is not None and clean_pct >= 95.0) else "badge-bad")
+        )
+        tiles.append(
+            f'<div class="kpi"><div class="kpi-label">Sanity Clean % '
+            f'<span class="delta-badge {clean_cls}">{_esc(cln)}/{_esc(chk)}</span></div>'
+            f'<div class="kpi-val">{_fmt(clean_pct, 1, "%")}</div></div>'
+        )
+        tiles.append(
+            f'<div class="kpi"><div class="kpi-label">Loops / Garbled / Empty</div>'
+            f'<div class="kpi-val">{_fmt(loops, 0)} / {_fmt(garb, 0)} / {_fmt(empty, 0)}</div></div>'
+        )
+        if json_checked > 0:
+            j_ok = int(sanity.get("json_valid_count") or 0)
+            trunc_sub = f'<div class="muted" style="font-size:11px;margin-top:4px">{_esc(json_trunc)} truncated at max_tokens</div>' if json_trunc else ""
+            tiles.append(
+                f'<div class="kpi"><div class="kpi-label">JSON Valid % '
+                f'<span class="delta-badge badge-neutral">{_esc(j_ok)}/{_esc(json_checked)}</span></div>'
+                f'<div class="kpi-val">{_fmt(json_pct, 1, "%")}</div>{trunc_sub}</div>'
+            )
+        elif json_trunc > 0:
+            tiles.append(
+                f'<div class="kpi"><div class="kpi-label">JSON Valid % '
+                f'<span class="delta-badge badge-neutral">{_esc(json_trunc)} trunc</span></div>'
+                f'<div class="kpi-val">n/a</div>'
+                f'<div class="muted" style="font-size:11px;margin-top:4px">hit max_tokens before finishing</div></div>'
+            )
+
+    if canary is not None:
+        c_pass = bool(canary.get("passed"))
+        c_tot = int(canary.get("total_probes") or 0)
+        c_pre = int(canary.get("pre_passed") or 0)
+        c_post = int(canary.get("post_passed") or 0)
+        c_match = int(canary.get("hash_matches") or 0)
+        c_drift = int(canary.get("drift_count") or 0)
+        c_badge = '<span class="delta-badge badge-good">PASS</span>' if c_pass else '<span class="delta-badge badge-bad">FAIL</span>'
+        c_val = f"{c_post}/{c_tot}" if c_tot > 0 else ("PASS" if c_pass else "FAIL")
+        c_sub = f"pre {c_pre}/{c_tot} · {c_match} match · {c_drift} drift" if c_tot > 0 else ""
+        c_sub_html = f'<div class="muted" style="font-size:11px;margin-top:4px">{_esc(c_sub)}</div>' if c_sub else ""
+        tiles.append(
+            f'<div class="kpi"><div class="kpi-label">Canary Integrity {c_badge}</div>'
+            f'<div class="kpi-val">{_esc(c_val)}</div>{c_sub_html}</div>'
+        )
+
+    issues_html = ""
+    if sanity is not None and sanity.get("sample_issues"):
+        iss_rows: list[str] = []
+        for iss in (sanity.get("sample_issues") or [])[:5]:
+            if not isinstance(iss, dict):
+                continue
+            req_id = _esc(iss.get("request_id") or "?")
+            cls_s = str(iss.get("class") or "").strip()
+            cls_part = f" ({_esc(cls_s)})" if cls_s else ""
+            tags = _esc(", ".join(str(x) for x in (iss.get("issues") or [])) or "issue")
+            exc_raw = str(iss.get("excerpt") or "").replace("\r", " ").replace("\n", " ").strip()
+            exc_html = f' <span class="muted">— <code>{_esc(exc_raw)}</code></span>' if exc_raw else ""
+            iss_rows.append(
+                f'<div class="audit-row audit-warn">'
+                f'<span class="audit-tag">{tags}</span>'
+                f'<strong>{req_id}</strong>{cls_part}{exc_html}</div>'
+            )
+        if iss_rows:
+            issues_html = f'<div style="margin-top:10px">{"".join(iss_rows)}</div>'
+
+    canary_table_html = ""
+    if canary is not None and canary.get("probes"):
+        p_rows: list[str] = []
+        for pr in canary.get("probes") or []:
+            if not isinstance(pr, dict):
+                continue
+            pid = _esc(pr.get("id") or "-")
+            pre_ok = bool(pr.get("pre_ok"))
+            post_ok = bool(pr.get("post_ok"))
+            drifted = bool(pr.get("drifted"))
+            pre_b = '<span class="delta-badge badge-good">PASS</span>' if pre_ok else '<span class="delta-badge badge-bad">FAIL</span>'
+            post_b = '<span class="delta-badge badge-good">PASS</span>' if post_ok else '<span class="delta-badge badge-bad">FAIL</span>'
+            drift_b = '<span class="delta-badge badge-bad">DRIFT</span>' if drifted else '<span class="delta-badge badge-good">MATCH</span>'
+            pre_h = _esc(str(pr.get("pre_hash") or "-")[:12])
+            post_h = _esc(str(pr.get("post_hash") or "-")[:12])
+            p_rows.append(
+                f"<tr><td>{pid}</td><td>{pre_b}</td><td>{post_b}</td>"
+                f"<td>{drift_b}</td><td><code>{pre_h}</code></td><td><code>{post_h}</code></td></tr>"
+            )
+        if p_rows:
+            canary_table_html = (
+                '<div style="margin-top:10px">'
+                "<table><thead><tr><th>Probe</th><th>Pre-Load</th><th>Post-Load</th>"
+                "<th>Hash</th><th>Pre Hash</th><th>Post Hash</th></tr></thead>"
+                f'<tbody>{"".join(p_rows)}</tbody></table></div>'
+            )
+
+    return (
+        f'<section class="card">'
+        f'<h2>Output Sanity &amp; Canary Integrity — {_esc(artifact["meta"]["label"])}</h2>'
+        f'<div class="kpi-grid kpi-grid-sm">{"".join(tiles)}</div>'
+        f"{issues_html}{canary_table_html}</section>"
+    )
+
+
 def _delta_badge(base: float | None, cand: float | None, *, lower_is_better: bool = False) -> str:
     if base is None or cand is None or base == 0:
         return ""
@@ -650,6 +804,10 @@ def render_html_report(artifacts: list[dict[str, Any]]) -> str:
         ("Early EOS %", lambda p: p["comparability"]["early_eos_pct"], 1, "%", False),
         ("Error rate %", lambda p: p["comparability"]["error_rate_pct"], 2, "%", True),
     ]
+    if any(_sanity_clean_pct(a["primary"]) is not None for a in artifacts):
+        table_metrics.append(("Sanity clean %", _sanity_clean_pct, 1, "%", False))
+    if any(_sanity_json_pct(a["primary"]) is not None for a in artifacts):
+        table_metrics.append(("JSON valid %", _sanity_json_pct, 1, "%", False))
     th_cols = "".join(f"<th>{_esc(a['meta']['label'])}</th>" for a in artifacts)
     if len(artifacts) == 2:
         th_cols += "<th>Delta (B vs A)</th>"
@@ -709,6 +867,33 @@ def render_html_report(artifacts: list[dict[str, Any]]) -> str:
                 qw_tds.append(f"<td>{_delta_badge(q99_vals[0], q99_vals[1], lower_is_better=True)}</td>")
             tr_rows.append(f'<tr><td>Achieved / Target RPS</td>{"".join(rps_tds)}</tr>')
             tr_rows.append(f'<tr><td>Queue wait p50 / p99 (ms)</td>{"".join(qw_tds)}</tr>')
+
+    if any(isinstance(a.get("canary"), dict) and bool(a["canary"]) for a in artifacts):
+        can_tds: list[str] = []
+        can_bools: list[bool | None] = []
+        for a in artifacts:
+            c = a.get("canary")
+            if isinstance(c, dict) and c:
+                c_ok = bool(c.get("passed"))
+                can_bools.append(c_ok)
+                c_tot = int(c.get("total_probes") or 0)
+                c_post = int(c.get("post_passed") or 0)
+                c_lbl = (f"PASS {c_post}/{c_tot}" if c_ok else f"FAIL {c_post}/{c_tot}") if c_tot > 0 else ("PASS" if c_ok else "FAIL")
+                c_cls = "badge-good" if c_ok else "badge-bad"
+                can_tds.append(f'<td><span class="delta-badge {c_cls}">{_esc(c_lbl)}</span></td>')
+            else:
+                can_bools.append(None)
+                can_tds.append("<td>-</td>")
+        if len(artifacts) == 2:
+            if can_bools[0] is True and can_bools[1] is False:
+                can_tds.append('<td><span class="delta-badge badge-bad">REGRESSED</span></td>')
+            elif can_bools[0] is False and can_bools[1] is True:
+                can_tds.append('<td><span class="delta-badge badge-good">FIXED</span></td>')
+            else:
+                can_tds.append("<td>-</td>")
+        tr_rows.append(f'<tr><td>Canary integrity</td>{"".join(can_tds)}</tr>')
+
+    sanity_sections = [sec for a in artifacts if (sec := _render_sanity_canary_section(a))]
 
     # Full-Diagnostic Suite Scorecard & Multi-Stage Tables + Engine-Agnostic Client Diagnostics
     extra_sections: list[str] = []
@@ -872,10 +1057,15 @@ def render_html_report(artifacts: list[dict[str, Any]]) -> str:
         if (artifacts[0].get("stopped_early") or p0.get("stopped_early"))
         else ""
     )
+    transport_note = " · Transport: async" if cfg0.get("transport") == "async" else ""
+    prompts_base0 = _path_basename(cfg0.get("prompts_file"))
+    trace_note = f" · Trace: {prompts_base0}" if prompts_base0 else ""
+    corpus_base0 = _path_basename(cfg0.get("corpus_dir"))
+    corpus_note = f" · Corpus: {corpus_base0}" if corpus_base0 else ""
     meta_subtitle = (
         f"Scenario: {cfg0['scenario_name']} ({cfg0['mode']}) · "
         f"Seed: {cfg0['seed']} · Fingerprint: {cfg0['workload_fingerprint']} · "
-        f"Window: {p0['measure_seconds']}s{partial_note} · "
+        f"Window: {p0['measure_seconds']}s{partial_note}{transport_note}{trace_note}{corpus_note} · "
         f"SLO: {slo_display}"
     )
 
@@ -950,6 +1140,7 @@ def render_html_report(artifacts: list[dict[str, Any]]) -> str:
   th, td {{ padding: 8px 10px; text-align: right; border-bottom: 1px solid #1e293b; }}
   th:first-child, td:first-child {{ text-align: left; color: #cbd5e1; }}
   th {{ color: #94a3b8; font-weight: 600; font-size: 12px; }}
+  code {{ font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; color: #cbd5e1; }}
   footer {{ text-align: center; color: #64748b; font-size: 11px; margin-top: 20px; }}
 </style>
 </head>
@@ -984,6 +1175,8 @@ def render_html_report(artifacts: list[dict[str, Any]]) -> str:
   </section>
 
   {"".join(extra_sections)}
+
+  {"".join(sanity_sections)}
 
   {"".join(flare_sections)}
 

@@ -1,17 +1,8 @@
 # tokbench
 
-Zero-dependency mixed-load benchmark and live TUI monitor for OpenAI-compatible LLM servers (`vLLM`, `SGLang`, `llama.cpp`, `TensorRT-LLM`, `Ollama`, etc.). Requires Python 3.10+ (stdlib only).
+Zero-dependency mixed-load benchmark, trace replayer, and live TUI monitor for OpenAI-compatible LLM servers (`vLLM`, `SGLang`, `llama.cpp`, `TensorRT-LLM`, `Flare`, `Ollama`, etc.). Requires Python 3.10+ (stdlib only).
 
-Drives deterministic mixed traffic (`Chat`, multi-turn prefix-reusing `Code`, heavy `Docs` prefills, and `Long` decode streams) with live decode/prefill throughput, per-lane status, stall tracking, JSON/HTML artifacts, and side-by-side `compare`.
-
-## Install
-
-Download `tokbench.pyz` from [Releases](https://github.com/FujitsuPolycom/tokbench/releases) or run from source:
-
-```bash
-curl -LO https://github.com/FujitsuPolycom/tokbench/releases/latest/download/tokbench.pyz
-python3 tokbench.pyz
-```
+Includes real prompt-trace replay, multimodal vision + strict JSON Schema workloads, a high-concurrency `asyncio` HTTP/1.1 keep-alive transport (`C=128+`), live output sanity & pre/post canary integrity checks, 5-minute soak stability grading, and side-by-side regression gating.
 
 ## Usage
 
@@ -19,30 +10,34 @@ python3 tokbench.pyz
 # Interactive TUI menu
 python3 tokbench.pyz
 
-# Run default mixed-c32 scenario against an endpoint
+# Auto-sized mixed-load run (probes server max_concurrency, fallback mixed-c32)
 python3 tokbench.pyz http://127.0.0.1:8000
 
-# Override scenario, concurrency, duration, and label
-python3 tokbench.pyz host:8000 --scenario realistic-prod -c 16 -d 2m --label "vllm"
+# 5-minute all-in-one proving ground with 1m stability checkpoints
+python3 tokbench.pyz host:8000 --scenario soak-5m --canary --label "endpoint-A"
 
-# 6-stage diagnostic suite (C=4 chat, C=32 decode, prefix reuse, prefill storm, mixed, KV pressure)
-python3 tokbench.pyz host:8000 --scenario full-diagnostic --label "main"
+# Multimodal vision, strict JSON schema grammar, or high-concurrency asyncio stress
+python3 tokbench.pyz host:8000 --scenario vision-mixed
+python3 tokbench.pyz host:8000 --scenario structured-json
+python3 tokbench.pyz host:8000 --scenario high-c128 --transport async
 
-# List all built-in scenarios
+# Replay real OpenAI / ShareGPT / prompt JSONL traces (with optional original arrival timing)
+python3 tokbench.pyz host:8000 --prompts prod_trace.jsonl --replay-timing
+
+# One-shot cold document/TTP/report analysis (built-in or over any local directory of files)
+python3 tokbench.pyz host:8000 --scenario doc-analysis
+python3 tokbench.pyz host:8000 --corpus-dir ./reports --template "analyze and give me a summary of {{this}} supplied ttp/report"
+
+# Warm-state A/B with baseline regression gate
+python3 tokbench.pyz host:8000 --scenario agentic-coding --discard-first --repeats 2 --baseline tokbench-runs/main.json --fail-on-regression 5%
+
+# List all 22 built-in scenarios / compare / inspect
 python3 tokbench.pyz scenarios
-
-# Compare against a baseline right after a run (optional CI exit-code gate)
-python3 tokbench.pyz host:8000 --baseline tokbench-runs/main.json --fail-on-regression 5%
-
-# Compare two runs (terminal, HTML report, or Markdown table)
-python3 tokbench.pyz compare tokbench-runs/a.json tokbench-runs/b.json --html diff.html
-python3 tokbench.pyz compare tokbench-runs/a.json tokbench-runs/b.json --markdown --fail-on-regression 5%
-
-# Re-display a saved run
+python3 tokbench.pyz compare tokbench-runs/a.json tokbench-runs/b.json --html diff.html --fail-on-regression 5%
 python3 tokbench.pyz inspect tokbench-runs/a.json
 ```
 
-Common flags: `--menu`, `-c N`, `-d 90s|2m`, `--repeats N`, `--discard-first`, `--checkpoint 1m`, `--mode open-loop --rps 5.0`, `--rps-stages 2,4,6,8`, `--model ID`, `--api-key KEY`, `--hardware TEXT`, `--notes TEXT`, `--extra-body '{...}'`, `--no-tui`, `--no-save`.
+Common flags: `--menu`, `-c N`, `-d 90s|5m`, `--repeats N`, `--discard-first`, `--prompts FILE`, `--replay-timing`, `--corpus-dir DIR`, `--template STR`, `--transport auto|async|threads`, `--canary`, `--checkpoint 1m`, `--mode open-loop --rps 5.0`, `--rps-stages 2,4,6,8`, `--hardware TEXT`, `--notes TEXT`, `--extra-body '{...}'`, `--no-tui`, `--no-save`.
 
 ## Build & Test
 
