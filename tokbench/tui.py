@@ -683,9 +683,9 @@ class LiveMonitor:
                     )
             else:
                 push(
-                    f" {_BOLD}Checkpoints{_RESET} "
-                    f"{_DIM}{'Interval':<9} {'Int/s':>7} {'Cum/s':>7} "
-                    f"{'TTFT50':>7} {'TTFT99':>7} {'ITL50':>7} {'Stall':>5} {'KV%':>5}{_RESET}"
+                    f" {_BOLD}{'Checkpoints':<11}{_RESET} "
+                    f"{_DIM}{'Int/s':>7} {'Cum/s':>7} "
+                    f"{'TTFT50':>8} {'TTFT99':>8} {'Gap50':>7} {'Stall':>6} {'KV%':>5}{_RESET}"
                 )
                 for cp in cps:
                     t50 = f"{cp['interval_ttft_p50_ms']:.0f}ms" if cp.get("interval_ttft_p50_ms") is not None else "-"
@@ -694,11 +694,11 @@ class LiveMonitor:
                     kv = f"{cp['kv_pct']:.0f}%" if cp.get("kv_pct") is not None else "-"
                     sc = _RED if cp.get("interval_stalls_gt_250ms", 0) > 0 else _GREEN
                     push(
-                        f" {_CYAN}{cp['label']:<9}{_RESET} "
+                        f" {_CYAN}{cp['label']:<11}{_RESET} "
                         f"{_GREEN}{cp['interval_output_tok_s']:>7.1f}{_RESET} "
                         f"{_BRIGHT_CYAN}{cp['cumulative_output_tok_s']:>7.1f}{_RESET} "
-                        f"{t50:>7} {t99:>7} {i50:>7} "
-                        f"{sc}{cp.get('interval_stalls_gt_250ms', 0):>5}{_RESET} {kv:>5}"
+                        f"{t50:>8} {t99:>8} {i50:>7} "
+                        f"{sc}{cp.get('interval_stalls_gt_250ms', 0):>6}{_RESET} {kv:>5}"
                     )
             push(f"{_GRAY}{'─' * w}{_RESET}")
 
