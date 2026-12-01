@@ -991,7 +991,7 @@ class TestTokbench(unittest.TestCase):
         self.assertIn("agentic-open", proc.stdout)
         self.assertIn("agentic-open-sweep", proc.stdout)
         self.assertIn("long-context-mixed", proc.stdout)
-        self.assertIn("0x90-heavy-mix", proc.stdout)
+        self.assertIn("cold-heavy-mix", proc.stdout)
 
         # 2. Verify long-context-mixed covers 32K-128K prompts and custom 30s heavy_prefill SLO
         lc = load_scenario("long-context-mixed")
@@ -999,23 +999,23 @@ class TestTokbench(unittest.TestCase):
         self.assertEqual(hp["prompt_tokens"], [32000, 128000])
         self.assertEqual(hp["slo_ttft_ms"], 30000.0)
 
-        # 2b. Verify 0x90-heavy-mix exact 50/50 C=16 split and cold 150K-250K prompt generation
-        ox = load_scenario("0x90-heavy-mix")
-        self.assertEqual(ox["concurrency"], 16)
-        ox_lanes = assign_lanes(ox["classes"], ox["concurrency"])
-        self.assertEqual(sum(1 for c in ox_lanes if c["name"] == "agentic_multiturn"), 8)
-        self.assertEqual(sum(1 for c in ox_lanes if c["name"] == "heavy_prefill"), 8)
-        ox_hp = next(c for c in ox["classes"] if c["name"] == "heavy_prefill")
-        self.assertEqual(ox_hp["prompt_tokens"], [150000, 250000])
-        self.assertEqual(ox_hp["slo_ttft_ms"], 45000.0)
-        factory = DeterministicPromptFactory(seed=42, run_nonce="ox90test", prompt_scale=0.05)
-        r0 = factory.next_request(0, ox_hp)
-        r1 = factory.next_request(0, ox_hp)
+        # 2b. Verify cold-heavy-mix exact 50/50 C=16 split and cold 150K-250K prompt generation
+        ch = load_scenario("cold-heavy-mix")
+        self.assertEqual(ch["concurrency"], 16)
+        ch_lanes = assign_lanes(ch["classes"], ch["concurrency"])
+        self.assertEqual(sum(1 for c in ch_lanes if c["name"] == "agentic_multiturn"), 8)
+        self.assertEqual(sum(1 for c in ch_lanes if c["name"] == "heavy_prefill"), 8)
+        ch_hp = next(c for c in ch["classes"] if c["name"] == "heavy_prefill")
+        self.assertEqual(ch_hp["prompt_tokens"], [150000, 250000])
+        self.assertEqual(ch_hp["slo_ttft_ms"], 45000.0)
+        factory = DeterministicPromptFactory(seed=42, run_nonce="coldheavytest", prompt_scale=0.05)
+        r0 = factory.next_request(0, ch_hp)
+        r1 = factory.next_request(0, ch_hp)
         self.assertEqual(r0.expected_cache_mode, "cold")
         self.assertEqual(r1.expected_cache_mode, "cold")
         self.assertNotEqual(r0.prompt_fingerprint, r1.prompt_fingerprint)
-        self.assertIn("ox90test-heavy_prefill-l0-s0", r0.messages[1]["content"])
-        self.assertIn("ox90test-heavy_prefill-l0-s1", r1.messages[1]["content"])
+        self.assertIn("coldheavytest-heavy_prefill-l0-s0", r0.messages[1]["content"])
+        self.assertIn("coldheavytest-heavy_prefill-l0-s1", r1.messages[1]["content"])
 
         # 3. Run agentic-open-sweep with custom rps_stages against mock server
         state = _MockServerState(is_flare=False, model_id="TestModel", ttft_s=0.01, itl_s=0.005)

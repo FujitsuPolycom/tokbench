@@ -655,10 +655,10 @@ SCENARIOS: dict[str, dict[str, Any]] = {
             },
         ],
     },
-    "0x90-heavy-mix": {
-        "name": "0x90-heavy-mix",
+    "cold-heavy-mix": {
+        "name": "cold-heavy-mix",
         "description": (
-            "Synthetic 0x90 mixed-load reproducer (C=16, exact 50/50 split): 8 lanes of 0%-cache "
+            "Synthetic cold-heavy mixed-load reproducer (C=16, exact 50/50 split): 8 lanes of 0%-cache "
             "150K-250K cold prefills + 8 lanes of standard multi-turn coding-agent sessions. Tweak "
             "concurrency (-c) or length (--prompt-scale) to match live traces."
         ),
@@ -676,7 +676,7 @@ SCENARIOS: dict[str, dict[str, Any]] = {
                 "kind": "agentic_multiturn",
                 "echo_assistant": True,
                 "use_tools": True,
-                "shared_prefix_pool": "ox90_agentic_v1",
+                "shared_prefix_pool": "cold_heavy_agentic_v1",
                 "shared_prefix_slots": 2,
                 "shared_prefix_tokens": 2048,
                 "prompt_tokens": [4500, 10000],

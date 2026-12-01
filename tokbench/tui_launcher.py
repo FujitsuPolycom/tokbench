@@ -59,7 +59,7 @@ _SCENARIO_CATCHES: dict[str, str] = {
     "agentic-open-sweep": "Open-loop arrival-rate sweep (2 → 4 → 6 → 8 req/s) on the coding-agent mix — pinpoints the RPS knee before queueing collapse.",
     "kv-pressure": "32 long-context lanes (8K-18K) pushing KV pool saturation — tests eviction & host-cache offload.",
     "long-context-mixed": "C=20 long-context stress (32K-128K cold prefills + 12K-24K agents + short canaries) — exposes multi-chunk HoL stalls & KV offload.",
-    "0x90-heavy-mix": "50/50 C=16 heavy-mix (8× 150K-250K 0%-cache cold prefills + 8× multi-turn agents) — tests HoL queueing, aged SRPT & decode floors.",
+    "cold-heavy-mix": "50/50 C=16 heavy-mix (8× 150K-250K 0%-cache cold prefills + 8× multi-turn agents) — tests HoL queueing, aged SRPT & decode floors.",
     "mixed-open": "Open-loop Poisson arrivals with explicit client queue-wait tracking — reveals true queueing & TTFT collapse under load.",
     "sweep-quick": "Staircase (C=1 → 4 → 8 → 16 → 32) mapping throughput scaling vs latency degradation.",
     "structured-json": "C=24 constrained decoding (16 strict JSON Schema lanes + 8 Chat canaries) — exposes CPU grammar-mask overhead & JSON validity rate.",
