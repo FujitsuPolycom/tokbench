@@ -1669,6 +1669,7 @@ def run_benchmark(
     finally:
         if monitor is not None:
             monitor.stop()
+        client.close()
 
     wall_elapsed_s = round(time.perf_counter() - wall_t0, 2)
     engine_detected = stages[-1]["telemetry"].get("engine_detected", "generic") if stages else "generic"

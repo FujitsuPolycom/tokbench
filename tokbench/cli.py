@@ -12,7 +12,16 @@ from pathlib import Path
 from typing import Any
 
 from . import __version__
-from .compare import format_comparison, format_single_summary, load_artifact, should_use_color
+from .compare import (
+    evaluate_regression,
+    format_baseline_delta,
+    format_comparison,
+    format_regression_verdict,
+    format_single_summary,
+    load_artifact,
+    parse_regression_threshold,
+    should_use_color,
+)
 from .engine import parse_duration_seconds, run_benchmark
 from .report import write_html_report
 from .scenarios import SCENARIOS, load_scenario
@@ -93,6 +102,26 @@ def _ensure_http_url(raw: str | None) -> str:
 
 
 def cmd_run(args: argparse.Namespace) -> int:
+    # Validate --baseline and --fail-on-regression before running the benchmark
+    baseline_path = getattr(args, "baseline", None)
+    fail_on_reg_raw = getattr(args, "fail_on_regression", None)
+    if fail_on_reg_raw is not None and not baseline_path:
+        raise SystemExit("Error: --fail-on-regression on `run` requires --baseline <path>.")
+
+    regression_threshold: float | None = None
+    if fail_on_reg_raw is not None:
+        try:
+            regression_threshold = parse_regression_threshold(fail_on_reg_raw)
+        except ValueError as exc:
+            raise SystemExit(f"Error: {exc}")
+
+    baseline_artifact: dict[str, Any] | None = None
+    if baseline_path:
+        try:
+            baseline_artifact = load_artifact(baseline_path)
+        except (OSError, json.JSONDecodeError, ValueError) as exc:
+            raise SystemExit(f"Error: failed to load --baseline {baseline_path!r}: {exc}")
+
     base_url = _ensure_http_url(args.base_url or args.url)
 
     # Interactive menu if explicitly requested via --menu (or zero-arg TTY launch)
@@ -110,6 +139,7 @@ def cmd_run(args: argparse.Namespace) -> int:
                 initial_model=args.model,
                 initial_label=args.label,
                 insecure_tls=args.insecure,
+                url_explicit=bool(args.base_url or args.url),
             )
             if choice.action == "quit":
                 return 0
@@ -234,20 +264,56 @@ def cmd_run(args: argparse.Namespace) -> int:
         if html_path is not None:
             saved_parts.append(f"{dim}HTML{rst} {cyn}{html_path}{rst}")
         print("  " + f" {dim}·{rst} ".join(saved_parts))
-    return 0
+
+    exit_code = 0
+    if baseline_artifact is not None:
+        delta_txt, passed = format_baseline_delta(
+            baseline_artifact,
+            artifact,
+            max_regression_pct=regression_threshold,
+            color=use_col,
+        )
+        print("")
+        print(delta_txt)
+        if not passed:
+            exit_code = 1
+    return exit_code
 
 
 def cmd_compare(args: argparse.Namespace) -> int:
     if len(args.files) < 2:
         raise SystemExit("Error: `compare` requires at least 2 JSON artifact files.")
+    regression_threshold: float | None = None
+    fail_on_reg_raw = getattr(args, "fail_on_regression", None)
+    if fail_on_reg_raw is not None:
+        try:
+            regression_threshold = parse_regression_threshold(fail_on_reg_raw)
+        except ValueError as exc:
+            raise SystemExit(f"Error: {exc}")
+
     artifacts = [load_artifact(p) for p in args.files]
     use_col = False if args.markdown else should_use_color(force_no_color=getattr(args, "no_color", False))
     print(format_comparison(artifacts, markdown=args.markdown, color=use_col))
+
+    passed = True
+    if regression_threshold is not None:
+        reg = evaluate_regression(artifacts[0], artifacts[-1], max_regression_pct=regression_threshold)
+        passed = bool(reg["passed"])
+        verdict = format_regression_verdict(
+            reg,
+            baseline_label=str(artifacts[0]["meta"].get("label") or "baseline"),
+            candidate_label=str(artifacts[-1]["meta"].get("label") or "candidate"),
+            markdown=args.markdown,
+            color=use_col,
+        )
+        print("")
+        print(verdict)
+
     if args.html:
         html_path = Path(args.html)
         write_html_report(artifacts, html_path)
         sys.stderr.write(f"\nSaved comparison HTML report: {html_path}\n")
-    return 0
+    return 0 if passed else 1
 
 
 def cmd_report(args: argparse.Namespace) -> int:
@@ -318,6 +384,11 @@ def build_parser() -> argparse.ArgumentParser:
     sp_run.add_argument("-o", "--output", help="Path to write full JSON result artifact (auto-saved under ./tokbench-runs/ if omitted)")
     sp_run.add_argument("--html", help="Path to write a self-contained HTML visual report (auto-saved alongside JSON if omitted)")
     sp_run.add_argument("--no-save", action="store_true", help="Do not auto-save JSON/HTML artifacts to ./tokbench-runs/")
+    sp_run.add_argument("--baseline", help="Path to an existing tokbench JSON artifact to compare against immediately after the run")
+    sp_run.add_argument(
+        "--fail-on-regression",
+        help="Return exit code 1 if key metrics regress beyond this threshold (e.g. '5%%' or '5'; requires --baseline)",
+    )
     sp_run.add_argument("--menu", action="store_true", help="Open interactive scenario/settings launcher menu before running")
     sp_run.add_argument("--tui", action="store_true", help="Force live ANSI TUI dashboard (auto-enabled on TTYs)")
     sp_run.add_argument("--no-tui", action="store_true", help="Disable live TUI and use simple single-line progress")
@@ -331,6 +402,10 @@ def build_parser() -> argparse.ArgumentParser:
     sp_cmp.add_argument("--markdown", action="store_true", help="Format comparison table as GitHub/Discord Markdown")
     sp_cmp.add_argument("--no-color", action="store_true", help="Disable ANSI color in terminal output")
     sp_cmp.add_argument("--html", help="Also generate a side-by-side self-contained HTML visual comparison report")
+    sp_cmp.add_argument(
+        "--fail-on-regression",
+        help="Return exit code 1 if the final artifact regresses beyond this threshold vs the first (e.g. '5%%' or '5')",
+    )
     sp_cmp.set_defaults(func=cmd_compare)
 
     # report
@@ -357,7 +432,7 @@ def _normalize_argv(argv: list[str], *, is_tty: bool | None = None) -> list[str]
 
     Examples:
         tokbench.pyz                     -> interactive menu on TTY, else run localhost:8000
-        tokbench.pyz 192.168.0.213:8002  -> run http://192.168.0.213:8002
+        tokbench.pyz 127.0.0.1:8000      -> run http://127.0.0.1:8000
         tokbench.pyz -d 2m               -> run -d 2m
     """
     if not argv:

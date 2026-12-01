@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import shutil
 import sys
@@ -32,6 +33,13 @@ _CLASS_COLOR = {
     "agentic_multiturn": _MAGENTA,
     "heavy_prefill": _YELLOW,
     "long_decode": _BLUE,
+}
+
+_NON_FLARE_INTERNALS_TITLES = {
+    "vllm": "vLLM Internals (Window)",
+    "sglang": "SGLang Internals (Window)",
+    "llamacpp": "llama.cpp Internals (Window)",
+    "prometheus": "Server Internals (Window)",
 }
 
 
@@ -111,9 +119,29 @@ class _Style:
 def load_artifact(path: str | Path) -> dict[str, Any]:
     p = Path(path)
     data = json.loads(p.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError(f"{p}: expected JSON object at top level")
     if data.get("schema") not in SUPPORTED_SCHEMAS:
         raise ValueError(f"{p}: unsupported schema {data.get('schema')!r} (expected one of {SUPPORTED_SCHEMAS})")
+    if not isinstance(data.get("primary"), dict) or not isinstance(data.get("meta"), dict):
+        raise ValueError(f"{p}: artifact missing required 'meta' or 'primary' section")
     return data
+
+
+def parse_regression_threshold(raw: str) -> float:
+    """Parse a positive regression threshold percentage like '5', '5%', or '10.5%'."""
+    text = str(raw).strip()
+    if text.endswith("%"):
+        text = text[:-1].strip()
+    if not text:
+        raise ValueError(f"Invalid regression threshold {raw!r}: expected a positive percentage (e.g. '5%').")
+    try:
+        val = float(text)
+    except ValueError as exc:
+        raise ValueError(f"Invalid regression threshold {raw!r}: expected a positive percentage (e.g. '5%').") from exc
+    if not math.isfinite(val) or val <= 0.0:
+        raise ValueError(f"Invalid regression threshold {raw!r}: must be > 0.")
+    return val
 
 
 def _fmt_num(val: float | int | None, *, digits: int = 1, suffix: str = "") -> str:
@@ -663,10 +691,70 @@ def format_single_summary(
             f"(peak {st_c.grade_pct_low_good(peak_alloc_kv, warn=95, bad=99)}){kv_cache_note} · "
             f"cap {cap_s} tok · reuse {st_c.wrap(reuse_s, _CYAN)} · host hits {fs['host_hits']}"
         )
+    elif (
+        tel.get("engine_detected") in _NON_FLARE_INTERNALS_TITLES
+        and isinstance(tel.get("summary"), dict)
+        and tel["summary"]
+    ):
+        gs = tel["summary"]
+        slot_parts: list[str] = []
+        if gs.get("avg_running") is not None:
+            run_txt = f"running {st_c.bold(_fmt_num(gs['avg_running']))}"
+            if gs.get("max_running") is not None:
+                max_r = gs["max_running"]
+                max_r_s = str(int(round(max_r))) if float(max_r).is_integer() else _fmt_num(max_r)
+                run_txt += f" (max {max_r_s})"
+            slot_parts.append(run_txt)
+        elif gs.get("max_running") is not None:
+            max_r = gs["max_running"]
+            max_r_s = str(int(round(max_r))) if float(max_r).is_integer() else _fmt_num(max_r)
+            slot_parts.append(f"running max {st_c.bold(max_r_s)}")
+
+        if gs.get("avg_waiting") is not None:
+            w_val = float(gs["avg_waiting"])
+            wait_txt = f"waiting {st_c.wrap(_fmt_num(w_val), _RED if w_val >= 1.0 else _GREEN)}"
+            if gs.get("max_waiting") is not None:
+                max_w = gs["max_waiting"]
+                max_w_s = str(int(round(max_w))) if float(max_w).is_integer() else _fmt_num(max_w)
+                wait_txt += f" (max {max_w_s})"
+            slot_parts.append(wait_txt)
+        elif gs.get("max_waiting") is not None:
+            max_w = gs["max_waiting"]
+            max_w_s = str(int(round(max_w))) if float(max_w).is_integer() else _fmt_num(max_w)
+            slot_parts.append(f"waiting max {max_w_s}")
+
+        kv_parts: list[str] = []
+        if gs.get("avg_kv_usage_pct") is not None:
+            kv_txt = f"KV {st_c.grade_pct_low_good(gs['avg_kv_usage_pct'], warn=85, bad=95)}"
+            if gs.get("peak_kv_usage_pct") is not None:
+                kv_txt += f" (peak {st_c.grade_pct_low_good(gs['peak_kv_usage_pct'], warn=90, bad=98)})"
+            kv_parts.append(kv_txt)
+        elif gs.get("peak_kv_usage_pct") is not None:
+            kv_parts.append(f"KV peak {st_c.grade_pct_low_good(gs['peak_kv_usage_pct'], warn=90, bad=98)}")
+
+        if gs.get("prefix_cache_hit_pct") is not None:
+            hit_txt = st_c.wrap(_fmt_num(gs["prefix_cache_hit_pct"], suffix="%"), _CYAN)
+            kv_parts.append(f"prefix hit {hit_txt}")
+
+        if slot_parts or kv_parts:
+            lines.append("")
+            lines.append(st_c.section(_NON_FLARE_INTERNALS_TITLES[tel["engine_detected"]]))
+            slot_joined = " · ".join(slot_parts)
+            kv_joined = " · ".join(kv_parts)
+            if slot_parts and kv_parts:
+                if narrow:
+                    lines.append(f"  {st_c.dim('Slots       ')} {slot_joined}")
+                    lines.append(f"  {st_c.dim('KV Cache    ')} {kv_joined}")
+                else:
+                    lines.append(f"  {st_c.dim('Slots / KV  ')} {slot_joined} {st_c.dim('│')} {kv_joined}")
+            elif slot_parts:
+                lines.append(f"  {st_c.dim('Slots       ')} {slot_joined}")
+            else:
+                lines.append(f"  {st_c.dim('KV Cache    ')} {kv_joined}")
 
     # Combined Diagnostics & Bottleneck Findings (one compact block)
     all_diags: list[dict[str, Any]] = list(st.get("client_diagnostics") or [])
-    if tel.get("engine_detected") == "flare" and tel.get("diagnostics"):
+    if tel.get("diagnostics"):
         all_diags.extend(tel["diagnostics"])
     if all_diags:
         lines.append("")
@@ -1101,3 +1189,292 @@ def format_comparison(
         out.extend(flare_blocks)
 
     return "\n".join(out)
+
+
+def evaluate_regression(
+    baseline: dict[str, Any],
+    candidate: dict[str, Any],
+    *,
+    max_regression_pct: float = 5.0,
+) -> dict[str, Any]:
+    """Evaluate whether candidate regressed vs baseline beyond `max_regression_pct`."""
+    threshold = float(max_regression_pct)
+    if not math.isfinite(threshold) or threshold <= 0.0:
+        raise ValueError(f"max_regression_pct must be a finite positive number, got {max_regression_pct!r}")
+
+    b_pri = baseline["primary"]
+    c_pri = candidate["primary"]
+
+    checks: list[dict[str, Any]] = []
+    failures: list[str] = []
+    stage_regressions: list[dict[str, Any]] = []
+
+    def _eval_metric(
+        metric: str,
+        base_val: float | None,
+        cand_val: float | None,
+        *,
+        lower_is_better: bool = False,
+        is_pp: bool = False,
+        unit: str = "",
+        record_stage: bool = False,
+    ) -> None:
+        delta_pct: float | None = None
+        regressed = False
+        if base_val is not None and cand_val is not None:
+            if is_pp:
+                raw_delta = float(cand_val) - float(base_val)
+                delta_pct = round(raw_delta, 2)
+                regressed = (raw_delta > threshold) if lower_is_better else (raw_delta < -threshold)
+            elif base_val > 0:
+                raw_delta = (float(cand_val) - float(base_val)) / float(base_val) * 100.0
+                delta_pct = round(raw_delta, 2)
+                regressed = (raw_delta > threshold) if lower_is_better else (raw_delta < -threshold)
+
+        entry: dict[str, Any] = {
+            "metric": metric,
+            "baseline": float(base_val) if base_val is not None else None,
+            "candidate": float(cand_val) if cand_val is not None else None,
+            "delta_pct": delta_pct,
+            "regressed": regressed,
+            "unit": unit,
+        }
+        checks.append(entry)
+        if regressed and delta_pct is not None:
+            sign = "+" if delta_pct >= 0 else ""
+            lim_sign = "+" if lower_is_better else "-"
+            if is_pp:
+                reason = (
+                    f"{metric} regressed {sign}{delta_pct:.1f}pp "
+                    f"({_fmt_num(base_val, suffix=unit)} -> {_fmt_num(cand_val, suffix=unit)}; "
+                    f"limit {lim_sign}{threshold:.1f}pp)"
+                )
+            else:
+                u_sfx = f" {unit}" if unit else ""
+                reason = (
+                    f"{metric} regressed {sign}{delta_pct:.1f}% "
+                    f"({_fmt_num(base_val)} -> {_fmt_num(cand_val)}{u_sfx}; "
+                    f"limit {lim_sign}{threshold:.1f}%)"
+                )
+            failures.append(reason)
+            if record_stage:
+                stage_regressions.append({**entry, "reason": reason})
+
+    _eval_metric(
+        "Output tok/s",
+        b_pri["throughput"].get("in_window_output_tok_s"),
+        c_pri["throughput"].get("in_window_output_tok_s"),
+        lower_is_better=False,
+        unit="tok/s",
+    )
+    _eval_metric(
+        "Per-User p50",
+        (b_pri["throughput"].get("user_decode_tok_s") or {}).get("p50"),
+        (c_pri["throughput"].get("user_decode_tok_s") or {}).get("p50"),
+        lower_is_better=False,
+        unit="tok/s",
+    )
+    _eval_metric(
+        "TTFT p99",
+        (b_pri["latency"].get("ttft_ms") or {}).get("p99"),
+        (c_pri["latency"].get("ttft_ms") or {}).get("p99"),
+        lower_is_better=True,
+        unit="ms",
+    )
+    _eval_metric(
+        "SLO Goodput",
+        b_pri["throughput"].get("slo_goodput_pct"),
+        c_pri["throughput"].get("slo_goodput_pct"),
+        lower_is_better=False,
+        is_pp=True,
+        unit="%",
+    )
+
+    # Check matching stages when both artifacts are multi-stage (e.g., full-diagnostic / sweep)
+    b_stages = baseline.get("stages") or []
+    c_stages = candidate.get("stages") or []
+    if len(b_stages) > 1 and len(c_stages) > 1:
+        c_by_name = {s.get("stage_name"): s for s in c_stages if isinstance(s, dict) and s.get("stage_name")}
+        for b_st in b_stages:
+            sname = b_st.get("stage_name") if isinstance(b_st, dict) else None
+            c_st = c_by_name.get(sname) if sname else None
+            if c_st is None:
+                continue
+            _eval_metric(
+                f"Stage {sname} Output tok/s",
+                b_st["throughput"].get("in_window_output_tok_s"),
+                c_st["throughput"].get("in_window_output_tok_s"),
+                lower_is_better=False,
+                unit="tok/s",
+                record_stage=True,
+            )
+            _eval_metric(
+                f"Stage {sname} TTFT p99",
+                (b_st["latency"].get("ttft_ms") or {}).get("p99"),
+                (c_st["latency"].get("ttft_ms") or {}).get("p99"),
+                lower_is_better=True,
+                unit="ms",
+                record_stage=True,
+            )
+
+    return {
+        "passed": len(failures) == 0,
+        "threshold_pct": threshold,
+        "checks": checks,
+        "failures": failures,
+        "stage_regressions": stage_regressions,
+        "audit": audit_comparability([baseline, candidate]),
+    }
+
+
+def format_regression_verdict(
+    result: dict[str, Any],
+    *,
+    baseline_label: str = "",
+    candidate_label: str = "",
+    markdown: bool = False,
+    color: bool | None = None,
+    width: int | None = None,
+) -> str:
+    """Render a compact [PASS]/[FAIL] regression gate verdict line/block."""
+    use_color = False if markdown else (should_use_color() if color is None else color)
+    st_c = _Style(use_color)
+    thr = float(result["threshold_pct"])
+    passed = bool(result["passed"])
+    failures: list[str] = list(result.get("failures") or [])
+    pair_txt = f"{candidate_label} vs {baseline_label}" if (baseline_label and candidate_label) else ""
+    scope = f" ({pair_txt})" if pair_txt else ""
+
+    if markdown:
+        lines = ["### Regression Gate"]
+        if passed:
+            lines.append(f"- **[PASS]** (`<={thr:.1f}%`){scope}: all checked metrics within threshold.")
+        else:
+            lines.append(f"- **[FAIL]** (`>{thr:.1f}%`){scope}: {len(failures)} regression(s) detected:")
+            for reason in failures:
+                lines.append(f"  - {reason}")
+        return "\n".join(lines)
+
+    if passed:
+        badge = st_c.wrap("[PASS]", _BOLD, _GREEN)
+        lim_txt = st_c.dim(f"(<={thr:.1f}%){scope}:")
+        return f"  {badge} {st_c.bold('Regression Gate')} {lim_txt} all checked metrics within threshold"
+
+    badge = st_c.wrap("[FAIL]", _BOLD, _RED)
+    lim_txt = st_c.dim(f"(>{thr:.1f}%){scope}:")
+    if len(failures) == 1:
+        return f"  {badge} {st_c.bold('Regression Gate')} {lim_txt} {failures[0]}"
+    w = _detect_width(width)
+    bar_w = min(w, 98)
+    out = [f"  {badge} {st_c.bold('Regression Gate')} {lim_txt} {len(failures)} regressions"]
+    bullet = st_c.wrap("·", _RED)
+    for reason in failures:
+        for idx, chunk in enumerate(textwrap.wrap(reason, width=max(28, bar_w - 6))):
+            prefix = f"    {bullet} " if idx == 0 else "      "
+            out.append(f"{prefix}{chunk}")
+    return "\n".join(out)
+
+
+def format_baseline_delta(
+    baseline: dict[str, Any],
+    candidate: dict[str, Any],
+    *,
+    max_regression_pct: float | None = None,
+    color: bool | None = None,
+    width: int | None = None,
+) -> tuple[str, bool]:
+    """Render a compact Δ vs Baseline block (4-7 lines) and optional regression gate verdict."""
+    use_color = should_use_color() if color is None else color
+    st_c = _Style(use_color)
+    w = _detect_width(width)
+    narrow = min(w, 98) < 88
+
+    b_meta = baseline["meta"]
+    b_lbl = str(b_meta.get("label") or b_meta.get("model") or "baseline")
+    b_pri = baseline["primary"]
+    c_pri = candidate["primary"]
+    b_tp, c_tp = b_pri["throughput"], c_pri["throughput"]
+    b_lat, c_lat = b_pri["latency"], c_pri["latency"]
+
+    def _delta_tag(
+        base: float | None,
+        cand: float | None,
+        *,
+        lower_is_better: bool = False,
+        is_pp: bool = False,
+    ) -> str:
+        if base is None or cand is None:
+            return st_c.dim("(-)")
+        if is_pp:
+            diff = float(cand) - float(base)
+            sign = "+" if diff >= 0 else ""
+            raw = f"({sign}{diff:.1f}pp)"
+            if abs(diff) < 0.5:
+                return st_c.dim(raw)
+            good = (diff < 0) if lower_is_better else (diff > 0)
+            return st_c.wrap(raw, _BOLD, _GREEN if good else _RED)
+        if base == 0:
+            return st_c.dim("(-)")
+        pct = (float(cand) - float(base)) / abs(float(base)) * 100.0
+        sign = "+" if pct >= 0 else ""
+        raw = f"({sign}{pct:.1f}%)"
+        if abs(pct) < 1.0:
+            return st_c.dim(raw)
+        good = (pct < 0) if lower_is_better else (pct > 0)
+        return st_c.wrap(raw, _BOLD, _GREEN if good else _RED)
+
+    b_out, c_out = b_tp.get("in_window_output_tok_s"), c_tp.get("in_window_output_tok_s")
+    b_usr = (b_tp.get("user_decode_tok_s") or {}).get("p50")
+    c_usr = (c_tp.get("user_decode_tok_s") or {}).get("p50")
+    b_pf, c_pf = b_tp.get("in_window_prefill_tok_s"), c_tp.get("in_window_prefill_tok_s")
+    b_t50, c_t50 = (b_lat.get("ttft_ms") or {}).get("p50"), (c_lat.get("ttft_ms") or {}).get("p50")
+    b_t99, c_t99 = (b_lat.get("ttft_ms") or {}).get("p99"), (c_lat.get("ttft_ms") or {}).get("p99")
+    b_stl = (b_lat.get("stalls") or {}).get("pct_decode_time_stalled_gt_250ms")
+    c_stl = (c_lat.get("stalls") or {}).get("pct_decode_time_stalled_gt_250ms")
+    b_slo, c_slo = b_tp.get("slo_goodput_pct"), c_tp.get("slo_goodput_pct")
+
+    out_s = f"{st_c.bold(_fmt_num(c_out, suffix=' tok/s'))} {_delta_tag(b_out, c_out)}"
+    usr_s = f"{st_c.bold(_fmt_num(c_usr, suffix=' tok/s'))} {_delta_tag(b_usr, c_usr)}"
+    pf_s = f"{st_c.bold(_fmt_num(c_pf, digits=0, suffix=' tok/s'))} {_delta_tag(b_pf, c_pf)}"
+    t50_s = f"{st_c.bold(_fmt_num(c_t50, suffix='ms'))} {_delta_tag(b_t50, c_t50, lower_is_better=True)}"
+    t99_s = f"{st_c.bold(_fmt_num(c_t99, suffix='ms'))} {_delta_tag(b_t99, c_t99, lower_is_better=True)}"
+    stl_s = f"{st_c.bold(_fmt_num(c_stl, suffix='%'))} {_delta_tag(b_stl, c_stl, lower_is_better=True, is_pp=True)}"
+    slo_s = f"{st_c.bold(_fmt_num(c_slo, suffix='%'))} {_delta_tag(b_slo, c_slo, lower_is_better=False, is_pp=True)}"
+
+    sep = st_c.dim("│")
+    lines: list[str] = [st_c.section(f"Δ vs Baseline ({b_lbl})")]
+    if narrow:
+        lines.append(f"  {st_c.dim('Output   ')} {out_s} {sep} {st_c.dim('Usr50')} {usr_s}")
+        lines.append(f"  {st_c.dim('Prefill  ')} {pf_s} {sep} {st_c.dim('SLO')} {slo_s}")
+        lines.append(f"  {st_c.dim('TTFT     ')} {st_c.dim('p50')} {t50_s} · {st_c.dim('p99')} {t99_s}")
+        lines.append(f"  {st_c.dim('Stalls   ')} {stl_s}")
+    else:
+        lines.append(
+            f"  {st_c.dim('Throughput ')} Output {out_s} {sep} Per-User p50 {usr_s} {sep} Prefill {pf_s}"
+        )
+        lines.append(
+            f"  {st_c.dim('Latency    ')} TTFT p50 {t50_s} · p99 {t99_s} {sep} Stalls {stl_s} {sep} SLO {slo_s}"
+        )
+
+    if max_regression_pct is not None:
+        reg = evaluate_regression(baseline, candidate, max_regression_pct=max_regression_pct)
+        audit = reg["audit"]
+        passed = bool(reg["passed"])
+    else:
+        reg = None
+        audit = audit_comparability([baseline, candidate])
+        passed = True
+
+    warn_items = [c for c in audit if c.get("level") in ("WARN", "FAIL")]
+    if warn_items:
+        check_names = ", ".join(c["check"] for c in warn_items[:4])
+        if len(warn_items) > 4:
+            check_names += f" (+{len(warn_items) - 4} more)"
+        warn_badge = st_c.wrap("[WARN]", _BOLD, _YELLOW)
+        hint = st_c.dim("(run `tokbench compare` for full audit)")
+        lines.append(f"  {warn_badge} Comparability drift: {check_names} {hint}")
+
+    if reg is not None:
+        lines.append(format_regression_verdict(reg, markdown=False, color=use_color, width=w))
+
+    return "\n".join(lines), passed

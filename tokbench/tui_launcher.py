@@ -8,12 +8,14 @@ launch into the live benchmark TUI. Works on Windows (msvcrt) and Unix (termios)
 
 from __future__ import annotations
 
+import json
 import os
 import select
 import shlex
 import shutil
 import sys
 import threading
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -88,10 +90,60 @@ def _normalize_url_input(raw: str) -> str:
     return s
 
 
-def _read_key() -> str:
-    """Read one logical key ('UP', 'DOWN', 'ENTER', 'ESC', or char) cross-platform."""
+def _config_path() -> Path:
+    """Return path to launcher preference file (~/.tokbench.json or $TOKBENCH_CONFIG)."""
+    override = os.environ.get("TOKBENCH_CONFIG", "").strip()
+    if override:
+        return Path(override).expanduser()
+    return Path.home() / ".tokbench.json"
+
+
+def load_saved_prefs() -> dict[str, Any]:
+    """Load saved launcher preferences from ~/.tokbench.json (never raises)."""
+    try:
+        path = _config_path()
+        if not path.is_file():
+            return {}
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, RuntimeError, ValueError):
+        return {}
+
+
+def save_saved_prefs(prefs: dict[str, Any]) -> None:
+    """Persist non-sensitive launcher preferences to ~/.tokbench.json (never raises)."""
+    tmp: Path | None = None
+    try:
+        safe = {k: v for k, v in prefs.items() if k != "api_key"}
+        path = _config_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        payload = json.dumps(safe, indent=2) + "\n"
+        tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+        tmp.write_text(payload, encoding="utf-8", newline="\n")
+        os.replace(tmp, path)
+    except (OSError, RuntimeError, ValueError, TypeError):
+        if tmp is not None:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def _read_key(timeout_s: float | None = None) -> str:
+    """Read one logical key ('UP', 'DOWN', 'LEFT', 'RIGHT', 'ENTER', 'ESC', or char) cross-platform.
+
+    When ``timeout_s`` is provided, returns ``""`` if no key arrives within the timeout.
+    """
     if os.name == "nt":
         import msvcrt
+
+        if timeout_s is not None:
+            deadline = time.monotonic() + max(0.0, timeout_s)
+            while not msvcrt.kbhit():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.0:
+                    return ""
+                time.sleep(min(0.025, remaining))
 
         ch = msvcrt.getwch()
         if ch in ("\x00", "\xe0"):
@@ -112,6 +164,10 @@ def _read_key() -> str:
     old = termios.tcgetattr(fd)
     try:
         tty.setraw(fd)
+        if timeout_s is not None:
+            rlist, _, _ = select.select([fd], [], [], max(0.0, timeout_s))
+            if not rlist:
+                return ""
         raw = os.read(fd, 1)
         if not raw:
             return ""
@@ -126,7 +182,7 @@ def _read_key() -> str:
             if not rlist:
                 return "ESC"
             b2 = os.read(fd, 1).decode("utf-8", errors="replace")
-            if b2 == "[":
+            if b2 in ("[", "O"):
                 rlist2, _, _ = select.select([fd], [], [], 0.05)
                 if rlist2:
                     b3 = os.read(fd, 1).decode("utf-8", errors="replace")
@@ -208,9 +264,11 @@ def render_launcher_frame(
     push(" " + status_line)
     push(f"{_GRAY}{'─' * w}{_RESET}")
 
-    # 2. Scenario Picker List (2-column compact if >9 scenarios on wide terminal, else scrollable)
-    push(f" {_BOLD}Scenarios{_RESET} {_DIM}(↑/↓ or j/k to select, Enter to launch){_RESET}")
-    if not narrow and len(scenario_names) > 10:
+    # 2. Scenario Picker List (2-column compact if >10 scenarios on wide terminal, else scrollable)
+    two_col = not narrow and len(scenario_names) > 10
+    nav_hint = "↑/↓/←/→ or j/k to select, Enter to launch" if two_col else "↑/↓ or j/k to select, Enter to launch"
+    push(f" {_BOLD}Scenarios{_RESET} {_DIM}({nav_hint}){_RESET}")
+    if two_col:
         half = (len(scenario_names) + 1) // 2
         col_w = max(36, (w - 4) // 2)
         for r in range(half):
@@ -391,15 +449,23 @@ def run_interactive_launcher(
     initial_model: str | None = None,
     initial_label: str | None = None,
     insecure_tls: bool = False,
+    url_explicit: bool = False,
 ) -> LaunchConfig:
     """Run the interactive TUI launcher menu and return the chosen LaunchConfig."""
     enable_windows_vt100()
     scenario_names = list(SCENARIOS.keys())
     selected_idx = scenario_names.index(initial_scenario) if initial_scenario in scenario_names else 0
 
+    effective_url = initial_url
+    raw_url = (initial_url or "").strip()
+    if not url_explicit and (not raw_url or _normalize_url_input(raw_url) == "http://127.0.0.1:8000"):
+        saved_url = load_saved_prefs().get("last_url")
+        if isinstance(saved_url, str) and saved_url.strip():
+            effective_url = saved_url
+
     cfg = LaunchConfig(
         action="quit",
-        base_url=_normalize_url_input(initial_url),
+        base_url=_normalize_url_input(effective_url),
         scenario=scenario_names[selected_idx],
         concurrency=initial_concurrency,
         duration=initial_duration,
@@ -409,15 +475,22 @@ def run_interactive_launcher(
         model=initial_model,
     )
 
+    def _save_last_url(url: str) -> None:
+        prefs = load_saved_prefs()
+        prefs["last_url"] = url
+        save_saved_prefs(prefs)
+
     probe_state: dict[str, Any] = {"status": "probing", "engine": "generic", "model": initial_model}
     probe_lock = threading.Lock()
     probe_seq = [0]
+    probe_version = [0]
 
     def trigger_probe() -> None:
         with probe_lock:
             probe_seq[0] += 1
             my_seq = probe_seq[0]
             probe_state["status"] = "probing"
+            probe_version[0] += 1
             target_url = cfg.base_url
             target_key = cfg.api_key
 
@@ -435,10 +508,12 @@ def run_interactive_launcher(
                         probe_state["status"] = "online" if online else "offline"
                         probe_state["engine"] = eng
                         probe_state["model"] = cfg.model or mdl
+                        probe_version[0] += 1
             except Exception:
                 with probe_lock:
                     if probe_seq[0] == my_seq:
                         probe_state["status"] = "offline"
+                        probe_version[0] += 1
 
         threading.Thread(target=_worker, name="launcher-probe", daemon=True).start()
 
@@ -454,46 +529,79 @@ def run_interactive_launcher(
     c_cycle = [4, 8, 16, 32, 64]
     cp_cycle = [None, "30s", "1m", "2m", "0"]
 
+    dirty = True
+    last_probe_version = -1
+    last_size: tuple[int, int] = (-1, -1)
+    recent: list[Path] = []
+
     sys.stderr.write(f"{_ESC}[?1049h{_ESC}[?25l{_ESC}[2J")
     sys.stderr.flush()
     try:
         while True:
             cols, rows = shutil.get_terminal_size((104, 34))
-            recent = list_recent_runs()
             with probe_lock:
+                cur_probe_version = probe_version[0]
                 ps = dict(probe_state)
-            frame = render_launcher_frame(
-                scenario_names=scenario_names,
-                selected_idx=selected_idx,
-                cfg=cfg,
-                probe_state=ps,
-                recent_runs=recent,
-                width=cols,
-                height=rows,
-            )
-            sys.stderr.write(f"{_ESC}[H" + frame + f"{_ESC}[J")
-            sys.stderr.flush()
+            if dirty or cur_probe_version != last_probe_version or (cols, rows) != last_size:
+                recent = list_recent_runs()
+                frame = render_launcher_frame(
+                    scenario_names=scenario_names,
+                    selected_idx=selected_idx,
+                    cfg=cfg,
+                    probe_state=ps,
+                    recent_runs=recent,
+                    width=cols,
+                    height=rows,
+                )
+                sys.stderr.write(f"{_ESC}[H" + frame + f"{_ESC}[J")
+                sys.stderr.flush()
+                dirty = False
+                last_probe_version = cur_probe_version
+                last_size = (cols, rows)
 
             try:
-                key = _read_key()
+                key = _read_key(timeout_s=0.15)
             except KeyboardInterrupt:
                 cfg.action = "quit"
                 return cfg
 
+            if not key:
+                continue
+
+            w = max(44, min(124, int(cols)))
+            narrow = w < 78
             k_low = key.lower()
             if key == "UP" or k_low == "k":
                 selected_idx = (selected_idx - 1) % len(scenario_names)
                 cfg.scenario = scenario_names[selected_idx]
+                dirty = True
             elif key == "DOWN" or k_low == "j":
                 selected_idx = (selected_idx + 1) % len(scenario_names)
                 cfg.scenario = scenario_names[selected_idx]
+                dirty = True
+            elif key == "RIGHT":
+                if not narrow and len(scenario_names) > 10:
+                    half = (len(scenario_names) + 1) // 2
+                    if selected_idx + half < len(scenario_names):
+                        selected_idx += half
+                        cfg.scenario = scenario_names[selected_idx]
+                        dirty = True
+            elif key == "LEFT":
+                if not narrow and len(scenario_names) > 10:
+                    half = (len(scenario_names) + 1) // 2
+                    if selected_idx - half >= 0:
+                        selected_idx -= half
+                        cfg.scenario = scenario_names[selected_idx]
+                        dirty = True
             elif key.isdigit():
                 n = int(key)
                 idx = 9 if n == 0 else n - 1
                 if 0 <= idx < len(scenario_names):
                     selected_idx = idx
                     cfg.scenario = scenario_names[selected_idx]
+                    dirty = True
             elif key == "ENTER":
+                _save_last_url(cfg.base_url)
                 cfg.action = "run"
                 return cfg
             elif k_low == "q" or key == "ESC":
@@ -501,16 +609,20 @@ def run_interactive_launcher(
                 return cfg
             elif k_low == "r":
                 trigger_probe()
+                dirty = True
             elif k_low == "u":
-                val = _prompt_line("Server URL (e.g. 192.168.0.213:8002)", cfg.base_url)
+                val = _prompt_line("Server URL (e.g. 127.0.0.1:8000)", cfg.base_url)
+                dirty = True
                 if val:
                     cfg.base_url = _normalize_url_input(val)
+                    _save_last_url(cfg.base_url)
                     trigger_probe()
             elif k_low == "c":
                 if SCENARIOS[cfg.scenario]["mode"] in ("sweep", "suite"):
                     continue
                 cur_c = cfg.concurrency or SCENARIOS[cfg.scenario].get("concurrency", 32)
                 val = _prompt_line("Concurrency (Enter to cycle 4/8/16/32/64, or type number)", str(cur_c))
+                dirty = True
                 if val is None:
                     continue
                 if val == "":
@@ -521,6 +633,7 @@ def run_interactive_launcher(
             elif k_low == "d":
                 cur_d = cfg.duration or format_duration_short(SCENARIOS[cfg.scenario].get("duration_seconds", 90))
                 val = _prompt_line("Duration (Enter to cycle 30s/1m/90s/2m/3m/5m, or type e.g. 4m)", cur_d)
+                dirty = True
                 if val is None:
                     continue
                 if val == "":
@@ -534,16 +647,20 @@ def run_interactive_launcher(
             elif k_low == "p":
                 cur_idx = cp_cycle.index(cfg.checkpoint) if cfg.checkpoint in cp_cycle else 0
                 cfg.checkpoint = cp_cycle[(cur_idx + 1) % len(cp_cycle)]
+                dirty = True
             elif k_low == "l":
                 val = _prompt_line("Run Label (empty for auto)", cfg.label or "")
+                dirty = True
                 if val is not None:
                     cfg.label = val or None
             elif k_low == "a":
                 val = _prompt_line("API Key (empty for none)", "set" if cfg.api_key else "")
+                dirty = True
                 if val is not None:
                     cfg.api_key = val or None
                     trigger_probe()
             elif k_low == "v":
+                recent = list_recent_runs()
                 if len(recent) >= 2:
                     cfg.action = "compare"
                     cfg.compare_files = [str(recent[1]), str(recent[0])]

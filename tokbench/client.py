@@ -13,6 +13,16 @@ from urllib.parse import urlsplit
 
 from .corpus import GeneratedRequest
 
+_STALE_CONN_ERRORS = (
+    http.client.RemoteDisconnected,
+    http.client.BadStatusLine,
+    ConnectionResetError,
+    BrokenPipeError,
+    ConnectionAbortedError,
+    ssl.SSLEOFError,
+    ssl.SSLZeroReturnError,
+)
+
 
 @dataclass
 class StreamEvent:
@@ -149,6 +159,7 @@ class OpenAISSEClient:
         temperature: float = 0.0,
         seed: int | None = 42,
         extra_body: dict[str, Any] | None = None,
+        keep_alive: bool = True,
     ) -> None:
         self.origin, self.chat_path, self.models_path, self.metrics_path = normalize_endpoints(base_url)
         parsed = urlsplit(self.origin)
@@ -160,6 +171,7 @@ class OpenAISSEClient:
         self.extra_body = dict(extra_body or {})
         self.temperature = temperature
         self.seed = seed
+        self.keep_alive = keep_alive
 
         self._ssl_ctx: ssl.SSLContext | None = None
         if self.scheme == "https":
@@ -168,6 +180,8 @@ class OpenAISSEClient:
         self._lock = threading.Lock()
         self._include_stream_options = include_stream_options
         self._active_conns: set[http.client.HTTPConnection] = set()
+        self._pooled_conns: set[http.client.HTTPConnection] = set()
+        self._local = threading.local()
 
     def _new_connection(self, timeout: float | None = None) -> http.client.HTTPConnection:
         t = self.timeout_seconds if timeout is None else timeout
@@ -175,10 +189,17 @@ class OpenAISSEClient:
             return http.client.HTTPSConnection(self.host, self.port, timeout=t, context=self._ssl_ctx)
         return http.client.HTTPConnection(self.host, self.port, timeout=t)
 
-    def _headers(self, *, json_body: bool = True, accept: str | None = None) -> dict[str, str]:
+    def _headers(
+        self,
+        *,
+        json_body: bool = True,
+        accept: str | None = None,
+        keep_alive: bool | None = None,
+    ) -> dict[str, str]:
+        use_keep_alive = self.keep_alive if keep_alive is None else keep_alive
         h: dict[str, str] = {
             "Accept": accept or ("text/event-stream, application/json" if json_body else "application/json"),
-            "Connection": "close",
+            "Connection": "keep-alive" if use_keep_alive else "close",
         }
         if json_body:
             h["Content-Type"] = "application/json"
@@ -189,7 +210,7 @@ class OpenAISSEClient:
     def get_json(self, path: str, *, timeout: float = 5.0) -> tuple[int, Any]:
         conn = self._new_connection(timeout=timeout)
         try:
-            conn.request("GET", path, headers=self._headers(json_body=False, accept="application/json"))
+            conn.request("GET", path, headers=self._headers(json_body=False, accept="application/json", keep_alive=False))
             resp = conn.getresponse()
             raw = resp.read()
             if resp.status != 200:
@@ -205,7 +226,11 @@ class OpenAISSEClient:
             conn.request(
                 "GET",
                 path,
-                headers=self._headers(json_body=False, accept="text/plain; version=0.0.4, text/plain;q=0.9, */*;q=0.1"),
+                headers=self._headers(
+                    json_body=False,
+                    accept="text/plain; version=0.0.4, text/plain;q=0.9, */*;q=0.1",
+                    keep_alive=False,
+                ),
             )
             resp = conn.getresponse()
             raw = resp.read().decode("utf-8", errors="replace")
@@ -213,11 +238,141 @@ class OpenAISSEClient:
         finally:
             conn.close()
 
-    def abort_all_inflight(self) -> None:
-        """Shutdown sockets for any requests blocked at drain/Ctrl+C (worker finally closes conn)."""
+    def _open_fresh_connection(self) -> tuple[http.client.HTTPConnection, bool]:
+        conn = self._new_connection()
         with self._lock:
-            conns = list(self._active_conns)
-        for conn in conns:
+            self._active_conns.add(conn)
+            if self.keep_alive:
+                self._pooled_conns.add(conn)
+        return conn, False
+
+    def _acquire_connection(self) -> tuple[http.client.HTTPConnection, bool]:
+        if self.keep_alive:
+            cached: http.client.HTTPConnection | None = getattr(self._local, "conn", None)
+            if cached is not None:
+                self._local.conn = None
+                with self._lock:
+                    if cached in self._pooled_conns and cached.sock is not None:
+                        self._active_conns.add(cached)
+                        return cached, True
+                    self._pooled_conns.discard(cached)
+                try:
+                    cached.close()
+                except Exception:
+                    pass
+        return self._open_fresh_connection()
+
+    def _release_connection(self, conn: http.client.HTTPConnection, *, keep: bool) -> None:
+        prev_to_close: http.client.HTTPConnection | None = None
+        close_conn = False
+        with self._lock:
+            self._active_conns.discard(conn)
+            if keep and self.keep_alive and conn in self._pooled_conns and conn.sock is not None:
+                prev: http.client.HTTPConnection | None = getattr(self._local, "conn", None)
+                self._local.conn = conn
+                if prev is not None and prev is not conn:
+                    self._pooled_conns.discard(prev)
+                    prev_to_close = prev
+            else:
+                self._pooled_conns.discard(conn)
+                close_conn = True
+        if prev_to_close is not None:
+            try:
+                prev_to_close.close()
+            except Exception:
+                pass
+        if close_conn:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    def _drain_response_for_reuse(
+        self,
+        conn: http.client.HTTPConnection,
+        resp: http.client.HTTPResponse,
+        cancel_event: threading.Event,
+    ) -> bool:
+        """Drain trailing framing bytes (e.g. chunked 0\\r\\n\\r\\n) after [DONE] before reusing conn."""
+        if not self.keep_alive or cancel_event.is_set() or resp.will_close:
+            return False
+        conn_hdr = resp.getheader("Connection") or ""
+        if any(tok.strip().lower() == "close" for tok in conn_hdr.split(",")):
+            return False
+        sock = conn.sock
+        if sock is None:
+            return False
+
+        if not resp.isclosed():
+            drained = 0
+            timeout_changed = False
+            drain_ok = True
+            try:
+                sock.settimeout(0.25)
+                timeout_changed = True
+                while not resp.isclosed() and drained < 65536:
+                    if cancel_event.is_set():
+                        drain_ok = False
+                        break
+                    extra = resp.read(4096)
+                    if not extra:
+                        break
+                    drained += len(extra)
+            except (TimeoutError, OSError, http.client.HTTPException):
+                drain_ok = False
+            finally:
+                if timeout_changed:
+                    try:
+                        if conn.sock is not None:
+                            conn.sock.settimeout(self.timeout_seconds)
+                    except OSError:
+                        drain_ok = False
+            if not drain_ok:
+                return False
+
+        return (
+            resp.isclosed()
+            and not resp.will_close
+            and conn.sock is not None
+            and not cancel_event.is_set()
+        )
+
+    def abort_all_inflight(self) -> None:
+        """Shutdown active sockets at drain/Ctrl+C and close idle pooled sockets."""
+        with self._lock:
+            active = list(self._active_conns)
+            idle = list(self._pooled_conns - self._active_conns)
+            self._pooled_conns.clear()
+        self._local.conn = None
+        for conn in active:
+            try:
+                sock = conn.sock
+                if sock is not None:
+                    try:
+                        sock.shutdown(2)
+                    except OSError:
+                        pass
+            except Exception:
+                pass
+        for conn in idle:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    def close(self) -> None:
+        """Close all pooled connections cleanly."""
+        with self._lock:
+            active = list(self._active_conns)
+            idle = list(self._pooled_conns - self._active_conns)
+            self._pooled_conns.clear()
+        self._local.conn = None
+        for conn in idle:
+            try:
+                conn.close()
+            except Exception:
+                pass
+        for conn in active:
             try:
                 sock = conn.sock
                 if sock is not None:
@@ -315,10 +470,6 @@ class OpenAISSEClient:
             separators=(",", ":"),
         ).encode("utf-8")
 
-        conn = self._new_connection()
-        with self._lock:
-            self._active_conns.add(conn)
-
         record = RequestRecord(
             request_id=req.request_id,
             traffic_class=req.traffic_class,
@@ -334,21 +485,44 @@ class OpenAISSEClient:
             is_cooldown=is_cooldown,
         )
 
+        if cancel_event.is_set():
+            record.status = "cancelled_shutdown"
+            record.finished_perf = time.perf_counter()
+            return record
+
+        headers = self._headers(json_body=True, keep_alive=self.keep_alive)
+        conn, reused = self._acquire_connection()
+        keep_conn = False
         saw_token_ids = False
         saw_done = False
         content_parts: list[str] = []
         reasoning_parts: list[str] = []
         try:
-            if cancel_event.is_set():
-                record.status = "cancelled_shutdown"
-                record.finished_perf = time.perf_counter()
-                return record
+            resp: http.client.HTTPResponse | None = None
+            for _attempt in range(2):
+                if cancel_event.is_set():
+                    record.status = "cancelled_shutdown"
+                    record.finished_perf = time.perf_counter()
+                    return record
 
-            # Connect before stamping sent_perf so TCP/TLS handshake does not inflate TTFT
-            conn.connect()
-            record.sent_perf = time.perf_counter()
-            conn.request("POST", self.chat_path, body=payload, headers=self._headers(json_body=True))
-            resp = conn.getresponse()
+                try:
+                    # Connect before stamping sent_perf so TCP/TLS handshake does not inflate TTFT
+                    if conn.sock is None:
+                        conn.connect()
+                    record.sent_perf = time.perf_counter()
+                    conn.request("POST", self.chat_path, body=payload, headers=headers)
+                    resp = conn.getresponse()
+                    break
+                except _STALE_CONN_ERRORS:
+                    if reused and not cancel_event.is_set():
+                        # Dead keep-alive socket before any response bytes: discard and retry once transparently.
+                        self._release_connection(conn, keep=False)
+                        conn, reused = self._open_fresh_connection()
+                        continue
+                    raise
+
+            if resp is None:
+                raise RuntimeError("No HTTP response received")
             record.http_status = resp.status
             if resp.status != 200:
                 err_body = resp.read(2048).decode("utf-8", errors="replace").strip()
@@ -495,6 +669,9 @@ class OpenAISSEClient:
                 record.status = "client_error"
                 record.error_message = "Truncated SSE stream (EOF before [DONE] / finish_reason)"
 
+            if record.status == "ok":
+                keep_conn = self._drain_response_for_reuse(conn, resp, cancel_event)
+
             return record
         except Exception as exc:
             record.finished_perf = time.perf_counter()
@@ -505,9 +682,4 @@ class OpenAISSEClient:
                 record.error_message = f"{type(exc).__name__}: {exc}"[:300]
             return record
         finally:
-            with self._lock:
-                self._active_conns.discard(conn)
-            try:
-                conn.close()
-            except Exception:
-                pass
+            self._release_connection(conn, keep=keep_conn)

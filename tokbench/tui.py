@@ -571,7 +571,7 @@ class LiveMonitor:
                 f"Completed:{_GREEN}{comp_tot:<4}{_RESET}  Errors:{err_col}{err_tot:<3}{_RESET}"
             )
 
-        # 4. Optional Flare Helios Telemetry strip
+        # 4. Optional Server Telemetry strip (Flare Helios, vLLM, SGLang, llama.cpp, Prometheus)
         if engine == "flare" and tel_curr:
             act = tel_curr.get("active", 0)
             pend = tel_curr.get("pending", 0)
@@ -603,6 +603,67 @@ class LiveMonitor:
                     f"KV alloc:{kv_col}{alloc_kv_pct:4.1f}%{_RESET} {_DIM}(cache:{cache_kv_pct:.0f}%){_RESET}  "
                     f"GPU:{_WHITE}{gpu_str:>4}{_RESET}  PLE:{_YELLOW}{ple_str:>5}{_RESET}"
                 )
+        elif engine in ("vllm", "sglang", "llamacpp", "prometheus") and tel_curr and any(
+            k in tel_curr
+            for k in ("running", "waiting", "kv_cache_usage_ratio", "cache_hit_pct", "prefix_cache_hits")
+        ):
+            eng_label = {
+                "vllm": "vLLM",
+                "sglang": "SGLang",
+                "llamacpp": "llama.cpp",
+                "prometheus": "Server",
+            }[engine]
+            run_v = tel_curr.get("running")
+            run_int = int(round(run_v)) if run_v is not None else None
+            wait_v = tel_curr.get("waiting")
+            wait_int = int(round(wait_v)) if wait_v is not None else None
+            wait_col = _RED if (wait_int is not None and wait_int > 0) else _GREEN
+
+            kv_ratio = tel_curr.get("kv_cache_usage_ratio")
+            kv_pct = max(0.0, min(100.0, float(kv_ratio) * 100.0)) if kv_ratio is not None else None
+            kv_col = (
+                _RED if (kv_pct is not None and kv_pct >= 92.0)
+                else (_YELLOW if (kv_pct is not None and kv_pct >= 80.0) else _GREEN)
+            )
+
+            cache_pct: float | None = None
+            if tel_curr.get("cache_hit_pct") is not None:
+                cache_pct = max(0.0, min(100.0, float(tel_curr["cache_hit_pct"])))
+            elif "prefix_cache_hits" in tel_curr and "prefix_cache_queries" in tel_curr:
+                c_hits = float(tel_curr["prefix_cache_hits"])
+                c_queries = float(tel_curr["prefix_cache_queries"])
+                if tel_prev and "prefix_cache_hits" in tel_prev and "prefix_cache_queries" in tel_prev:
+                    d_hits = c_hits - float(tel_prev["prefix_cache_hits"])
+                    d_queries = c_queries - float(tel_prev["prefix_cache_queries"])
+                    if d_queries > 0 and d_hits >= 0:
+                        cache_pct = max(0.0, min(100.0, (d_hits / d_queries) * 100.0))
+                if cache_pct is None and c_queries > 0 and c_hits >= 0:
+                    cache_pct = max(0.0, min(100.0, (c_hits / c_queries) * 100.0))
+
+            parts: list[str] = []
+            if is_narrow:
+                if run_int is not None:
+                    parts.append(f"Run:{_WHITE}{run_int}{_RESET}")
+                if wait_int is not None:
+                    parts.append(f"Wait:{wait_col}{wait_int}{_RESET}")
+                if kv_pct is not None:
+                    parts.append(f"KV:{kv_col}{kv_pct:.0f}%{_RESET}")
+                if cache_pct is not None:
+                    parts.append(f"Cache:{_BRIGHT_CYAN}{cache_pct:.0f}%{_RESET}")
+                if parts:
+                    push(f" {_BOLD}{_GREEN}{eng_label}{_RESET} " + " ".join(parts))
+            else:
+                if run_int is not None:
+                    parts.append(f"Active:{_WHITE}{run_int:>2}{_RESET}")
+                if wait_int is not None:
+                    parts.append(f"Queue:{wait_col}{wait_int:>2}{_RESET}")
+                if kv_pct is not None:
+                    parts.append(f"KV:{kv_col}{kv_pct:4.1f}%{_RESET}")
+                if cache_pct is not None:
+                    parts.append(f"Cache:{_BRIGHT_CYAN}{cache_pct:4.1f}%{_RESET}")
+                if parts:
+                    lead = " " if is_medium else "  "
+                    push(f" {_BOLD}{_GREEN}{eng_label:<9}{_RESET}{lead}" + "  ".join(parts))
 
         push(f"{_GRAY}{'─' * w}{_RESET}")
 

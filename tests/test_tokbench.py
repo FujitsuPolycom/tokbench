@@ -497,7 +497,7 @@ class TestTokbench(unittest.TestCase):
                 self.assertLessEqual(ansi_visible_len(ln), test_w)
 
     def test_launcher_menu_and_colored_narrow_summary(self) -> None:
-        cfg = LaunchConfig(action="run", base_url="http://192.168.0.213:8002", scenario="realistic-prod")
+        cfg = LaunchConfig(action="run", base_url="http://127.0.0.1:8000", scenario="realistic-prod")
         probe = {"status": "online", "engine": "flare", "model": "DeepSeek-V4.1-Flash"}
         names = list(SCENARIOS.keys())
         for test_w, test_h in ((54, 28), (104, 36)):
@@ -661,6 +661,241 @@ class TestTokbench(unittest.TestCase):
             self.assertIn("Full-Diagnostic Engine Scorecard", html_out)
             self.assertIn("Workload Diagnostics", html_out)
         finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_launcher_saved_prefs_and_multi_engine_telemetry(self) -> None:
+        import os
+        from tokbench.client import OpenAISSEClient
+        from tokbench.telemetry import TelemetrySidecar, parse_prometheus_text
+        from tokbench.tui import LiveMonitor
+        from tokbench.tui_launcher import load_saved_prefs, save_saved_prefs
+
+        # 1. Saved prefs round-trip via TOKBENCH_CONFIG (and never leaks api_key)
+        with tempfile.TemporaryDirectory() as td:
+            cfg_file = Path(td) / "prefs.json"
+            prev_env = os.environ.get("TOKBENCH_CONFIG")
+            os.environ["TOKBENCH_CONFIG"] = str(cfg_file)
+            try:
+                self.assertEqual(load_saved_prefs(), {})
+                save_saved_prefs({"last_url": "http://127.0.0.1:9001", "api_key": "secret-do-not-save"})
+                loaded = load_saved_prefs()
+                self.assertEqual(loaded.get("last_url"), "http://127.0.0.1:9001")
+                self.assertNotIn("api_key", loaded)
+            finally:
+                if prev_env is None:
+                    os.environ.pop("TOKBENCH_CONFIG", None)
+                else:
+                    os.environ["TOKBENCH_CONFIG"] = prev_env
+
+        # 2. vLLM v0/v1 + SGLang + llama.cpp Prometheus parsing & summaries
+        vllm_start = "\n".join([
+            "vllm:num_requests_running{model=\"m\"} 16",
+            "vllm:num_requests_waiting{model=\"m\"} 2",
+            "vllm:kv_cache_usage_perc{model=\"m\"} 0.72",
+            "vllm:prefix_cache_hits_total{model=\"m\"} 100",
+            "vllm:prefix_cache_queries_total{model=\"m\"} 200",
+        ])
+        vllm_end = "\n".join([
+            "vllm:num_requests_running{model=\"m\"} 24",
+            "vllm:num_requests_waiting{model=\"m\"} 0",
+            "vllm:kv_cache_usage_perc{model=\"m\"} 0.84",
+            "vllm:prefix_cache_hits_total{model=\"m\"} 250",
+            "vllm:prefix_cache_queries_total{model=\"m\"} 400",
+        ])
+        s0 = TelemetrySidecar._extract_generic_prom(parse_prometheus_text(vllm_start))
+        s1 = TelemetrySidecar._extract_generic_prom(parse_prometheus_text(vllm_end))
+        side = TelemetrySidecar(OpenAISSEClient("http://127.0.0.1:8000"))
+        side.engine_detected = "vllm"
+        side.window_start_snap = s0
+        side.window_end_snap = s1
+        side.samples = [{"t_s": 1.0, "data": s0}, {"t_s": 2.0, "data": s1}]
+        v_sum = side.summarize(window_seconds=5.0, target_concurrency=24)["summary"]
+        self.assertEqual(v_sum["max_running"], 24)
+        self.assertEqual(v_sum["max_waiting"], 2)
+        self.assertAlmostEqual(v_sum["peak_kv_usage_pct"], 84.0, places=1)
+        # Window delta: (250-100)/(400-200) = 75.0%
+        self.assertAlmostEqual(v_sum["prefix_cache_hit_pct"], 75.0, places=1)
+
+        # SGLang gauge cache_hit_rate + llama.cpp kv_cache_usage_ratio
+        sg_snap = TelemetrySidecar._extract_generic_prom(parse_prometheus_text(
+            "sglang:num_running_reqs 12\nsglang:num_queue_reqs 1\nsglang:token_usage 0.65\nsglang:cache_hit_rate 0.55\n"
+        ))
+        self.assertAlmostEqual(sg_snap["cache_hit_pct"], 55.0, places=1)
+        lc_snap = TelemetrySidecar._extract_generic_prom(parse_prometheus_text(
+            "llamacpp:requests_processing 4\nllamacpp:requests_deferred 0\nllamacpp:kv_cache_usage_ratio 0.48\n"
+        ))
+        self.assertAlmostEqual(lc_snap["kv_cache_usage_ratio"], 0.48, places=2)
+
+        # 3. LiveMonitor renders vLLM/SGLang strip cleanly at 48, 72, and 110 cols
+        mon = LiveMonitor(title="vLLM", model="m", scenario_name="mixed-c16", mode="closed-loop", concurrency=16)
+        mon.on_telemetry("vllm", s0)
+        mon.on_telemetry("vllm", s1)
+        for w in (48, 72, 110):
+            frame = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", mon.render_frame(width=w, height=24))
+            self.assertIn("vLLM", frame)
+            for ln in frame.splitlines():
+                self.assertLessEqual(len(ln), w)
+
+    def test_baseline_and_fail_on_regression_gate(self) -> None:
+        from tokbench.compare import (
+            evaluate_regression,
+            format_baseline_delta,
+            parse_regression_threshold,
+        )
+
+        self.assertAlmostEqual(parse_regression_threshold("5%"), 5.0)
+        self.assertAlmostEqual(parse_regression_threshold("7.5"), 7.5)
+        with self.assertRaises(ValueError):
+            parse_regression_threshold("0%")
+        with self.assertRaises(ValueError):
+            parse_regression_threshold("-2")
+
+        state = _MockServerState(is_flare=True, model_id="TestModel", ttft_s=0.015, itl_s=0.006)
+        srv, url = _start_mock_server(state)
+        try:
+            art_base = run_benchmark(
+                base_url=url,
+                scenario=load_scenario("mixed-c4"),
+                label="main",
+                warmup_override=0.2,
+                duration_override=0.8,
+                drain_override=1.0,
+                prompt_scale=0.1,
+                output_scale=0.1,
+            )
+            # Construct a clean copy (passes) and a regressed copy (-20% decode, +40% TTFT p99)
+            art_ok = json.loads(json.dumps(art_base))
+            art_ok["meta"]["label"] = "cand-ok"
+            art_bad = json.loads(json.dumps(art_base))
+            art_bad["meta"]["label"] = "cand-regressed"
+            art_bad["primary"]["throughput"]["in_window_output_tok_s"] *= 0.80
+            if art_bad["primary"]["latency"]["ttft_ms"]["p99"] is not None:
+                art_bad["primary"]["latency"]["ttft_ms"]["p99"] *= 1.40
+
+            res_ok = evaluate_regression(art_base, art_ok, max_regression_pct=5.0)
+            self.assertTrue(res_ok["passed"])
+            res_bad = evaluate_regression(art_base, art_bad, max_regression_pct=5.0)
+            self.assertFalse(res_bad["passed"])
+            self.assertTrue(len(res_bad["failures"]) >= 1)
+
+            delta_txt, passed_bad = format_baseline_delta(art_base, art_bad, max_regression_pct=5.0, color=False)
+            self.assertFalse(passed_bad)
+            self.assertIn("FAIL", delta_txt)
+
+            # Verify non-Flare vLLM Internals rendering in format_single_summary
+            art_vllm = json.loads(json.dumps(art_base))
+            art_vllm["meta"]["engine_detected"] = "vllm"
+            art_vllm["primary"]["telemetry"] = {
+                "engine_detected": "vllm",
+                "sample_count": 4,
+                "summary": {
+                    "avg_running": 15.5,
+                    "max_running": 16,
+                    "avg_waiting": 0.5,
+                    "max_waiting": 2,
+                    "avg_kv_usage_pct": 74.2,
+                    "peak_kv_usage_pct": 81.0,
+                    "prefix_cache_hit_pct": 62.5,
+                },
+            }
+            v_txt = format_single_summary(art_vllm, color=False)
+            self.assertIn("vLLM Internals", v_txt)
+            self.assertIn("62.5%", v_txt)
+
+            # CLI compare --fail-on-regression returns 0 on pass and 1 on failure
+            with tempfile.TemporaryDirectory() as td:
+                p_base = Path(td) / "base.json"
+                p_ok = Path(td) / "ok.json"
+                p_bad = Path(td) / "bad.json"
+                p_base.write_text(json.dumps(art_base), encoding="utf-8")
+                p_ok.write_text(json.dumps(art_ok), encoding="utf-8")
+                p_bad.write_text(json.dumps(art_bad), encoding="utf-8")
+
+                proc_ok = subprocess.run(
+                    [sys.executable, str(ROOT / "tokbench.py"), "compare", str(p_base), str(p_ok), "--fail-on-regression", "5%", "--no-color"],
+                    capture_output=True, text=True, check=False,
+                )
+                self.assertEqual(proc_ok.returncode, 0, proc_ok.stdout + proc_ok.stderr)
+                self.assertIn("PASS", proc_ok.stdout)
+
+                proc_bad = subprocess.run(
+                    [sys.executable, str(ROOT / "tokbench.py"), "compare", str(p_base), str(p_bad), "--fail-on-regression", "5%", "--no-color"],
+                    capture_output=True, text=True, check=False,
+                )
+                self.assertEqual(proc_bad.returncode, 1, proc_bad.stdout + proc_bad.stderr)
+                self.assertIn("FAIL", proc_bad.stdout)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_http_keep_alive_reuse_and_stale_reconnect(self) -> None:
+        from tokbench.client import OpenAISSEClient
+        from tokbench.corpus import GeneratedRequest
+
+        ports_seen: list[int] = []
+        drop_next = [False]
+
+        class KeepAliveChunkedHandler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, fmt: str, *args: Any) -> None:
+                pass
+
+            def do_POST(self) -> None:
+                ports_seen.append(self.client_address[1])
+                length = int(self.headers.get("Content-Length", "0"))
+                _ = self.rfile.read(length)
+                if drop_next[0]:
+                    drop_next[0] = False
+                    self.close_connection = True
+                    return  # forcibly drop connection before status line
+                chunks = [
+                    b'data: {"choices":[{"index":0,"delta":{"content":"hello "}}]}\n\n',
+                    b'data: {"choices":[{"index":0,"delta":{"content":"world"},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":2}}\n\n',
+                    b"data: [DONE]\n\n",
+                ]
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Transfer-Encoding", "chunked")
+                self.send_header("Connection", "keep-alive")
+                self.end_headers()
+                for c in chunks:
+                    self.wfile.write(f"{len(c):x}\r\n".encode("ascii") + c + b"\r\n")
+                self.wfile.write(b"0\r\n\r\n")
+                self.wfile.flush()
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), KeepAliveChunkedHandler)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        client = OpenAISSEClient(f"http://127.0.0.1:{srv.server_port}", keep_alive=True, timeout_seconds=5.0)
+        try:
+            cancel = threading.Event()
+            req = GeneratedRequest(
+                request_id="r1",
+                traffic_class="interactive",
+                lane_id=0,
+                turn_index=0,
+                session_id="s0",
+                expected_cache_mode="cold",
+                target_prompt_tokens=10,
+                max_tokens=8,
+                messages=[{"role": "user", "content": "hi"}],
+            )
+            r1 = client.send_streaming("m", req, cancel_event=cancel)
+            r2 = client.send_streaming("m", req, cancel_event=cancel)
+            self.assertEqual(r1.status, "ok", r1.error_message)
+            self.assertEqual(r2.status, "ok", r2.error_message)
+            # Same TCP client port proves HTTP/1.1 keep-alive connection was reused!
+            self.assertEqual(ports_seen[0], ports_seen[1])
+
+            # Server drops idle connection on next request -> transparent reconnect & retry succeeds
+            drop_next[0] = True
+            r3 = client.send_streaming("m", req, cancel_event=cancel)
+            self.assertEqual(r3.status, "ok", r3.error_message)
+            self.assertNotEqual(ports_seen[-1], ports_seen[0])
+        finally:
+            client.close()
             srv.shutdown()
             srv.server_close()
 

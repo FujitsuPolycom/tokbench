@@ -160,6 +160,7 @@ class TelemetrySidecar:
     def _extract_generic_prom(rows: list[tuple[str, dict[str, str], float]]) -> dict[str, Any]:
         snap: dict[str, Any] = {}
         ratio_vals: list[float] = []
+        cache_hit_vals: list[float] = []
         sum_wanted = {
             "vllm:num_requests_running": "running",
             "vllm:num_requests_waiting": "waiting",
@@ -167,11 +168,21 @@ class TelemetrySidecar:
             "sglang:num_queue_reqs": "waiting",
             "llamacpp:requests_processing": "running",
             "llamacpp:requests_deferred": "waiting",
+            "vllm:gpu_prefix_cache_hits_total": "prefix_cache_hits",
+            "vllm:prefix_cache_hits_total": "prefix_cache_hits",
+            "vllm:gpu_prefix_cache_hits": "prefix_cache_hits",
+            "vllm:gpu_prefix_cache_queries_total": "prefix_cache_queries",
+            "vllm:prefix_cache_queries_total": "prefix_cache_queries",
+            "vllm:gpu_prefix_cache_queries": "prefix_cache_queries",
         }
         ratio_wanted = {
             "vllm:gpu_cache_usage_perc",
             "vllm:kv_cache_usage_perc",
             "sglang:token_usage",
+            "llamacpp:kv_cache_usage_ratio",
+        }
+        cache_hit_gauge_wanted = {
+            "sglang:cache_hit_rate",
         }
         for name, _labels, val in rows:
             if name in sum_wanted:
@@ -180,8 +191,13 @@ class TelemetrySidecar:
             elif name in ratio_wanted:
                 # Normalize if exported as 0..100 vs 0..1
                 ratio_vals.append(val / 100.0 if val > 1.5 else val)
+            elif name in cache_hit_gauge_wanted:
+                pct = val * 100.0 if val <= 1.0 else val
+                cache_hit_vals.append(max(0.0, min(100.0, pct)))
         if ratio_vals:
             snap["kv_cache_usage_ratio"] = sum(ratio_vals) / len(ratio_vals)
+        if cache_hit_vals:
+            snap["cache_hit_pct"] = sum(cache_hit_vals) / len(cache_hit_vals)
         return snap
 
     def start(self, t0_perf: float) -> None:
@@ -251,17 +267,59 @@ class TelemetrySidecar:
             "samples": samples,
         }
         if self.engine_detected != "flare":
-            if samples:
-                in_win = [s["data"] for s in samples if 0.0 <= s["t_s"] <= window_seconds]
-                if in_win:
-                    running = [d["running"] for d in in_win if "running" in d]
-                    waiting = [d["waiting"] for d in in_win if "waiting" in d]
-                    kv = [d["kv_cache_usage_ratio"] for d in in_win if "kv_cache_usage_ratio" in d]
-                    result["summary"] = {
-                        "avg_running": round(sum(running) / len(running), 2) if running else None,
-                        "avg_waiting": round(sum(waiting) / len(waiting), 2) if waiting else None,
-                        "peak_kv_usage_pct": round(max(kv) * 100.0, 1) if kv else None,
-                    }
+            in_win = [s["data"] for s in samples if 0.0 <= s["t_s"] <= window_seconds]
+            snap_pool = in_win if in_win else [d for d in (self.window_start_snap, self.window_end_snap) if d]
+            if snap_pool:
+                running = [d["running"] for d in snap_pool if "running" in d]
+                waiting = [d["waiting"] for d in snap_pool if "waiting" in d]
+                kv = [d["kv_cache_usage_ratio"] for d in snap_pool if "kv_cache_usage_ratio" in d]
+
+                prefix_cache_hit_pct: float | None = None
+                start_s = self.window_start_snap
+                end_s = self.window_end_snap
+                has_window_counters = (
+                    start_s is not None
+                    and end_s is not None
+                    and "prefix_cache_hits" in start_s
+                    and "prefix_cache_queries" in start_s
+                    and "prefix_cache_hits" in end_s
+                    and "prefix_cache_queries" in end_s
+                )
+                if has_window_counters:
+                    d_hits = float(end_s["prefix_cache_hits"]) - float(start_s["prefix_cache_hits"])
+                    d_queries = float(end_s["prefix_cache_queries"]) - float(start_s["prefix_cache_queries"])
+                    if d_queries > 0 and d_hits >= 0:
+                        prefix_cache_hit_pct = round(max(0.0, min(100.0, (d_hits / d_queries) * 100.0)), 1)
+
+                if prefix_cache_hit_pct is None:
+                    cache_gauges = [d["cache_hit_pct"] for d in snap_pool if "cache_hit_pct" in d]
+                    if cache_gauges:
+                        prefix_cache_hit_pct = round(sum(cache_gauges) / len(cache_gauges), 1)
+                    elif not has_window_counters:
+                        counter_snaps = [
+                            d for d in snap_pool
+                            if "prefix_cache_hits" in d and "prefix_cache_queries" in d
+                        ]
+                        if len(counter_snaps) >= 2:
+                            d_hits = float(counter_snaps[-1]["prefix_cache_hits"]) - float(counter_snaps[0]["prefix_cache_hits"])
+                            d_queries = float(counter_snaps[-1]["prefix_cache_queries"]) - float(counter_snaps[0]["prefix_cache_queries"])
+                            if d_queries > 0 and d_hits >= 0:
+                                prefix_cache_hit_pct = round(max(0.0, min(100.0, (d_hits / d_queries) * 100.0)), 1)
+                        elif len(counter_snaps) == 1:
+                            c_hits = float(counter_snaps[0]["prefix_cache_hits"])
+                            c_queries = float(counter_snaps[0]["prefix_cache_queries"])
+                            if c_queries > 0 and c_hits >= 0:
+                                prefix_cache_hit_pct = round(max(0.0, min(100.0, (c_hits / c_queries) * 100.0)), 1)
+
+                result["summary"] = {
+                    "avg_running": round(sum(running) / len(running), 2) if running else None,
+                    "max_running": int(round(max(running))) if running else None,
+                    "avg_waiting": round(sum(waiting) / len(waiting), 2) if waiting else None,
+                    "max_waiting": int(round(max(waiting))) if waiting else None,
+                    "avg_kv_usage_pct": round((sum(kv) / len(kv)) * 100.0, 1) if kv else None,
+                    "peak_kv_usage_pct": round(max(kv) * 100.0, 1) if kv else None,
+                    "prefix_cache_hit_pct": prefix_cache_hit_pct,
+                }
             return result
 
         start = self.window_start_snap

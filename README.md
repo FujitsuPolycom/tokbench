@@ -31,9 +31,12 @@ python3 tokbench.pyz host:8000 --scenario full-diagnostic --label "main"
 # List all built-in scenarios
 python3 tokbench.pyz scenarios
 
+# Compare against a baseline right after a run (optional CI exit-code gate)
+python3 tokbench.pyz host:8000 --baseline tokbench-runs/main.json --fail-on-regression 5%
+
 # Compare two runs (terminal, HTML report, or Markdown table)
 python3 tokbench.pyz compare tokbench-runs/a.json tokbench-runs/b.json --html diff.html
-python3 tokbench.pyz compare tokbench-runs/a.json tokbench-runs/b.json --markdown
+python3 tokbench.pyz compare tokbench-runs/a.json tokbench-runs/b.json --markdown --fail-on-regression 5%
 
 # Re-display a saved run
 python3 tokbench.pyz inspect tokbench-runs/a.json
