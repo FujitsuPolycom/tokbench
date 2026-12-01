@@ -228,11 +228,12 @@ def cmd_run(args: argparse.Namespace) -> int:
         dim = "\x1b[90m" if use_col else ""
         cyn = "\x1b[36m" if use_col else ""
         rst = "\x1b[0m" if use_col else ""
-        print(f"\n{dim}{'─' * 72}{rst}")
+        saved_parts: list[str] = []
         if out_path is not None:
-            print(f"  {dim}Saved JSON{rst}  {cyn}{out_path}{rst}")
+            saved_parts.append(f"{dim}Saved JSON{rst} {cyn}{out_path}{rst}")
         if html_path is not None:
-            print(f"  {dim}Saved HTML{rst}  {cyn}{html_path}{rst}")
+            saved_parts.append(f"{dim}HTML{rst} {cyn}{html_path}{rst}")
+        print("  " + f" {dim}·{rst} ".join(saved_parts))
     return 0
 
 
