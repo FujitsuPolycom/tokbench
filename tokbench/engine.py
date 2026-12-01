@@ -170,6 +170,7 @@ def build_client_diagnostics(
     slo_goodput_pct: float | None,
     open_loop_info: dict[str, Any] | None = None,
     window_seconds: float = 0.0,
+    stopped_early: bool = False,
 ) -> list[dict[str, str]]:
     """Engine-agnostic bottleneck findings derived purely from client SSE observations."""
     findings: list[dict[str, str]] = []
@@ -230,7 +231,16 @@ def build_client_diagnostics(
 
     dispatched = max(1, comparability.get("dispatched_in_window", 0))
     cancel_pct = comparability.get("cancelled_at_shutdown", 0) / dispatched * 100.0
-    if cancel_pct > 5.0:
+    if stopped_early:
+        findings.append({
+            "severity": "info",
+            "area": "stopped_early",
+            "message": (
+                f"Benchmark stopped early by user after {window_seconds:.1f}s measured "
+                f"({comparability.get('completed_ok', 0)} completed requests; partial results)."
+            ),
+        })
+    elif cancel_pct > 5.0:
         findings.append({
             "severity": "medium",
             "area": "drain_truncation",
@@ -674,6 +684,8 @@ def aggregate_stage(
     checkpoint_seconds: float = 0.0,
     open_loop_info: dict[str, Any] | None = None,
     slo_policy: dict[str, Any] | None = None,
+    stopped_early: bool = False,
+    planned_measure_seconds: float | None = None,
 ) -> dict[str, Any]:
     """Compute unbiased steady-state metrics, per-class stats, stalls, and 1s time-series."""
     measure_s = max(0.001, window_end_perf - window_start_perf)
@@ -1023,6 +1035,7 @@ def aggregate_stage(
         slo_goodput_pct=slo_goodput_pct,
         open_loop_info=open_loop_info,
         window_seconds=measure_s,
+        stopped_early=stopped_early,
     )
 
     out: dict[str, Any] = {
@@ -1067,6 +1080,10 @@ def aggregate_stage(
     }
     if open_loop_info:
         out["open_loop"] = open_loop_info
+    if stopped_early:
+        out["stopped_early"] = True
+        if planned_measure_seconds is not None:
+            out["planned_measure_seconds"] = round(planned_measure_seconds, 2)
     return out
 
 
@@ -1208,6 +1225,7 @@ def _run_closed_loop_stage(
     stage_prefix: str = "",
     checkpoint_seconds: float = 0.0,
     checkpoint_cb: Any = None,
+    stop_early: threading.Event | None = None,
 ) -> dict[str, Any]:
     lane_classes = assign_lanes(scenario["classes"], concurrency)
     factory = DeterministicPromptFactory(
@@ -1348,35 +1366,59 @@ def _run_closed_loop_stage(
 
     pool = concurrent.futures.ThreadPoolExecutor(max_workers=concurrency)
     futures = [pool.submit(lane_worker, i, lane_classes[i]) for i in range(concurrency)]
+    stopped_early = False
+    stopped_in_warmup = False
+    effective_start_perf = window_start_perf
+    effective_end_perf = window_end_perf
+    effective_warmup_s = warmup_seconds
     try:
         # Phase 1: Warmup
         while time.perf_counter() < window_start_perf:
+            if stop_early is not None and stop_early.is_set():
+                stopped_early = True
+                stopped_in_warmup = True
+                break
             now = time.perf_counter()
             _emit_phase("warmup", now - stage_start_perf, warmup_seconds)
-            time.sleep(min(0.25, max(0.02, window_start_perf - now)))
+            time.sleep(min(0.15, max(0.02, window_start_perf - now)))
 
-        # Phase 2: Steady-State Measurement Window
-        telemetry.mark_window_start()
-        while time.perf_counter() < window_end_perf:
-            now = time.perf_counter()
-            el = now - window_start_perf
-            cp_tracker.poll(el, telemetry)
-            _emit_phase("measure", el, duration_seconds)
-            time.sleep(min(0.25, max(0.02, window_end_perf - now)))
+        if not stopped_early:
+            # Phase 2: Steady-State Measurement Window
+            telemetry.mark_window_start()
+            while time.perf_counter() < window_end_perf:
+                if stop_early is not None and stop_early.is_set():
+                    stopped_early = True
+                    effective_end_perf = max(window_start_perf + 0.1, time.perf_counter())
+                    break
+                now = time.perf_counter()
+                el = now - window_start_perf
+                cp_tracker.poll(el, telemetry)
+                _emit_phase("measure", el, duration_seconds)
+                time.sleep(min(0.15, max(0.02, window_end_perf - now)))
 
-        cp_tracker.poll(duration_seconds, telemetry)
-        cp_tracker.flush_final(duration_seconds, telemetry)
-        telemetry.mark_window_end()
+            actual_meas = max(0.1, effective_end_perf - window_start_perf)
+            cp_tracker.poll(actual_meas, telemetry)
+            cp_tracker.flush_final(actual_meas, telemetry)
+            telemetry.mark_window_end()
 
-        # Phase 3: Loaded Cooldown Drain (keep full C until in-window requests finish!)
-        drain_deadline = time.perf_counter() + drain_seconds
-        while time.perf_counter() < drain_deadline:
-            with inflight_lock:
-                rem_in_win = in_window_active[0]
-            if rem_in_win <= 0:
-                break
-            _emit_phase("drain", time.perf_counter() - window_end_perf, drain_seconds)
-            time.sleep(0.15)
+            if not stopped_early:
+                # Phase 3: Loaded Cooldown Drain (keep full C until in-window requests finish!)
+                drain_deadline = time.perf_counter() + drain_seconds
+                while time.perf_counter() < drain_deadline:
+                    if stop_early is not None and stop_early.is_set():
+                        break
+                    with inflight_lock:
+                        rem_in_win = in_window_active[0]
+                    if rem_in_win <= 0:
+                        break
+                    _emit_phase("drain", time.perf_counter() - window_end_perf, drain_seconds)
+                    time.sleep(0.15)
+        else:
+            # Stopped during warmup: aggregate whatever ran so far cleanly
+            effective_start_perf = stage_start_perf
+            effective_end_perf = max(stage_start_perf + 0.1, time.perf_counter())
+            effective_warmup_s = 0.0
+            telemetry.mark_window_end()
     except KeyboardInterrupt:
         drain_stop.set()
         hard_cancel.set()
@@ -1390,16 +1432,19 @@ def _run_closed_loop_stage(
         pool.shutdown(wait=False, cancel_futures=True)
         telemetry.stop()
 
-    tel_summary = telemetry.summarize(window_seconds=duration_seconds, target_concurrency=concurrency)
+    actual_window_s = max(0.1, effective_end_perf - effective_start_perf)
+    tel_summary = telemetry.summarize(window_seconds=actual_window_s, target_concurrency=concurrency)
     return aggregate_stage(
         records,
-        window_start_perf=window_start_perf,
-        window_end_perf=window_end_perf,
-        warmup_seconds=warmup_seconds,
+        window_start_perf=effective_start_perf,
+        window_end_perf=effective_end_perf,
+        warmup_seconds=effective_warmup_s,
         concurrency=concurrency,
         telemetry_summary=tel_summary,
         checkpoint_seconds=checkpoint_seconds,
         slo_policy=build_slo_policy(scenario),
+        stopped_early=stopped_early,
+        planned_measure_seconds=duration_seconds if stopped_early else None,
     )
 
 
@@ -1423,6 +1468,7 @@ def _run_open_loop_stage(
     stage_prefix: str = "",
     checkpoint_seconds: float = 0.0,
     checkpoint_cb: Any = None,
+    stop_early: threading.Event | None = None,
 ) -> dict[str, Any]:
     if rps <= 0:
         raise ValueError("open-loop --rps must be > 0")
@@ -1548,11 +1594,21 @@ def _run_open_loop_stage(
     pool = concurrent.futures.ThreadPoolExecutor(max_workers=max_inflight)
     futures: list[concurrent.futures.Future[Any]] = []
     window_started_marked = False
+    stopped_early = False
+    effective_start_perf = window_start_perf
+    effective_end_perf = window_end_perf
+    effective_warmup_s = warmup_seconds
 
     try:
         for offset_s, cls_spec in schedule:
+            if stop_early is not None and stop_early.is_set():
+                stopped_early = True
+                break
             target_t = stage_start_perf + offset_s
             while True:
+                if stop_early is not None and stop_early.is_set():
+                    stopped_early = True
+                    break
                 now = time.perf_counter()
                 if not window_started_marked and now >= window_start_perf:
                     telemetry.mark_window_start()
@@ -1567,7 +1623,7 @@ def _run_open_loop_stage(
                 _emit_phase(phase, elapsed, total)
                 time.sleep(min(0.15, target_t - now))
 
-            if time.perf_counter() >= window_end_perf:
+            if stopped_early or time.perf_counter() >= window_end_perf:
                 break
 
             # Detect cap-blocking explicitly so coordinated omission is never hidden
@@ -1575,7 +1631,13 @@ def _run_open_loop_stage(
             if not acquired:
                 if time.perf_counter() >= window_start_perf:
                     cap_blocked_count += 1
-                acquired = sem.acquire(timeout=max(0.05, window_end_perf - time.perf_counter()))
+                while time.perf_counter() < window_end_perf:
+                    if stop_early is not None and stop_early.is_set():
+                        stopped_early = True
+                        break
+                    if sem.acquire(timeout=min(0.15, max(0.02, window_end_perf - time.perf_counter()))):
+                        acquired = True
+                        break
                 if not acquired:
                     break
 
@@ -1602,7 +1664,10 @@ def _run_open_loop_stage(
                 req = factory.next_request(virt_lane, cls_spec)
             futures.append(pool.submit(run_one, req, vis_slot, virt_lane, need_echo, target_t))
 
-        while time.perf_counter() < window_end_perf:
+        while not stopped_early and time.perf_counter() < window_end_perf:
+            if stop_early is not None and stop_early.is_set():
+                stopped_early = True
+                break
             now = time.perf_counter()
             if not window_started_marked and now >= window_start_perf:
                 telemetry.mark_window_start()
@@ -1610,18 +1675,32 @@ def _run_open_loop_stage(
             el = now - window_start_perf
             cp_tracker.poll(el, telemetry)
             _emit_phase("measure", el, duration_seconds)
-            time.sleep(min(0.25, max(0.02, window_end_perf - now)))
+            time.sleep(min(0.15, max(0.02, window_end_perf - now)))
 
-        cp_tracker.poll(duration_seconds, telemetry)
-        cp_tracker.flush_final(duration_seconds, telemetry)
+        if stopped_early:
+            now_stop = time.perf_counter()
+            if now_stop < window_start_perf:
+                effective_start_perf = stage_start_perf
+                effective_end_perf = max(stage_start_perf + 0.1, now_stop)
+                effective_warmup_s = 0.0
+            else:
+                effective_end_perf = max(window_start_perf + 0.1, now_stop)
+
+        actual_meas = max(0.1, effective_end_perf - effective_start_perf)
+        if effective_start_perf >= window_start_perf:
+            cp_tracker.poll(actual_meas, telemetry)
+            cp_tracker.flush_final(actual_meas, telemetry)
         telemetry.mark_window_end()
 
-        drain_deadline = time.perf_counter() + drain_seconds
-        while time.perf_counter() < drain_deadline:
-            if all(f.done() for f in futures):
-                break
-            _emit_phase("drain", time.perf_counter() - window_end_perf, drain_seconds)
-            time.sleep(0.15)
+        if not stopped_early:
+            drain_deadline = time.perf_counter() + drain_seconds
+            while time.perf_counter() < drain_deadline:
+                if stop_early is not None and stop_early.is_set():
+                    break
+                if all(f.done() for f in futures):
+                    break
+                _emit_phase("drain", time.perf_counter() - window_end_perf, drain_seconds)
+                time.sleep(0.15)
     except KeyboardInterrupt:
         hard_cancel.set()
         client.abort_all_inflight()
@@ -1633,29 +1712,32 @@ def _run_open_loop_stage(
         pool.shutdown(wait=False, cancel_futures=True)
         telemetry.stop()
 
+    actual_window_s = max(0.1, effective_end_perf - effective_start_perf)
     q_waits = [
         r.queue_wait_ms
         for r in records
-        if r.queue_wait_ms is not None and window_start_perf <= r.sent_perf < window_end_perf
+        if r.queue_wait_ms is not None and effective_start_perf <= r.sent_perf < effective_end_perf
     ]
     open_info = {
         "target_rps": round(rps, 3),
-        "achieved_rps": round(in_window_dispatched / max(0.001, duration_seconds), 3),
+        "achieved_rps": round(in_window_dispatched / max(0.001, actual_window_s), 3),
         "cap_blocked_count": cap_blocked_count,
         "queue_wait_ms": summarize_dist(q_waits),
     }
 
-    tel_summary = telemetry.summarize(window_seconds=duration_seconds, target_concurrency=max_inflight)
+    tel_summary = telemetry.summarize(window_seconds=actual_window_s, target_concurrency=max_inflight)
     stage = aggregate_stage(
         records,
-        window_start_perf=window_start_perf,
-        window_end_perf=window_end_perf,
-        warmup_seconds=warmup_seconds,
+        window_start_perf=effective_start_perf,
+        window_end_perf=effective_end_perf,
+        warmup_seconds=effective_warmup_s,
         concurrency=max_inflight,
         telemetry_summary=tel_summary,
         checkpoint_seconds=checkpoint_seconds,
         open_loop_info=open_info,
         slo_policy=build_slo_policy(scenario),
+        stopped_early=stopped_early,
+        planned_measure_seconds=duration_seconds if stopped_early else None,
     )
     stage["target_rps"] = rps
     return stage
@@ -1728,6 +1810,7 @@ def _run_benchmark_once(
     checkpoint_seconds: float | None = None,
     checkpoint_cb: Any = None,
     trial_tag: str | None = None,
+    stop_early: threading.Event | None = None,
 ) -> dict[str, Any]:
     """Execute a single benchmark trial (closed-loop, open-loop, sweep, or suite)."""
     mode = mode_override or scenario["mode"]
@@ -1816,6 +1899,7 @@ def _run_benchmark_once(
 
         eff_progress_cb = _tagged_progress_cb
 
+    stop_event = stop_early if stop_early is not None else threading.Event()
     monitor: LiveMonitor | None = None
     if use_tui:
         tui_title = label or resolved_model
@@ -1828,6 +1912,7 @@ def _run_benchmark_once(
             concurrency=init_c,
             mode=mode,
             enable_render=True,
+            stop_event=stop_event,
         )
         monitor.start()
 
@@ -1836,8 +1921,10 @@ def _run_benchmark_once(
         if mode == "suite":
             suite_stages = effective_scenario["suite_stages"]
             for idx, st_spec in enumerate(suite_stages):
-                if idx > 0:
-                    time.sleep(1.5)  # brief isolation cooldown between suite stages
+                if stop_event.is_set():
+                    break
+                if idx > 0 and stop_event.wait(1.5):  # brief isolation cooldown between suite stages
+                    break
                 st_c = int(st_spec["concurrency"])
                 st_warm = float(st_spec.get("warmup_seconds", warmup_s)) if warmup_override is None else warmup_s
                 st_dur = float(st_spec.get("duration_seconds", duration_s)) if duration_override is None else duration_s
@@ -1862,16 +1949,21 @@ def _run_benchmark_once(
                     stage_prefix=f"[{idx + 1}/{len(suite_stages)}:{st_spec['name']}] ",
                     checkpoint_seconds=resolved_cp_s,
                     checkpoint_cb=None if use_tui else checkpoint_cb,
+                    stop_early=stop_event,
                 )
                 res["stage_name"] = st_spec["name"]
                 res["axis"] = st_spec.get("axis", st_spec["name"])
                 stages.append(res)
+                if stop_event.is_set():
+                    break
         elif mode == "sweep":
             if rps_list:
                 max_c = int(concurrency_override or effective_scenario.get("concurrency", 64))
                 for idx, r in enumerate(rps_list):
-                    if idx > 0:
-                        time.sleep(1.5)
+                    if stop_event.is_set():
+                        break
+                    if idx > 0 and stop_event.wait(1.5):
+                        break
                     rps_val = float(r)
                     stage_label = f"{rps_val:g}rps"
                     stage_nonce = f"{resolved_nonce}-{stage_label}"
@@ -1894,14 +1986,19 @@ def _run_benchmark_once(
                         stage_prefix=f"{stage_label} ",
                         checkpoint_seconds=resolved_cp_s,
                         checkpoint_cb=None if use_tui else checkpoint_cb,
+                        stop_early=stop_event,
                     )
                     res["stage_name"] = stage_label
                     stages.append(res)
+                    if stop_event.is_set():
+                        break
             else:
                 stage_concurrencies = effective_scenario.get("stages") or [1, 4, 8, 16, 32]
                 for idx, c in enumerate(stage_concurrencies):
-                    if idx > 0:
-                        time.sleep(1.5)
+                    if stop_event.is_set():
+                        break
+                    if idx > 0 and stop_event.wait(1.5):
+                        break
                     stage_nonce = f"{resolved_nonce}-c{c}"
                     res = _run_closed_loop_stage(
                         client,
@@ -1922,9 +2019,12 @@ def _run_benchmark_once(
                         stage_prefix=f"C={c} ",
                         checkpoint_seconds=resolved_cp_s,
                         checkpoint_cb=None if use_tui else checkpoint_cb,
+                        stop_early=stop_event,
                     )
                     res["stage_name"] = f"C={c}"
                     stages.append(res)
+                    if stop_event.is_set():
+                        break
         elif mode == "open-loop":
             max_c = int(concurrency_override or effective_scenario.get("concurrency", 64))
             rps = float(rps_override or effective_scenario.get("rps", 3.0))
@@ -1946,6 +2046,7 @@ def _run_benchmark_once(
                 monitor=monitor,
                 checkpoint_seconds=resolved_cp_s,
                 checkpoint_cb=None if use_tui else checkpoint_cb,
+                stop_early=stop_event,
             )
             res["stage_name"] = f"open-loop@{rps:.2f}rps"
             stages.append(res)
@@ -1969,6 +2070,7 @@ def _run_benchmark_once(
                 monitor=monitor,
                 checkpoint_seconds=resolved_cp_s,
                 checkpoint_cb=None if use_tui else checkpoint_cb,
+                stop_early=stop_event,
             )
             res["stage_name"] = f"C={c}"
             stages.append(res)
@@ -1981,8 +2083,9 @@ def _run_benchmark_once(
     engine_detected = stages[-1]["telemetry"].get("engine_detected", "generic") if stages else "generic"
     resolved_label = label or f"{engine_detected}:{resolved_model}"
     scorecard = build_suite_scorecard(stages) if mode == "suite" else None
+    was_stopped_early = stop_event.is_set() or any(bool(s.get("stopped_early")) for s in stages)
 
-    return {
+    art: dict[str, Any] = {
         "schema": SCHEMA_VERSION,
         "tool_version": __version__,
         "created_utc": started_utc,
@@ -2029,6 +2132,9 @@ def _run_benchmark_once(
         "suite_scorecard": scorecard,
         "primary": stages[-1],
     }
+    if was_stopped_early:
+        art["stopped_early"] = True
+    return art
 
 
 def run_benchmark(
@@ -2063,11 +2169,13 @@ def run_benchmark(
     checkpoint_cb: Any = None,
     repeats: int = 1,
     discard_first: bool = False,
+    stop_early: threading.Event | None = None,
 ) -> dict[str, Any]:
     """Run a single-stage, sweep, open-loop, or full-diagnostic suite benchmark."""
     if repeats < 1:
         raise ValueError(f"repeats must be >= 1, got {repeats!r}")
 
+    shared_stop = stop_early if stop_early is not None else threading.Event()
     common_kwargs: dict[str, Any] = {
         "base_url": base_url,
         "scenario": scenario,
@@ -2097,6 +2205,7 @@ def run_benchmark(
         "use_tui": use_tui,
         "checkpoint_seconds": checkpoint_seconds,
         "checkpoint_cb": checkpoint_cb,
+        "stop_early": shared_stop,
     }
 
     if repeats == 1 and not discard_first:
@@ -2110,16 +2219,24 @@ def run_benchmark(
             sys.stderr.flush()
         discarded_art = _run_benchmark_once(**common_kwargs, trial_tag="warmup-discard")
         discarded_summary = _summarize_trial(discarded_art)
+        if shared_stop.is_set():
+            discarded_art["wall_elapsed_seconds"] = round(time.perf_counter() - total_wall_t0, 2)
+            discarded_art["stopped_early"] = True
+            return discarded_art
 
     measured_artifacts: list[dict[str, Any]] = []
     trial_summaries: list[dict[str, Any]] = []
     for t_idx in range(1, repeats + 1):
+        if shared_stop.is_set():
+            break
         if not use_tui and progress_cb is not None:
             sys.stderr.write(f"\r\x1b[K[tokbench] Running measured trial {t_idx}/{repeats}...\n")
             sys.stderr.flush()
         art = _run_benchmark_once(**common_kwargs, trial_tag=f"trial {t_idx}/{repeats}")
         measured_artifacts.append(art)
         trial_summaries.append(_summarize_trial(art, trial_index=t_idx))
+        if shared_stop.is_set():
+            break
 
     aggregate: dict[str, Any] = {}
     for key in _TRIAL_SUMMARY_METRICS:
@@ -2145,8 +2262,11 @@ def run_benchmark(
 
     base_artifact = measured_artifacts[rep_idx0]
     base_artifact["wall_elapsed_seconds"] = round(time.perf_counter() - total_wall_t0, 2)
+    if shared_stop.is_set():
+        base_artifact["stopped_early"] = True
     base_artifact["repeats"] = {
-        "count": repeats,
+        "count": len(trial_summaries),
+        "planned_count": repeats,
         "discarded_first": bool(discard_first),
         "discarded_summary": discarded_summary,
         "representative_index": rep_idx_1based,

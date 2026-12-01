@@ -153,6 +153,7 @@ class LiveMonitor:
         mode: str,
         enable_render: bool = True,
         refresh_hz: float = 5.0,
+        stop_event: threading.Event | None = None,
     ) -> None:
         self.title = title
         self.scenario_name = scenario_name
@@ -161,6 +162,10 @@ class LiveMonitor:
         self.mode = mode
         self.enable_render = enable_render
         self.refresh_interval = 1.0 / max(1.0, refresh_hz)
+        self.stop_event = stop_event
+        self._stopping_early = False
+        self._stdin_fd: int | None = None
+        self._old_termios: Any = None
 
         self._lock = threading.Lock()
         self.phase: str = "init"
@@ -364,17 +369,81 @@ class LiveMonitor:
         with self._lock:
             self.checkpoints.append(dict(checkpoint))
 
+    def _enable_key_capture(self) -> None:
+        if self.stop_event is None or not sys.stdin.isatty():
+            return
+        if os.name == "nt":
+            return
+        try:
+            import termios
+            import tty
+
+            fd = sys.stdin.fileno()
+            self._old_termios = termios.tcgetattr(fd)
+            self._stdin_fd = fd
+            tty.setcbreak(fd)
+        except Exception:
+            self._stdin_fd = None
+            self._old_termios = None
+
+    def _restore_key_capture(self) -> None:
+        if self._stdin_fd is not None and self._old_termios is not None:
+            try:
+                import termios
+
+                termios.tcsetattr(self._stdin_fd, termios.TCSADRAIN, self._old_termios)
+            except Exception:
+                pass
+        self._stdin_fd = None
+        self._old_termios = None
+
+    def _poll_quit_key(self) -> None:
+        if self.stop_event is None or self.stop_event.is_set() or not sys.stdin.isatty():
+            return
+        if os.name == "nt":
+            try:
+                import msvcrt
+
+                while msvcrt.kbhit():
+                    ch = msvcrt.getwch()
+                    if ch in ("\x00", "\xe0"):
+                        if msvcrt.kbhit():
+                            msvcrt.getwch()
+                        continue
+                    if ch.lower() == "q":
+                        with self._lock:
+                            self._stopping_early = True
+                        self.stop_event.set()
+                        return
+            except Exception:
+                return
+        elif self._stdin_fd is not None:
+            try:
+                import select
+
+                rlist, _, _ = select.select([self._stdin_fd], [], [], 0.0)
+                if rlist:
+                    raw = os.read(self._stdin_fd, 1)
+                    if raw and raw.lower() == b"q":
+                        with self._lock:
+                            self._stopping_early = True
+                        self.stop_event.set()
+            except Exception:
+                return
+
     def start(self) -> None:
         if not self.enable_render:
             return
         enable_windows_vt100()
         self._stop.clear()
+        self._enable_key_capture()
         try:
             sys.stderr.write(f"{_ESC}[?1049h{_ESC}[?25l{_ESC}[2J{_ESC}[H")
             sys.stderr.flush()
             self._in_alt_screen = True
         except Exception:
             self._in_alt_screen = False
+            self._restore_key_capture()
             return
         self._thread = threading.Thread(target=self._render_loop, name="tui-render", daemon=True)
         self._thread.start()
@@ -384,6 +453,7 @@ class LiveMonitor:
         if self._thread is not None:
             self._thread.join(timeout=2.0)
             self._thread = None
+        self._restore_key_capture()
         if self._in_alt_screen:
             try:
                 sys.stderr.write(f"{_ESC}[?25h{_ESC}[?1049l")
@@ -394,6 +464,7 @@ class LiveMonitor:
 
     def _render_loop(self) -> None:
         while not self._stop.is_set():
+            self._poll_quit_key()
             try:
                 cols, rows = shutil.get_terminal_size((108, 32))
                 frame = self.render_frame(width=cols, height=rows)
@@ -466,12 +537,16 @@ class LiveMonitor:
         # 1. Header bar
         eng_color = _BRIGHT_CYAN if engine == "flare" else _GREEN
         phase_color = _YELLOW if "warmup" in phase else (_GREEN if "measure" in phase else _MAGENTA)
+        stopping_early = self._stopping_early or (self.stop_event is not None and self.stop_event.is_set())
         if is_narrow:
             push(
                 f"{_BOLD}{_WHITE}TOKBENCH{_RESET} {_DIM}│{_RESET} "
                 f"{_CYAN}{self.scenario_name}{_RESET} ({stage_lbl}) {eng_color}{engine.upper()}{_RESET}"
             )
-            push(f" {_DIM}model:{_RESET} {self.model}")
+            if stopping_early:
+                push(f" {_BOLD}{_YELLOW}STOPPING — collecting partial summary...{_RESET}")
+            else:
+                push(f" {_DIM}model:{_RESET} {self.model} {_DIM}(Q stop){_RESET}")
         else:
             push(
                 f"{_BOLD}{_WHITE} TOKBENCH {_RESET}"
@@ -479,7 +554,16 @@ class LiveMonitor:
                 f"{_DIM}│{_RESET} {_CYAN}{self.scenario_name}{_RESET} ({stage_lbl}) "
                 f"{_DIM}│{_RESET} {eng_color}{engine.upper()}{_RESET}"
             )
-            push(f" {_DIM}model:{_RESET} {self.model}  {_DIM}mode:{_RESET} {self.mode}  {_DIM}Ctrl+C to stop{_RESET}")
+            if stopping_early:
+                push(
+                    f" {_DIM}model:{_RESET} {self.model}  "
+                    f"{_BOLD}{_YELLOW}STOPPING EARLY — collecting partial summary...{_RESET}"
+                )
+            else:
+                push(
+                    f" {_DIM}model:{_RESET} {self.model}  {_DIM}mode:{_RESET} {self.mode}  "
+                    f"{_DIM}Q stop & summarize · Ctrl+C abort{_RESET}"
+                )
 
         # 2. Progress bar
         pct = min(1.0, p_el / max(0.001, p_tot))

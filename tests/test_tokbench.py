@@ -1111,6 +1111,63 @@ class TestTokbench(unittest.TestCase):
                 srv.shutdown()
                 srv.server_close()
 
+    def test_early_stop_q_produces_partial_summary(self) -> None:
+        from tokbench.tui import LiveMonitor
+
+        # 1. TUI shows Q hint and flips to STOPPING EARLY when stop_event is set
+        ev = threading.Event()
+        mon = LiveMonitor(title="Test", model="m", scenario_name="mixed-c4", mode="closed-loop", concurrency=4, stop_event=ev)
+        f1 = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", mon.render_frame(width=110, height=28))
+        self.assertIn("Q stop & summarize", f1)
+        ev.set()
+        f2 = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", mon.render_frame(width=110, height=28))
+        self.assertIn("STOPPING EARLY", f2)
+
+        # 2. Mid-run early stop finishes well before planned 10s window and returns valid partial artifact
+        state = _MockServerState(is_flare=True, model_id="TestModel", ttft_s=0.01, itl_s=0.004)
+        srv, url = _start_mock_server(state)
+        try:
+            stop_ev = threading.Event()
+            timer = threading.Timer(0.65, stop_ev.set)
+            timer.start()
+            t0 = time.perf_counter()
+            try:
+                art = run_benchmark(
+                    base_url=url,
+                    scenario=load_scenario("mixed-c4"),
+                    label="early-stop",
+                    warmup_override=0.15,
+                    duration_override=10.0,
+                    drain_override=5.0,
+                    prompt_scale=0.05,
+                    output_scale=0.05,
+                    stop_early=stop_ev,
+                )
+            finally:
+                timer.cancel()
+            elapsed = time.perf_counter() - t0
+            self.assertLess(elapsed, 4.0)
+            self.assertTrue(art.get("stopped_early"))
+            self.assertTrue(art["primary"].get("stopped_early"))
+            self.assertEqual(art["primary"].get("planned_measure_seconds"), 10.0)
+            self.assertLess(art["primary"]["measure_seconds"], 4.0)
+            self.assertGreater(art["primary"]["throughput"]["in_window_output_tok_s"], 0.0)
+
+            txt = format_single_summary(art, color=False, width=100)
+            self.assertIn("[PARTIAL]", txt)
+            self.assertIn("PARTIAL", txt.splitlines()[-7])  # bottom summary card top border
+            self.assertTrue(any(d["area"] == "stopped_early" for d in art["primary"]["client_diagnostics"]))
+
+            html_out = render_html_report([art])
+            self.assertIn("PARTIAL", html_out)
+
+            # Comparability audit warns on partial run
+            audit = audit_comparability([art, art])
+            self.assertTrue(any(c["check"] == "stopped_early" for c in audit))
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

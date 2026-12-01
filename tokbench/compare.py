@@ -303,9 +303,20 @@ def audit_comparability(artifacts: list[dict[str, Any]]) -> list[dict[str, str]]
                 "check": "error_rate",
                 "detail": f"'{lbl}' had {cmp_d['errors']} errors ({cmp_d['error_rate_pct']:.1f}% error rate).",
             })
+        if art.get("stopped_early") or art["primary"].get("stopped_early"):
+            meas_s = art["primary"].get("measure_seconds")
+            plan_s = art["primary"].get("planned_measure_seconds") or art["config"].get("duration_seconds")
+            checks.append({
+                "level": "WARN",
+                "check": "stopped_early",
+                "detail": (
+                    f"'{lbl}' was stopped early (partial window {meas_s}s / {plan_s}s planned); "
+                    "treat comparison with full runs as directional only."
+                ),
+            })
         dispatched = max(1, cmp_d.get("dispatched_in_window", 0))
         cancel_pct = cmp_d.get("cancelled_at_shutdown", 0) / dispatched * 100.0
-        if cancel_pct > 2.0:
+        if cancel_pct > 2.0 and not (art.get("stopped_early") or art["primary"].get("stopped_early")):
             checks.append({
                 "level": "WARN",
                 "check": "drain_right_censoring",
@@ -520,12 +531,20 @@ def format_single_summary(
         meta_extras.append(st_c.dim(notes_str))
     extra_sep = f"  {st_c.dim('·')}  "
     hw_note = (extra_sep + extra_sep.join(meta_extras)) if meta_extras else ""
+    stopped_early = bool(artifact.get("stopped_early") or st.get("stopped_early"))
+    planned_s = st.get("planned_measure_seconds") or cfg.get("duration_seconds")
+    win_lbl = (
+        f"{st['measure_seconds']}s/{float(planned_s):.0f}s"
+        if stopped_early and planned_s
+        else f"{st['measure_seconds']}s"
+    )
+    partial_hdr_badge = f"  {st_c.wrap('[PARTIAL]', _BOLD, _YELLOW)}" if stopped_early else ""
     lines: list[str] = [
         f"{st_c.wrap('TOKBENCH', _BOLD, _WHITE)}  {st_c.dim('│')}  {id_hdr}  {st_c.dim('│')}  "
         f"{st_c.wrap(cfg['scenario_name'], _CYAN)} ({st['stage_name']} · {cfg['mode']})  {st_c.dim('│')}  "
-        f"{st_c.wrap(eng.upper(), _BOLD, eng_col)}",
+        f"{st_c.wrap(eng.upper(), _BOLD, eng_col)}{partial_hdr_badge}",
         st_c.dim(
-            f"Window {st['measure_seconds']}s (wall {artifact['wall_elapsed_seconds']}s) · "
+            f"Window {win_lbl} (wall {artifact['wall_elapsed_seconds']}s) · "
             f"Seed {cfg['seed']} · fp {cfg['workload_fingerprint']}"
         ) + hw_note,
     ]
@@ -1019,13 +1038,16 @@ def _format_share_card(
         id_part = st_c.bold(id_plain)
 
     eng_col = _BRIGHT_CYAN if eng_s == "FLARE" else _GREEN
+    is_partial = bool(artifact.get("stopped_early") or st.get("stopped_early"))
+    partial_tag_plain = " PARTIAL" if is_partial else ""
+    partial_tag_styled = f" {st_c.wrap('PARTIAL', _BOLD, _YELLOW)}" if is_partial else ""
     if len(stages) > 1:
-        inline_title_plain = f"tokbench · {id_plain} · {scen_s} · {eng_s}{rep_tag_plain}"
+        inline_title_plain = f"tokbench · {id_plain} · {scen_s} · {eng_s}{rep_tag_plain}{partial_tag_plain}"
         inline_title = (
             f"{st_c.wrap('tokbench', _BOLD, _WHITE)} {st_c.dim('·')} {id_part} "
-            f"{st_c.dim('·')} {st_c.wrap(scen_s, _CYAN)} {st_c.dim('·')} {st_c.wrap(eng_s, _BOLD, eng_col)}{rep_tag_styled}"
+            f"{st_c.dim('·')} {st_c.wrap(scen_s, _CYAN)} {st_c.dim('·')} {st_c.wrap(eng_s, _BOLD, eng_col)}{rep_tag_styled}{partial_tag_styled}"
         )
-        hdr = f"{id_part}  {st_c.dim('·')}  {st_c.wrap(scen_s, _CYAN)}  {st_c.dim('·')}  {st_c.wrap(eng_s, _BOLD, eng_col)}"
+        hdr = f"{id_part}  {st_c.dim('·')}  {st_c.wrap(scen_s, _CYAN)}  {st_c.dim('·')}  {st_c.wrap(eng_s, _BOLD, eng_col)}{partial_tag_styled}"
     else:
         ol_hdr = st.get("open_loop") if isinstance(st.get("open_loop"), dict) else None
         if ol_hdr and ol_hdr.get("achieved_rps") is not None and (ol_hdr.get("target_rps") or cfg.get("rps") or st.get("target_rps")):
@@ -1035,17 +1057,22 @@ def _format_share_card(
             conc_tag = f"{cfg.get('rps') or st.get('target_rps')} rps"
         else:
             conc_tag = f"C={st['concurrency']}"
-        win_s = f"{float(st.get('measure_seconds') or 0):.0f}s"
-        inline_title_plain = f"tokbench · {id_plain} · {scen_s} ({conc_tag}) · {eng_s} ({win_s}){rep_tag_plain}"
+        planned_s = st.get("planned_measure_seconds") or cfg.get("duration_seconds")
+        win_s = (
+            f"{float(st.get('measure_seconds') or 0):.0f}s/{float(planned_s):.0f}s"
+            if is_partial and planned_s
+            else f"{float(st.get('measure_seconds') or 0):.0f}s"
+        )
+        inline_title_plain = f"tokbench · {id_plain} · {scen_s} ({conc_tag}) · {eng_s} ({win_s}){rep_tag_plain}{partial_tag_plain}"
         inline_title = (
             f"{st_c.wrap('tokbench', _BOLD, _WHITE)} {st_c.dim('·')} {id_part} "
             f"{st_c.dim('·')} {st_c.wrap(scen_s, _CYAN)} ({conc_tag}) "
-            f"{st_c.dim('·')} {st_c.wrap(eng_s, _BOLD, eng_col)} {st_c.dim('(' + win_s + ')')}{rep_tag_styled}"
+            f"{st_c.dim('·')} {st_c.wrap(eng_s, _BOLD, eng_col)} {st_c.dim('(' + win_s + ')')}{rep_tag_styled}{partial_tag_styled}"
         )
         hdr = (
             f"{id_part}  {st_c.dim('·')}  {st_c.wrap(scen_s, _CYAN)} ({conc_tag})  "
             f"{st_c.dim('·')}  {st_c.wrap(eng_s, _BOLD, eng_col)}  "
-            f"{st_c.dim('·')}  {st_c.dim(win_s)}"
+            f"{st_c.dim('·')}  {st_c.dim(win_s)}{partial_tag_styled}"
         )
 
     out: list[str] = []

@@ -851,10 +851,16 @@ def render_html_report(artifacts: list[dict[str, Any]]) -> str:
         )
 
     cfg0 = artifacts[0]["config"]
+    p0 = artifacts[0]["primary"]
+    partial_note = (
+        f" · PARTIAL ({p0['measure_seconds']}s/{p0.get('planned_measure_seconds') or cfg0.get('duration_seconds')}s)"
+        if (artifacts[0].get("stopped_early") or p0.get("stopped_early"))
+        else ""
+    )
     meta_subtitle = (
         f"Scenario: {cfg0['scenario_name']} ({cfg0['mode']}) · "
         f"Seed: {cfg0['seed']} · Fingerprint: {cfg0['workload_fingerprint']} · "
-        f"Window: {artifacts[0]['primary']['measure_seconds']}s · "
+        f"Window: {p0['measure_seconds']}s{partial_note} · "
         f"SLO: {slo_display}"
     )
 
