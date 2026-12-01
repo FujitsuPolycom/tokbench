@@ -1,0 +1,590 @@
+"""Built-in realistic mixed-load scenarios, C4/C8 ladders, and full-diagnostic gauntlet."""
+
+from __future__ import annotations
+
+import copy
+import json
+from pathlib import Path
+from typing import Any
+
+
+def _mixed_classes(w_int: int, w_agt: int, w_prf: int, w_dec: int, *, prod: bool = False) -> list[dict[str, Any]]:
+    if prod:
+        return [
+            {
+                "name": "interactive",
+                "weight": w_int,
+                "kind": "cold",
+                "shared_prefix_pool": "assistant_policy",
+                "shared_prefix_slots": 2,
+                "shared_prefix_tokens": 768,
+                "prompt_tokens": [900, 3200],
+                "output_tokens": [120, 360],
+                "think_time_ms": [150, 1100],
+            },
+            {
+                "name": "agentic_multiturn",
+                "weight": w_agt,
+                "kind": "agentic_multiturn",
+                "echo_assistant": True,
+                "use_tools": True,
+                "shared_prefix_pool": "ide_agent_v2",
+                "shared_prefix_slots": 2,
+                "shared_prefix_tokens": 2048,
+                "prompt_tokens": [4000, 10000],
+                "turn_delta_tokens": [350, 1200],
+                "turns_per_session": [5, 8],
+                "output_tokens": [140, 420],
+                "think_time_ms": [250, 1400],
+            },
+            {
+                "name": "heavy_prefill",
+                "weight": w_prf,
+                "kind": "cold",
+                "prompt_tokens": [12000, 26000],
+                "output_tokens": [80, 220],
+                "think_time_ms": [400, 1800],
+            },
+            {
+                "name": "long_decode",
+                "weight": w_dec,
+                "kind": "cold",
+                "prompt_tokens": [1400, 4000],
+                "output_tokens": [512, 960],
+                "think_time_ms": [100, 500],
+            },
+        ]
+    return [
+        {
+            "name": "interactive",
+            "weight": w_int,
+            "kind": "cold",
+            "shared_prefix_pool": "chat_sys",
+            "shared_prefix_slots": 2,
+            "shared_prefix_tokens": 512,
+            "prompt_tokens": [700, 2200],
+            "output_tokens": [140, 320],
+            "think_time_ms": [50, 400],
+        },
+        {
+            "name": "agentic_multiturn",
+            "weight": w_agt,
+            "kind": "agentic_multiturn",
+            "echo_assistant": True,
+            "use_tools": True,
+            "shared_prefix_pool": "coding_agent_tools",
+            "shared_prefix_slots": 2,
+            "shared_prefix_tokens": 2048,
+            "prompt_tokens": [3500, 8000],
+            "turn_delta_tokens": [350, 950],
+            "turns_per_session": [4, 7],
+            "output_tokens": [160, 380],
+            "think_time_ms": [150, 750],
+        },
+        {
+            "name": "heavy_prefill",
+            "weight": w_prf,
+            "kind": "cold",
+            "prompt_tokens": [10000, 22000],
+            "output_tokens": [96, 200],
+            "think_time_ms": [300, 1000],
+        },
+        {
+            "name": "long_decode",
+            "weight": w_dec,
+            "kind": "cold",
+            "prompt_tokens": [1400, 3200],
+            "output_tokens": [480, 850],
+            "think_time_ms": [50, 250],
+        },
+    ]
+
+
+SCENARIOS: dict[str, dict[str, Any]] = {
+    "mixed-c32": {
+        "name": "mixed-c32",
+        "description": (
+            "Realistic C=32 mixed serving environment: "
+            "interactive chat + multi-turn prefix-reusing coding agents + heavy cold prefills + "
+            "sustained long-decode streams."
+        ),
+        "mode": "closed-loop",
+        "concurrency": 32,
+        "warmup_seconds": 15.0,
+        "duration_seconds": 90.0,
+        "drain_seconds": 20.0,
+        "stagger_seconds": 4.0,
+        "temperature": 0.0,
+        "classes": _mixed_classes(10, 12, 4, 6),
+    },
+    "realistic-prod": {
+        "name": "realistic-prod",
+        "description": (
+            "True production-like C=32 traffic mix: org-wide shared coding-agent tool schemas "
+            "(2K shared prefix + real assistant echo), log-skewed prompt lengths, realistic tool-exec "
+            "think times, sporadic 12K-26K RAG/repo prefills, and deep reasoning streams."
+        ),
+        "mode": "closed-loop",
+        "concurrency": 32,
+        "warmup_seconds": 15.0,
+        "duration_seconds": 120.0,
+        "drain_seconds": 25.0,
+        "stagger_seconds": 5.0,
+        "temperature": 0.0,
+        "classes": _mixed_classes(9, 14, 4, 5, prod=True),
+    },
+    "full-diagnostic": {
+        "name": "full-diagnostic",
+        "description": (
+            "Comprehensive 6-stage dev-regression gauntlet (~4.5 min total, or pass -d 25s for fast mode): "
+            "tests low-C responsiveness (C=4), raw decode ceiling (C=32), multi-turn prefix caching, "
+            "prefill-vs-decode HoL isolation, full C=32 mixed load, and KV pool pressure."
+        ),
+        "mode": "suite",
+        "warmup_seconds": 10.0,
+        "duration_seconds": 35.0,
+        "drain_seconds": 12.0,
+        "stagger_seconds": 2.0,
+        "temperature": 0.0,
+        # Top-level representative classes for scenario card summary
+        "classes": _mixed_classes(10, 12, 4, 6),
+        "suite_stages": [
+            {
+                "name": "interactive-c4",
+                "axis": "Low-C Responsiveness",
+                "concurrency": 4,
+                "warmup_seconds": 8.0,
+                "duration_seconds": 30.0,
+                "drain_seconds": 10.0,
+                "classes": _mixed_classes(2, 1, 0, 1)[:2] + [_mixed_classes(2, 1, 0, 1)[3]],
+            },
+            {
+                "name": "decode-c32",
+                "axis": "Raw Decode Scaling",
+                "concurrency": 32,
+                "warmup_seconds": 10.0,
+                "duration_seconds": 35.0,
+                "drain_seconds": 12.0,
+                "classes": [
+                    {
+                        "name": "long_decode",
+                        "weight": 32,
+                        "kind": "cold",
+                        "prompt_tokens": [512, 1024],
+                        "output_tokens": [420, 600],
+                        "think_time_ms": [0, 30],
+                    }
+                ],
+            },
+            {
+                "name": "prefix-agentic",
+                "axis": "Prefix Cache Reuse",
+                "concurrency": 16,
+                "warmup_seconds": 10.0,
+                "duration_seconds": 40.0,
+                "drain_seconds": 12.0,
+                "classes": [
+                    {
+                        "name": "agentic_multiturn",
+                        "weight": 16,
+                        "kind": "agentic_multiturn",
+                        "echo_assistant": True,
+                        "use_tools": True,
+                        "shared_prefix_pool": "gauntlet_agent",
+                        "shared_prefix_slots": 2,
+                        "shared_prefix_tokens": 2048,
+                        "prompt_tokens": [4500, 8500],
+                        "turn_delta_tokens": [300, 800],
+                        "turns_per_session": [6, 8],
+                        "output_tokens": [140, 280],
+                        "think_time_ms": [50, 200],
+                    }
+                ],
+            },
+            {
+                "name": "prefill-storm",
+                "axis": "Prefill/Decode Isolation",
+                "concurrency": 16,
+                "warmup_seconds": 10.0,
+                "duration_seconds": 35.0,
+                "drain_seconds": 15.0,
+                "classes": [
+                    {
+                        "name": "interactive",
+                        "weight": 12,
+                        "kind": "cold",
+                        "prompt_tokens": [512, 1200],
+                        "output_tokens": [220, 360],
+                        "think_time_ms": [0, 60],
+                    },
+                    {
+                        "name": "heavy_prefill",
+                        "weight": 4,
+                        "kind": "cold",
+                        "prompt_tokens": [14000, 26000],
+                        "output_tokens": [64, 128],
+                        "think_time_ms": [100, 300],
+                    },
+                ],
+            },
+            {
+                "name": "mixed-c32",
+                "axis": "Full Mixed-Load C=32",
+                "concurrency": 32,
+                "warmup_seconds": 10.0,
+                "duration_seconds": 45.0,
+                "drain_seconds": 15.0,
+                "classes": _mixed_classes(10, 12, 4, 6),
+            },
+            {
+                "name": "kv-pressure",
+                "axis": "KV & Memory Pressure",
+                "concurrency": 32,
+                "warmup_seconds": 10.0,
+                "duration_seconds": 40.0,
+                "drain_seconds": 15.0,
+                "classes": [
+                    {
+                        "name": "agentic_multiturn",
+                        "weight": 18,
+                        "kind": "agentic_multiturn",
+                        "echo_assistant": True,
+                        "use_tools": True,
+                        "shared_prefix_pool": "gauntlet_kv",
+                        "shared_prefix_slots": 2,
+                        "shared_prefix_tokens": 2048,
+                        "prompt_tokens": [8000, 14000],
+                        "turn_delta_tokens": [600, 1200],
+                        "turns_per_session": [4, 6],
+                        "output_tokens": [220, 420],
+                        "think_time_ms": [0, 100],
+                    },
+                    {
+                        "name": "heavy_prefill",
+                        "weight": 14,
+                        "kind": "cold",
+                        "prompt_tokens": [10000, 18000],
+                        "output_tokens": [200, 380],
+                        "think_time_ms": [0, 150],
+                    },
+                ],
+            },
+        ],
+    },
+    "mixed-c4": {
+        "name": "mixed-c4",
+        "description": (
+            "Low-concurrency C=4 mixed workload (1 interactive, 1 multi-turn agent, 1 heavy prefill, "
+            "1 long decode). Ideal for single-GPU, GB10/Spark, and fast interactive dev checks."
+        ),
+        "mode": "closed-loop",
+        "concurrency": 4,
+        "warmup_seconds": 10.0,
+        "duration_seconds": 75.0,
+        "drain_seconds": 15.0,
+        "stagger_seconds": 2.0,
+        "temperature": 0.0,
+        "classes": _mixed_classes(1, 1, 1, 1),
+    },
+    "mixed-c8": {
+        "name": "mixed-c8",
+        "description": (
+            "Moderate C=8 mixed workload (3 interactive, 3 multi-turn agents, 1 heavy prefill, "
+            "1 long decode). Great sweet spot for small teams and TP1/TP2/Spark testing."
+        ),
+        "mode": "closed-loop",
+        "concurrency": 8,
+        "warmup_seconds": 10.0,
+        "duration_seconds": 75.0,
+        "drain_seconds": 15.0,
+        "stagger_seconds": 2.5,
+        "temperature": 0.0,
+        "classes": _mixed_classes(3, 3, 1, 1),
+    },
+    "mixed-c16": {
+        "name": "mixed-c16",
+        "description": (
+            "Same realistic 4-class mixed workload scaled to C=16 "
+            "(ideal for single-GPU / smaller KV pool comparisons)."
+        ),
+        "mode": "closed-loop",
+        "concurrency": 16,
+        "warmup_seconds": 12.0,
+        "duration_seconds": 75.0,
+        "drain_seconds": 18.0,
+        "stagger_seconds": 3.0,
+        "temperature": 0.0,
+        "classes": _mixed_classes(5, 6, 2, 3),
+    },
+    "mixed-c64": {
+        "name": "mixed-c64",
+        "description": (
+            "High-concurrency C=64 mixed load to stress admission queueing, "
+            "KV page limits, and scheduler fairness."
+        ),
+        "mode": "closed-loop",
+        "concurrency": 64,
+        "warmup_seconds": 15.0,
+        "duration_seconds": 75.0,
+        "drain_seconds": 25.0,
+        "stagger_seconds": 5.0,
+        "temperature": 0.0,
+        "classes": _mixed_classes(20, 24, 8, 12),
+    },
+    "decode-saturation": {
+        "name": "decode-saturation",
+        "description": (
+            "Decode-heavy C=32 baseline (short prompts, sustained 512-token outputs). "
+            "Run alongside mixed-c32 to separate raw decode/speculation ceiling from prefill interference."
+        ),
+        "mode": "closed-loop",
+        "concurrency": 32,
+        "warmup_seconds": 12.0,
+        "duration_seconds": 60.0,
+        "drain_seconds": 15.0,
+        "stagger_seconds": 2.0,
+        "temperature": 0.0,
+        "classes": [
+            {
+                "name": "long_decode",
+                "weight": 32,
+                "kind": "cold",
+                "prompt_tokens": [512, 1024],
+                "output_tokens": [480, 640],
+                "think_time_ms": [0, 20],
+            },
+        ],
+    },
+    "prefill-storm": {
+        "name": "prefill-storm",
+        "description": (
+            "12 interactive decode lanes bombarded by 4 continuous 16K-28K cold prefill lanes. "
+            "Exposes chunked prefill head-of-line blocking and decode stall freezes."
+        ),
+        "mode": "closed-loop",
+        "concurrency": 16,
+        "warmup_seconds": 12.0,
+        "duration_seconds": 75.0,
+        "drain_seconds": 18.0,
+        "stagger_seconds": 3.0,
+        "temperature": 0.0,
+        "classes": [
+            {
+                "name": "interactive",
+                "weight": 12,
+                "kind": "cold",
+                "prompt_tokens": [512, 1200],
+                "output_tokens": [256, 400],
+                "think_time_ms": [0, 50],
+            },
+            {
+                "name": "heavy_prefill",
+                "weight": 4,
+                "kind": "cold",
+                "prompt_tokens": [14000, 28000],
+                "output_tokens": [64, 128],
+                "think_time_ms": [100, 300],
+            },
+        ],
+    },
+    "agentic-coding": {
+        "name": "agentic-coding",
+        "description": (
+            "C=24 multi-turn coding agent swarm with real assistant echo, shared 2K tool prefix, "
+            "and periodic repo-scale context loads."
+        ),
+        "mode": "closed-loop",
+        "concurrency": 24,
+        "warmup_seconds": 15.0,
+        "duration_seconds": 75.0,
+        "drain_seconds": 18.0,
+        "stagger_seconds": 3.0,
+        "temperature": 0.0,
+        "classes": [
+            {
+                "name": "agentic_multiturn",
+                "weight": 20,
+                "kind": "agentic_multiturn",
+                "echo_assistant": True,
+                "use_tools": True,
+                "shared_prefix_pool": "agentic_swarm",
+                "shared_prefix_slots": 2,
+                "shared_prefix_tokens": 2048,
+                "prompt_tokens": [4500, 9000],
+                "turn_delta_tokens": [400, 1000],
+                "turns_per_session": [5, 7],
+                "output_tokens": [160, 420],
+                "think_time_ms": [50, 200],
+            },
+            {
+                "name": "heavy_prefill",
+                "weight": 4,
+                "kind": "cold",
+                "prompt_tokens": [12000, 22000],
+                "output_tokens": [128, 256],
+                "think_time_ms": [200, 500],
+            },
+        ],
+    },
+    "kv-pressure": {
+        "name": "kv-pressure",
+        "description": (
+            "C=32 long-context pressure test (8K-16K prompts + long outputs) to test "
+            "KV pool saturation, prefix eviction, and host-cache offload."
+        ),
+        "mode": "closed-loop",
+        "concurrency": 32,
+        "warmup_seconds": 15.0,
+        "duration_seconds": 75.0,
+        "drain_seconds": 20.0,
+        "stagger_seconds": 5.0,
+        "temperature": 0.0,
+        "classes": [
+            {
+                "name": "agentic_multiturn",
+                "weight": 18,
+                "kind": "agentic_multiturn",
+                "echo_assistant": True,
+                "use_tools": True,
+                "shared_prefix_pool": "kv_pressure_pool",
+                "shared_prefix_slots": 2,
+                "shared_prefix_tokens": 2048,
+                "prompt_tokens": [8000, 14000],
+                "turn_delta_tokens": [600, 1400],
+                "turns_per_session": [4, 6],
+                "output_tokens": [256, 480],
+                "think_time_ms": [0, 100],
+            },
+            {
+                "name": "heavy_prefill",
+                "weight": 14,
+                "kind": "cold",
+                "prompt_tokens": [10000, 18000],
+                "output_tokens": [256, 440],
+                "think_time_ms": [0, 150],
+            },
+        ],
+    },
+    "mixed-open": {
+        "name": "mixed-open",
+        "description": (
+            "Open-loop Poisson arrival version of the realistic mixed workload "
+            "(default 3.0 req/s, cap 64 in-flight). Reveals true queueing collapse and queue wait."
+        ),
+        "mode": "open-loop",
+        "concurrency": 64,
+        "rps": 3.0,
+        "warmup_seconds": 12.0,
+        "duration_seconds": 75.0,
+        "drain_seconds": 20.0,
+        "stagger_seconds": 0.0,
+        "temperature": 0.0,
+        "classes": _mixed_classes(10, 12, 4, 6),
+    },
+    "sweep-quick": {
+        "name": "sweep-quick",
+        "description": (
+            "Fast ~2.5-minute staircase concurrency sweep (C=1, 4, 8, 16, 32; 22s measured each) "
+            "to map throughput scaling vs TTFT/TPOT degradation."
+        ),
+        "mode": "sweep",
+        "stages": [1, 4, 8, 16, 32],
+        "warmup_seconds": 6.0,
+        "duration_seconds": 22.0,
+        "drain_seconds": 10.0,
+        "stagger_seconds": 1.0,
+        "temperature": 0.0,
+        "classes": _mixed_classes(10, 12, 4, 6),
+    },
+}
+
+
+def load_scenario(name_or_path: str) -> dict[str, Any]:
+    """Load a built-in scenario by name or a custom scenario JSON file."""
+    if name_or_path in SCENARIOS:
+        return copy.deepcopy(SCENARIOS[name_or_path])
+    path = Path(name_or_path)
+    if path.is_file():
+        data = json.loads(path.read_text(encoding="utf-8"))
+        validate_scenario(data)
+        return data
+    known = ", ".join(sorted(SCENARIOS))
+    raise ValueError(f"Unknown scenario '{name_or_path}'. Built-in scenarios: {known}")
+
+
+def _validate_classes(classes: Any, ctx: str) -> None:
+    if not isinstance(classes, list) or not classes:
+        raise ValueError(f"{ctx} must define a non-empty 'classes' list")
+    for cls in classes:
+        for req_key in ("name", "weight", "prompt_tokens", "output_tokens"):
+            if req_key not in cls:
+                raise ValueError(f"{ctx} traffic class missing required key '{req_key}': {cls}")
+        if cls["weight"] <= 0:
+            raise ValueError(f"{ctx} traffic class weight must be positive: {cls['name']}")
+        for rng_key in ("prompt_tokens", "output_tokens"):
+            bounds = cls[rng_key]
+            if (
+                not isinstance(bounds, (list, tuple))
+                or len(bounds) != 2
+                or bounds[0] <= 0
+                or bounds[1] < bounds[0]
+            ):
+                raise ValueError(f"{ctx} invalid {rng_key} bounds for {cls['name']}: {bounds}")
+
+
+def validate_scenario(spec: dict[str, Any]) -> None:
+    if not isinstance(spec, dict):
+        raise ValueError("Scenario must be a JSON object")
+    mode = spec.get("mode")
+    if mode not in ("closed-loop", "open-loop", "sweep", "suite"):
+        raise ValueError("Scenario 'mode' must be 'closed-loop', 'open-loop', 'sweep', or 'suite'")
+    if mode == "suite":
+        sstages = spec.get("suite_stages")
+        if not isinstance(sstages, list) or not sstages:
+            raise ValueError("Suite scenario must define non-empty 'suite_stages'")
+        for st in sstages:
+            if not isinstance(st, dict) or not st.get("name"):
+                raise ValueError("Each suite stage must define a 'name'")
+            if int(st.get("concurrency", 0)) <= 0:
+                raise ValueError(f"Suite stage {st['name']} concurrency must be > 0")
+            _validate_classes(st.get("classes"), f"Suite stage {st['name']}")
+    else:
+        _validate_classes(spec.get("classes"), "Scenario")
+    if mode == "sweep":
+        stages = spec.get("stages")
+        if not isinstance(stages, list) or not stages or any(int(c) <= 0 for c in stages):
+            raise ValueError("Sweep scenario must define non-empty positive integer 'stages'")
+    if mode in ("closed-loop", "open-loop") and int(spec.get("concurrency", 0)) <= 0:
+        raise ValueError("Scenario 'concurrency' must be > 0")
+    if mode == "open-loop" and float(spec.get("rps", 0)) <= 0:
+        raise ValueError("Open-loop scenario 'rps' must be > 0")
+
+
+def assign_lanes(classes: list[dict[str, Any]], concurrency: int) -> list[dict[str, Any]]:
+    """Deterministically map `concurrency` lanes onto traffic classes by weight.
+
+    Uses largest-remainder apportionment so every class with weight gets an exact
+    proportional share, then interleaves classes across lane IDs so stagger ramp
+    starts a balanced mix immediately.
+    """
+    if concurrency <= 0:
+        raise ValueError("concurrency must be >= 1")
+    total_w = sum(c["weight"] for c in classes)
+    exact = [(c["weight"] * concurrency) / total_w for c in classes]
+    counts = [int(x) for x in exact]
+    remainder = concurrency - sum(counts)
+    order = sorted(range(len(classes)), key=lambda i: (exact[i] - counts[i], classes[i]["weight"]), reverse=True)
+    for i in order[:remainder]:
+        counts[i] += 1
+
+    # Round-robin interleave so early lanes get a representative mix even at small C.
+    assigned: list[dict[str, Any]] = []
+    remaining = list(counts)
+    while len(assigned) < concurrency:
+        for idx, cls in enumerate(classes):
+            if remaining[idx] > 0:
+                assigned.append(cls)
+                remaining[idx] -= 1
+                if len(assigned) == concurrency:
+                    break
+    return assigned

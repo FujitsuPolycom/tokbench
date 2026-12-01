@@ -1,0 +1,642 @@
+"""Self-contained, zero-CDN HTML visual report generator for single & side-by-side runs."""
+
+from __future__ import annotations
+
+import html
+from pathlib import Path
+from typing import Any
+
+from .compare import audit_comparability
+from .telemetry import flare_kv_stats
+
+_PALETTE = ("#38bdf8", "#f97316", "#a78bfa", "#34d399", "#fb7185", "#facc15")
+
+
+def _esc(text: Any) -> str:
+    return html.escape(str(text), quote=True)
+
+
+def _fmt(val: float | int | None, digits: int = 1, suffix: str = "") -> str:
+    if val is None:
+        return "-"
+    if isinstance(val, int) and digits == 0:
+        return f"{val:,}{suffix}"
+    return f"{val:,.{digits}f}{suffix}"
+
+
+def _delta_badge(base: float | None, cand: float | None, *, lower_is_better: bool = False) -> str:
+    if base is None or cand is None or base == 0:
+        return ""
+    pct = (cand - base) / abs(base) * 100.0
+    sign = "+" if pct >= 0 else ""
+    if abs(pct) < 1.0:
+        cls = "badge-neutral"
+    else:
+        good = (pct < 0) if lower_is_better else (pct > 0)
+        cls = "badge-good" if good else "badge-bad"
+    return f'<span class="delta-badge {cls}">{sign}{pct:.1f}%</span>'
+
+
+def _svg_timeline_chart(artifacts: list[dict[str, Any]]) -> str:
+    """Line chart of 1-second output tok/s across runs, plus active concurrency."""
+    w, h = 920, 290
+    pad_l, pad_r, pad_t, pad_b = 62, 54, 24, 38
+    pw, ph = w - pad_l - pad_r, h - pad_t - pad_b
+
+    max_t = 1
+    max_y = 10.0
+    max_c = 1
+    for a in artifacts:
+        tl = a["primary"].get("timeline") or []
+        if tl:
+            max_t = max(max_t, tl[-1]["t_s"])
+            max_y = max(max_y, max(pt["output_tok_s"] for pt in tl))
+            max_c = max(max_c, max(pt["active_requests"] for pt in tl))
+    max_y *= 1.12
+    max_c = max(1, int(max_c * 1.15))
+
+    def sx(t: float) -> float:
+        return pad_l + (t / max(1, max_t)) * pw
+
+    def sy(y: float) -> float:
+        return pad_t + ph - (y / max(1e-6, max_y)) * ph
+
+    def sy_c(c: float) -> float:
+        return pad_t + ph - (c / max(1.0, float(max_c))) * ph
+
+    parts = [f'<svg viewBox="0 0 {w} {h}" class="chart-svg" role="img" aria-label="Throughput timeline">']
+    # Horizontal grid
+    for i in range(5):
+        frac = i / 4.0
+        yv = max_y * frac
+        yy = sy(yv)
+        parts.append(f'<line x1="{pad_l}" y1="{yy:.1f}" x2="{w - pad_r}" y2="{yy:.1f}" stroke="#263144" stroke-width="1"/>')
+        parts.append(f'<text x="{pad_l - 8}" y="{yy + 4:.1f}" text-anchor="end" fill="#94a3b8" font-size="11">{yv:,.0f}</text>')
+        cv = max_c * frac
+        parts.append(f'<text x="{w - pad_r + 8}" y="{yy + 4:.1f}" text-anchor="start" fill="#64748b" font-size="10">C={cv:.0f}</text>')
+
+    # X axis ticks
+    tick_step = max(1, max_t // 8)
+    for t in range(0, max_t + 1, tick_step):
+        xx = sx(t)
+        parts.append(f'<line x1="{xx:.1f}" y1="{pad_t}" x2="{xx:.1f}" y2="{pad_t + ph}" stroke="#1e293b" stroke-width="1"/>')
+        parts.append(f'<text x="{xx:.1f}" y="{h - 12}" text-anchor="middle" fill="#94a3b8" font-size="11">{t}s</text>')
+
+    # Plot each run
+    for idx, a in enumerate(artifacts):
+        color = _PALETTE[idx % len(_PALETTE)]
+        tl = a["primary"].get("timeline") or []
+        if not tl:
+            continue
+        if len(tl) == 1:
+            parts.append(f'<circle cx="{sx(tl[0]["t_s"]):.1f}" cy="{sy(tl[0]["output_tok_s"]):.1f}" r="4" fill="{color}"/>')
+        else:
+            pts_tok = " ".join(f"{sx(pt['t_s']):.1f},{sy(pt['output_tok_s']):.1f}" for pt in tl)
+            pts_act = " ".join(f"{sx(pt['t_s']):.1f},{sy_c(pt['active_requests']):.1f}" for pt in tl)
+            if len(artifacts) == 1:
+                area = f"{sx(tl[0]['t_s']):.1f},{pad_t + ph:.1f} {pts_tok} {sx(tl[-1]['t_s']):.1f},{pad_t + ph:.1f}"
+                parts.append(f'<polygon points="{area}" fill="{color}" fill-opacity="0.12"/>')
+            parts.append(f'<polyline fill="none" stroke="{color}" stroke-width="1.3" stroke-dasharray="4 3" stroke-opacity="0.55" points="{pts_act}"/>')
+            parts.append(f'<polyline fill="none" stroke="{color}" stroke-width="2.4" points="{pts_tok}"/>')
+
+    parts.append(f'<text x="{pad_l}" y="14" fill="#cbd5e1" font-size="11" font-weight="600">Output tok/s (solid) &amp; Active In-Flight Concurrency (dashed)</text>')
+    parts.append("</svg>")
+    return "\n".join(parts)
+
+
+def _svg_class_ttft_chart(artifacts: list[dict[str, Any]]) -> str:
+    """Grouped bar chart of per-traffic-class TTFT p50 and p99."""
+    classes = sorted({c for a in artifacts for c in a["primary"].get("by_class", {})})
+    if not classes:
+        return "<p class='muted'>No per-class TTFT data.</p>"
+
+    w, h = 920, 270
+    pad_l, pad_r, pad_t, pad_b = 62, 24, 28, 48
+    pw, ph = w - pad_l - pad_r, h - pad_t - pad_b
+
+    max_ms = 50.0
+    for a in artifacts:
+        for c in classes:
+            cd = a["primary"]["by_class"].get(c) or {}
+            v99 = (cd.get("ttft_ms") or {}).get("p99") or 0.0
+            v50 = (cd.get("ttft_ms") or {}).get("p50") or 0.0
+            max_ms = max(max_ms, v99, v50)
+    max_ms *= 1.15
+
+    def sy(v: float) -> float:
+        return pad_t + ph - (v / max(1e-6, max_ms)) * ph
+
+    parts = [f'<svg viewBox="0 0 {w} {h}" class="chart-svg" role="img" aria-label="Per-class TTFT">']
+    for i in range(5):
+        yv = max_ms * (i / 4.0)
+        yy = sy(yv)
+        parts.append(f'<line x1="{pad_l}" y1="{yy:.1f}" x2="{w - pad_r}" y2="{yy:.1f}" stroke="#263144" stroke-width="1"/>')
+        parts.append(f'<text x="{pad_l - 8}" y="{yy + 4:.1f}" text-anchor="end" fill="#94a3b8" font-size="11">{yv:,.0f}ms</text>')
+
+    group_w = pw / len(classes)
+    bar_slot = min(44.0, (group_w * 0.78) / max(1, len(artifacts)))
+
+    for ci, cname in enumerate(classes):
+        gx = pad_l + ci * group_w
+        cx = gx + group_w / 2.0
+        parts.append(f'<text x="{cx:.1f}" y="{h - 14}" text-anchor="middle" fill="#e2e8f0" font-size="12" font-weight="600">{_esc(cname)}</text>')
+        total_bars_w = bar_slot * len(artifacts)
+        start_x = cx - total_bars_w / 2.0
+        for ai, a in enumerate(artifacts):
+            color = _PALETTE[ai % len(_PALETTE)]
+            cd = a["primary"]["by_class"].get(cname) or {}
+            p50 = (cd.get("ttft_ms") or {}).get("p50")
+            p99 = (cd.get("ttft_ms") or {}).get("p99")
+            bx = start_x + ai * bar_slot + 2
+            bw = max(6.0, bar_slot - 6)
+            if p99 is not None:
+                y99 = sy(p99)
+                h99 = max(1.0, (pad_t + ph) - y99)
+                parts.append(f'<rect x="{bx:.1f}" y="{y99:.1f}" width="{bw:.1f}" height="{h99:.1f}" rx="3" fill="{color}" fill-opacity="0.32" stroke="{color}" stroke-width="1"/>')
+                parts.append(f'<text x="{bx + bw / 2:.1f}" y="{max(pad_t + 10, y99 - 4):.1f}" text-anchor="middle" fill="#cbd5e1" font-size="9">{p99:.0f}</text>')
+            if p50 is not None:
+                y50 = sy(p50)
+                h50 = max(1.0, (pad_t + ph) - y50)
+                parts.append(f'<rect x="{bx:.1f}" y="{y50:.1f}" width="{bw:.1f}" height="{h50:.1f}" rx="3" fill="{color}" fill-opacity="0.92"/>')
+
+    parts.append(f'<text x="{pad_l}" y="15" fill="#cbd5e1" font-size="11" font-weight="600">TTFT by Traffic Class — Solid bar = p50, Translucent outline = p99 (ms)</text>')
+    parts.append("</svg>")
+    return "\n".join(parts)
+
+
+def _svg_itl_histogram(artifacts: list[dict[str, Any]]) -> str:
+    """Normalized ITL & Decode Stall bucket distribution (% of inter-token gaps)."""
+    buckets = (
+        ("lt_20ms", "<20ms"),
+        ("20_50ms", "20-50ms"),
+        ("50_100ms", "50-100ms"),
+        ("100_250ms", "100-250ms"),
+        ("250_500ms", "250-500ms"),
+        ("500_1000ms", "0.5-1.0s"),
+        ("gt_1000ms", ">1.0s"),
+    )
+    w, h = 920, 250
+    pad_l, pad_r, pad_t, pad_b = 56, 20, 28, 42
+    pw, ph = w - pad_l - pad_r, h - pad_t - pad_b
+
+    pct_series: list[list[float]] = []
+    max_pct = 10.0
+    using_burst = False
+    for a in artifacts:
+        b_hist = a["primary"]["latency"].get("burst_gap_histogram")
+        if b_hist and sum(b_hist.values()) > 0:
+            hist = b_hist
+            using_burst = True
+        else:
+            hist = a["primary"]["latency"].get("itl_histogram") or {}
+        total = max(1, sum(hist.values()))
+        vals = [hist.get(k, 0) / total * 100.0 for k, _ in buckets]
+        max_pct = max(max_pct, max(vals))
+        pct_series.append(vals)
+    max_pct = min(100.0, max_pct * 1.15)
+
+    def sy(v: float) -> float:
+        return pad_t + ph - (v / max(1e-6, max_pct)) * ph
+
+    parts = [f'<svg viewBox="0 0 {w} {h}" class="chart-svg" role="img" aria-label="ITL and Stall Histogram">']
+    for i in range(5):
+        yv = max_pct * (i / 4.0)
+        yy = sy(yv)
+        parts.append(f'<line x1="{pad_l}" y1="{yy:.1f}" x2="{w - pad_r}" y2="{yy:.1f}" stroke="#263144" stroke-width="1"/>')
+        parts.append(f'<text x="{pad_l - 8}" y="{yy + 4:.1f}" text-anchor="end" fill="#94a3b8" font-size="11">{yv:.0f}%</text>')
+
+    # Shade stall zone (>= 250ms)
+    group_w = pw / len(buckets)
+    stall_x = pad_l + 4 * group_w
+    parts.append(f'<rect x="{stall_x:.1f}" y="{pad_t}" width="{3 * group_w:.1f}" height="{ph}" fill="#ef4444" fill-opacity="0.07"/>')
+    parts.append(f'<text x="{stall_x + 6:.1f}" y="{pad_t + 13}" fill="#fca5a5" font-size="10" font-weight="600">STALL ZONE (&gt;250ms)</text>')
+
+    bar_slot = min(36.0, (group_w * 0.76) / max(1, len(artifacts)))
+    for bi, (_, blabel) in enumerate(buckets):
+        gx = pad_l + bi * group_w
+        cx = gx + group_w / 2.0
+        parts.append(f'<text x="{cx:.1f}" y="{h - 14}" text-anchor="middle" fill="#cbd5e1" font-size="11">{blabel}</text>')
+        start_x = cx - (bar_slot * len(artifacts)) / 2.0
+        for ai, vals in enumerate(pct_series):
+            color = _PALETTE[ai % len(_PALETTE)]
+            v = vals[bi]
+            bx = start_x + ai * bar_slot + 1.5
+            bw = max(5.0, bar_slot - 3)
+            yy = sy(v)
+            bh = max(0.0, (pad_t + ph) - yy)
+            if bh > 0.5:
+                parts.append(f'<rect x="{bx:.1f}" y="{yy:.1f}" width="{bw:.1f}" height="{bh:.1f}" rx="2" fill="{color}" fill-opacity="0.88"/>')
+
+    hist_title = (
+        "Step / Burst Cadence &amp; Decode Stall Histogram (% of inter-step gaps &ge;1ms)"
+        if using_burst
+        else "Inter-Token Latency (ITL) &amp; Decode Stall Histogram (% of inter-chunk gaps)"
+    )
+    parts.append(f'<text x="{pad_l}" y="15" fill="#cbd5e1" font-size="11" font-weight="600">{hist_title}</text>')
+    parts.append("</svg>")
+    return "\n".join(parts)
+
+
+def _svg_flare_telemetry_chart(artifact: dict[str, Any], color: str) -> str:
+    """Plot Flare active slots, pending queue, and KV occupancy over time."""
+    tel = artifact["primary"].get("telemetry") or {}
+    samples = [s for s in (tel.get("samples") or []) if 0.0 <= s.get("t_s", -1) <= artifact["primary"]["measure_seconds"]]
+    if not samples:
+        return ""
+    w, h = 920, 220
+    pad_l, pad_r, pad_t, pad_b = 56, 56, 26, 36
+    pw, ph = w - pad_l - pad_r, h - pad_t - pad_b
+
+    max_t = max(1.0, samples[-1]["t_s"])
+    max_slots = max(1.0, max(max(s["data"].get("active", 0), s["data"].get("pending", 0)) for s in samples) * 1.15)
+
+    def sx(t: float) -> float:
+        return pad_l + (t / max_t) * pw
+
+    def sy_s(v: float) -> float:
+        return pad_t + ph - (v / max_slots) * ph
+
+    def sy_pct(v: float) -> float:
+        return pad_t + ph - (min(100.0, max(0.0, v)) / 100.0) * ph
+
+    parts = [f'<svg viewBox="0 0 {w} {h}" class="chart-svg" role="img" aria-label="Flare Helios telemetry">']
+    for i in range(5):
+        frac = i / 4.0
+        yy = pad_t + ph * (1.0 - frac)
+        parts.append(f'<line x1="{pad_l}" y1="{yy:.1f}" x2="{w - pad_r}" y2="{yy:.1f}" stroke="#263144" stroke-width="1"/>')
+        parts.append(f'<text x="{pad_l - 8}" y="{yy + 4:.1f}" text-anchor="end" fill="#94a3b8" font-size="10">{max_slots * frac:.0f}</text>')
+        parts.append(f'<text x="{w - pad_r + 8}" y="{yy + 4:.1f}" text-anchor="start" fill="#a78bfa" font-size="10">{frac * 100:.0f}%</text>')
+
+    if len(samples) == 1:
+        s0 = samples[0]
+        kv0 = flare_kv_stats(s0["data"])["allocated_pct"] or 0.0
+        parts.append(f'<circle cx="{sx(s0["t_s"]):.1f}" cy="{sy_s(s0["data"].get("active", 0)):.1f}" r="4" fill="{color}"/>')
+        parts.append(f'<circle cx="{sx(s0["t_s"]):.1f}" cy="{sy_pct(kv0):.1f}" r="4" fill="#a78bfa"/>')
+    else:
+        act_pts = " ".join(f"{sx(s['t_s']):.1f},{sy_s(s['data'].get('active', 0)):.1f}" for s in samples)
+        pend_pts = " ".join(f"{sx(s['t_s']):.1f},{sy_s(s['data'].get('pending', 0)):.1f}" for s in samples)
+        kv_pts = " ".join(
+            f"{sx(s['t_s']):.1f},{sy_pct(flare_kv_stats(s['data'])['allocated_pct'] or 0.0):.1f}"
+            for s in samples
+        )
+        parts.append(f'<polyline fill="none" stroke="{color}" stroke-width="2.2" points="{act_pts}"/>')
+        parts.append(f'<polyline fill="none" stroke="#fb7185" stroke-width="2.0" points="{pend_pts}"/>')
+        parts.append(f'<polyline fill="none" stroke="#a78bfa" stroke-width="1.8" stroke-dasharray="5 3" points="{kv_pts}"/>')
+    parts.append(f'<text x="{pad_l}" y="15" fill="#cbd5e1" font-size="11" font-weight="600">Helios Internals — Active Slots (blue), Pending Queue (red), Allocated KV Pool % (purple dashed)</text>')
+    parts.append("</svg>")
+    return "\n".join(parts)
+
+
+def render_html_report(artifacts: list[dict[str, Any]]) -> str:
+    """Render a complete, zero-CDN standalone HTML report for 1+ artifacts."""
+    if not artifacts:
+        raise ValueError("render_html_report requires at least one artifact")
+
+    is_cmp = len(artifacts) >= 2
+    title = (
+        f"tokbench Comparison — {' vs '.join(a['meta']['label'] for a in artifacts)}"
+        if is_cmp
+        else f"tokbench — {artifacts[0]['meta']['label']}"
+    )
+
+    audit = audit_comparability(artifacts) if is_cmp else []
+
+    # Legend pills
+    legend_html = "".join(
+        f'<span class="legend-pill"><span class="swatch" style="background:{_PALETTE[i % len(_PALETTE)]}"></span>'
+        f'{_esc(a["meta"]["label"])} <span class="muted">({_esc(a["meta"]["engine_detected"])} · {_esc(a["meta"]["model"])})</span></span>'
+        for i, a in enumerate(artifacts)
+    )
+
+    # Audit banner
+    audit_html = ""
+    if audit:
+        items = "".join(
+            f'<div class="audit-row audit-{_esc(c["level"].lower())}">'
+            f'<span class="audit-tag">{_esc(c["level"])}</span>'
+            f'<strong>{_esc(c["check"])}</strong>: {_esc(c["detail"])}</div>'
+            for c in audit
+        )
+        audit_html = f'<section class="card"><h2>Comparability Audit</h2>{items}</section>'
+
+    # KPI cards
+    p0 = artifacts[0]["primary"]
+    p1 = artifacts[1]["primary"] if len(artifacts) == 2 else None
+
+    def kpi_card(label: str, v0: Any, v1: Any, *, digits: int = 1, suffix: str = "", lower_is_better: bool = False) -> str:
+        if len(artifacts) == 1:
+            return (
+                f'<div class="kpi"><div class="kpi-label">{_esc(label)}</div>'
+                f'<div class="kpi-val">{_fmt(v0, digits, suffix)}</div></div>'
+            )
+        if len(artifacts) == 2:
+            badge = _delta_badge(v0, v1, lower_is_better=lower_is_better)
+            return (
+                f'<div class="kpi"><div class="kpi-label">{_esc(label)} {badge}</div>'
+                f'<div class="kpi-pair">'
+                f'<div><span class="dot" style="background:{_PALETTE[0]}"></span><strong>{_fmt(v0, digits, suffix)}</strong></div>'
+                f'<div><span class="dot" style="background:{_PALETTE[1]}"></span><strong>{_fmt(v1, digits, suffix)}</strong></div>'
+                f'</div></div>'
+            )
+        vals = "".join(
+            f'<div><span class="dot" style="background:{_PALETTE[i % len(_PALETTE)]}"></span>'
+            f'<strong>{_fmt(v, digits, suffix)}</strong></div>'
+            for i, v in enumerate(v0)
+        )
+        return f'<div class="kpi"><div class="kpi-label">{_esc(label)}</div><div class="kpi-pair">{vals}</div></div>'
+
+    def extract_all(fn: Any) -> tuple[Any, Any]:
+        if len(artifacts) <= 2:
+            return fn(p0), (fn(p1) if p1 else None)
+        return [fn(a["primary"]) for a in artifacts], None
+
+    def _med_tpot(p: dict[str, Any]) -> Any:
+        v = p["latency"].get("median_tpot_ms")
+        if v is not None:
+            return v
+        u50 = (p["throughput"].get("user_decode_tok_s") or {}).get("p50")
+        return round(1000.0 / u50, 2) if u50 and u50 > 0 else None
+
+    def _step_lat(p: dict[str, Any], k: str) -> Any:
+        bg = p["latency"].get("burst_gap_ms") or {}
+        return bg.get(k) if bg.get("count") else p["latency"]["itl_ms"].get(k)
+
+    kpi_specs = [
+        ("Output Throughput", lambda p: p["throughput"]["in_window_output_tok_s"], 1, " tok/s", False),
+        ("Per-User Speed p50", lambda p: (p["throughput"].get("user_decode_tok_s") or {}).get("p50"), 1, " tok/s", False),
+        ("Median TPOT", _med_tpot, 1, " ms/tok", True),
+        ("SLO Goodput", lambda p: p["throughput"].get("slo_goodput_pct"), 1, "%", False),
+        ("Prefill Throughput", lambda p: p["throughput"]["in_window_prefill_tok_s"], 0, " tok/s", False),
+        ("TTFT p50", lambda p: p["latency"]["ttft_ms"]["p50"], 1, " ms", True),
+        ("TTFT p99", lambda p: p["latency"]["ttft_ms"]["p99"], 1, " ms", True),
+        ("Decode Time Stalled", lambda p: p["latency"]["stalls"]["pct_decode_time_stalled_gt_250ms"], 1, "%", True),
+    ]
+    kpis_html = "".join(
+        kpi_card(lbl, *extract_all(fn), digits=d, suffix=s, lower_is_better=lib)
+        for lbl, fn, d, s, lib in kpi_specs
+    )
+
+    # Detailed table
+    table_metrics = [
+        ("Output tok/s (in-window)", lambda p: p["throughput"]["in_window_output_tok_s"], 1, "", False),
+        ("Per-user speed p50 (tok/s)", lambda p: (p["throughput"].get("user_decode_tok_s") or {}).get("p50"), 1, "", False),
+        ("Per-user speed p10 (tok/s)", lambda p: (p["throughput"].get("user_decode_tok_s") or {}).get("p10"), 1, "", False),
+        ("Median TPOT (ms/tok)", _med_tpot, 1, "", True),
+        ("SLO goodput %", lambda p: p["throughput"].get("slo_goodput_pct"), 1, "%", False),
+        ("Prefill tok/s (total)", lambda p: p["throughput"]["in_window_prefill_tok_s"], 0, "", False),
+        ("Prefill tok/s (uncached)", lambda p: p["throughput"]["in_window_uncached_prefill_tok_s"], 0, "", False),
+        ("Requests / min", lambda p: p["throughput"]["completed_requests_per_min"], 1, "", False),
+        ("TTFT p50 (ms)", lambda p: p["latency"]["ttft_ms"]["p50"], 1, "", True),
+        ("TTFT p90 (ms)", lambda p: p["latency"]["ttft_ms"]["p90"], 1, "", True),
+        ("TTFT p99 (ms)", lambda p: p["latency"]["ttft_ms"]["p99"], 1, "", True),
+        ("Step/Burst cadence p50 (ms)", lambda p: _step_lat(p, "p50"), 1, "", True),
+        ("Step/Burst cadence p99 (ms)", lambda p: _step_lat(p, "p99"), 1, "", True),
+        ("Stalls > 250ms", lambda p: p["latency"]["stalls"]["gt_250ms"], 0, "", True),
+        ("Stalls > 1000ms", lambda p: p["latency"]["stalls"]["gt_1000ms"], 0, "", True),
+        ("Avg prompt tokens", lambda p: p["comparability"]["avg_prompt_tokens"], 0, "", False),
+        ("Avg output tokens", lambda p: p["comparability"]["avg_completion_tokens"], 0, "", False),
+        ("Reported cache hit %", lambda p: p["comparability"]["reported_cache_hit_pct"], 1, "%", False),
+        ("Early EOS %", lambda p: p["comparability"]["early_eos_pct"], 1, "%", False),
+        ("Error rate %", lambda p: p["comparability"]["error_rate_pct"], 2, "%", True),
+    ]
+    th_cols = "".join(f"<th>{_esc(a['meta']['label'])}</th>" for a in artifacts)
+    if len(artifacts) == 2:
+        th_cols += "<th>Delta (B vs A)</th>"
+
+    tr_rows = []
+    for m_label, fn, digs, suf, lib in table_metrics:
+        vals = [fn(a["primary"]) for a in artifacts]
+        tds = "".join(f"<td>{_fmt(v, digs, suf)}</td>" for v in vals)
+        if len(artifacts) == 2:
+            tds += f"<td>{_delta_badge(vals[0], vals[1], lower_is_better=lib)}</td>"
+        tr_rows.append(f"<tr><td>{_esc(m_label)}</td>{tds}</tr>")
+
+    # Full-Diagnostic Suite Scorecard & Multi-Stage Tables + Engine-Agnostic Client Diagnostics
+    extra_sections: list[str] = []
+    for a in artifacts:
+        sc_list = a.get("suite_scorecard") or []
+        if sc_list:
+            sc_rows = "".join(
+                f'<div class="audit-row audit-{"pass" if s["grade"] == "STRONG" else ("warn" if s["grade"] == "OK" else "fail")}">'
+                f'<span class="audit-tag">{_esc(s["grade"])}</span>'
+                f'<strong>{_esc(s["axis"])}</strong> ({_esc(s["stage"])}, C={s["concurrency"]}): {_esc(s["note"])}</div>'
+                for s in sc_list
+            )
+            extra_sections.append(
+                f'<section class="card"><h2>Full-Diagnostic Engine Scorecard — {_esc(a["meta"]["label"])}</h2>{sc_rows}</section>'
+            )
+        if len(a.get("stages") or []) > 1:
+            st_rows = []
+            for st in a["stages"]:
+                stp, slat, scmp = st["throughput"], st["latency"], st["comparability"]
+                st_rows.append(
+                    f"<tr><td>{_esc(st['stage_name'])}</td>"
+                    f"<td>{_fmt(stp['in_window_output_tok_s'], 1)}</td>"
+                    f"<td>{_fmt((stp.get('user_decode_tok_s') or {}).get('p50'), 1)}</td>"
+                    f"<td>{_fmt(slat['ttft_ms']['p50'], 1, 'ms')}</td>"
+                    f"<td>{_fmt(slat['ttft_ms']['p99'], 1, 'ms')}</td>"
+                    f"<td>{_fmt(slat['stalls'].get('pct_decode_time_stalled_gt_250ms'), 1, '%')}</td>"
+                    f"<td>{_fmt(scmp.get('reported_cache_hit_pct'), 1, '%')}</td>"
+                    f"<td>{_fmt(stp.get('slo_goodput_pct'), 1, '%')}</td>"
+                    f"<td>{_fmt(scmp['error_rate_pct'], 1, '%')}</td></tr>"
+                )
+            extra_sections.append(
+                f'<section class="card"><h2>Multi-Stage Breakdown — {_esc(a["meta"]["label"])}</h2>'
+                f'<table><thead><tr><th>Stage</th><th>Out tok/s</th><th>User p50</th><th>TTFT p50</th>'
+                f'<th>TTFT p99</th><th>Stalled %</th><th>Cache %</th><th>SLO %</th><th>Err %</th></tr></thead>'
+                f'<tbody>{"".join(st_rows)}</tbody></table></section>'
+            )
+        c_diags = a["primary"].get("client_diagnostics") or []
+        if c_diags:
+            cd_rows = "".join(
+                f'<div class="audit-row audit-{_esc(d["severity"].lower())}">'
+                f'<span class="audit-tag">{_esc(d["severity"].upper())}</span>'
+                f'<strong>{_esc(d["area"])}</strong>: {_esc(d["message"])}</div>'
+                for d in c_diags
+            )
+            extra_sections.append(
+                f'<section class="card"><h2>Workload Diagnostics — {_esc(a["meta"]["label"])}</h2>{cd_rows}</section>'
+            )
+
+    # Flare internal telemetry panels
+    flare_sections: list[str] = []
+    for idx, a in enumerate(artifacts):
+        tel = a["primary"].get("telemetry") or {}
+        if tel.get("engine_detected") == "flare" and tel.get("summary"):
+            fs = tel["summary"]
+            findings = "".join(
+                f'<div class="audit-row audit-{_esc(f["severity"])}">'
+                f'<span class="audit-tag">{_esc(f["severity"].upper())}</span>'
+                f'<strong>{_esc(f["area"])}</strong>: {_esc(f["message"])}</div>'
+                for f in tel.get("diagnostics", [])
+            )
+            chart = _svg_flare_telemetry_chart(a, _PALETTE[idx % len(_PALETTE)])
+            flare_sections.append(
+                f'<section class="card">'
+                f'<h2>Flare Helios Internal Diagnostics — {_esc(a["meta"]["label"])}</h2>'
+                f'<div class="kpi-grid kpi-grid-sm">'
+                f'<div class="kpi"><div class="kpi-label">Active / Pending Slots</div><div class="kpi-val">{fs["avg_active_slots"]:.1f} / {fs["avg_pending_queue"]:.1f}</div></div>'
+                f'<div class="kpi"><div class="kpi-label">GPU Replay Busy</div><div class="kpi-val">{fs["gpu_busy_pct"]:.1f}%</div></div>'
+                f'<div class="kpi"><div class="kpi-label">RAM PLE Wait (% GPU)</div><div class="kpi-val">{fs["ple_readiness_wait_pct_of_gpu"]:.2f}%</div></div>'
+                f'<div class="kpi"><div class="kpi-label">Peak KV Occupancy</div><div class="kpi-val">{_fmt(fs["peak_kv_occupancy_pct"], 1, "%")}</div></div>'
+                f'<div class="kpi"><div class="kpi-label">Draft Acceptance</div><div class="kpi-val">{_fmt(fs["draft_acceptance_rate"] * 100 if fs["draft_acceptance_rate"] is not None else None, 1, "%")}</div></div>'
+                f'<div class="kpi"><div class="kpi-label">Prefix Reuse</div><div class="kpi-val">{fs["prefix_reuse_pct"]:.1f}%</div></div>'
+                f'</div>'
+                f'{chart}'
+                f'<div style="margin-top:12px">{findings}</div>'
+                f'</section>'
+            )
+
+    # Rolling checkpoint progression tables (when present)
+    checkpoint_sections: list[str] = []
+    for a in artifacts:
+        cps = a["primary"].get("checkpoints") or []
+        if not cps:
+            continue
+        cp_rows = []
+        for cp in cps:
+            kv = (cp.get("flare") or {}).get("avg_kv_pct")
+            cp_rows.append(
+                f"<tr><td>{_esc(cp['label'])}</td>"
+                f"<td>{_fmt(cp['interval_output_tok_s'], 1)}</td>"
+                f"<td>{_fmt(cp['cumulative_output_tok_s'], 1)}</td>"
+                f"<td>{_fmt(cp['interval_prefill_tok_s'], 0)}</td>"
+                f"<td>{_fmt(cp['interval_ttft_p50_ms'], 1, 'ms')}</td>"
+                f"<td>{_fmt(cp['interval_ttft_p99_ms'], 1, 'ms')}</td>"
+                f"<td>{_fmt(cp['interval_itl_p50_ms'], 1, 'ms')}</td>"
+                f"<td>{_fmt(cp['interval_stalls_gt_250ms'], 0)}</td>"
+                f"<td>{_fmt(kv, 1, '%')}</td></tr>"
+            )
+        checkpoint_sections.append(
+            f'<section class="card">'
+            f'<h2>Rolling Checkpoints — {_esc(a["meta"]["label"])}</h2>'
+            f'<table><thead><tr><th>Interval</th><th>Int tok/s</th><th>Cum tok/s</th>'
+            f'<th>Prefill/s</th><th>TTFT p50</th><th>TTFT p99</th><th>ITL p50</th>'
+            f'<th>Stalls &gt;250ms</th><th>Avg KV%</th></tr></thead>'
+            f'<tbody>{"".join(cp_rows)}</tbody></table></section>'
+        )
+
+    cfg0 = artifacts[0]["config"]
+    meta_subtitle = (
+        f"Scenario: {cfg0['scenario_name']} ({cfg0['mode']}) · "
+        f"Seed: {cfg0['seed']} · Fingerprint: {cfg0['workload_fingerprint']} · "
+        f"Window: {artifacts[0]['primary']['measure_seconds']}s"
+    )
+
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width,initial-scale=1"/>
+<title>{_esc(title)}</title>
+<style>
+  :root {{
+    --bg: #0b1120; --card: #111827; --border: #1f2937;
+    --text: #e2e8f0; --muted: #94a3b8;
+  }}
+  * {{ box-sizing: border-box; }}
+  body {{
+    margin: 0; padding: 24px; background: var(--bg); color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    line-height: 1.45;
+  }}
+  .wrap {{ max-width: 1120px; margin: 0 auto; }}
+  header {{ margin-bottom: 18px; }}
+  h1 {{ margin: 0 0 6px; font-size: 22px; font-weight: 700; letter-spacing: -0.01em; }}
+  h2 {{ margin: 0 0 12px; font-size: 15px; font-weight: 600; color: #f8fafc; }}
+  .sub {{ color: var(--muted); font-size: 13px; margin-bottom: 12px; }}
+  .legend {{ display: flex; flex-wrap: wrap; gap: 10px; }}
+  .legend-pill {{
+    display: inline-flex; align-items: center; gap: 7px; padding: 5px 10px;
+    background: #162033; border: 1px solid #26354d; border-radius: 999px; font-size: 12px;
+  }}
+  .swatch, .dot {{ display: inline-block; width: 10px; height: 10px; border-radius: 50%; }}
+  .dot {{ width: 8px; height: 8px; margin-right: 6px; }}
+  .muted {{ color: var(--muted); }}
+  .card {{
+    background: var(--card); border: 1px solid var(--border); border-radius: 10px;
+    padding: 16px 18px; margin-bottom: 16px;
+  }}
+  .kpi-grid {{
+    display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 12px; margin-bottom: 16px;
+  }}
+  .kpi-grid-sm {{ grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); }}
+  .kpi {{
+    background: #141e31; border: 1px solid #223047; border-radius: 8px; padding: 12px 14px;
+  }}
+  .kpi-label {{ font-size: 12px; color: var(--muted); margin-bottom: 6px; display: flex; justify-content: space-between; align-items: center; }}
+  .kpi-val {{ font-size: 22px; font-weight: 700; color: #f8fafc; }}
+  .kpi-pair {{ display: flex; flex-direction: column; gap: 3px; font-size: 16px; }}
+  .delta-badge {{ font-size: 11px; font-weight: 700; padding: 2px 6px; border-radius: 5px; }}
+  .badge-good {{ background: rgba(34, 197, 94, 0.18); color: #86efac; }}
+  .badge-bad {{ background: rgba(239, 68, 68, 0.2); color: #fca5a5; }}
+  .badge-neutral {{ background: rgba(148, 163, 184, 0.18); color: #cbd5e1; }}
+  .chart-svg {{ width: 100%; height: auto; display: block; }}
+  .audit-row {{
+    padding: 8px 10px; border-radius: 6px; margin-bottom: 6px; font-size: 13px; border-left: 3px solid transparent;
+  }}
+  .audit-pass, .audit-info {{ background: rgba(34,197,94,0.10); border-color: #22c55e; }}
+  .audit-warn, .audit-medium {{ background: rgba(245,158,11,0.12); border-color: #f59e0b; }}
+  .audit-fail, .audit-high {{ background: rgba(239,68,68,0.14); border-color: #ef4444; }}
+  .audit-tag {{
+    display: inline-block; font-size: 10px; font-weight: 700; padding: 1px 6px;
+    border-radius: 4px; background: rgba(255,255,255,0.08); margin-right: 8px;
+  }}
+  table {{ width: 100%; border-collapse: collapse; font-size: 13px; }}
+  th, td {{ padding: 8px 10px; text-align: right; border-bottom: 1px solid #1e293b; }}
+  th:first-child, td:first-child {{ text-align: left; color: #cbd5e1; }}
+  th {{ color: #94a3b8; font-weight: 600; font-size: 12px; }}
+  footer {{ text-align: center; color: #64748b; font-size: 11px; margin-top: 20px; }}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <h1>{_esc(title)}</h1>
+    <div class="sub">{_esc(meta_subtitle)}</div>
+    <div class="legend">{legend_html}</div>
+  </header>
+
+  {audit_html}
+
+  <div class="kpi-grid">{kpis_html}</div>
+
+  <section class="card">
+    <h2>Steady-State Throughput &amp; Active Concurrency Timeline</h2>
+    {_svg_timeline_chart(artifacts)}
+  </section>
+
+  <section class="card">
+    <h2>Per-Traffic-Class TTFT Breakdown</h2>
+    {_svg_class_ttft_chart(artifacts)}
+  </section>
+
+  <section class="card">
+    <h2>Inter-Token Latency &amp; Decode Stalls</h2>
+    {_svg_itl_histogram(artifacts)}
+  </section>
+
+  {"".join(extra_sections)}
+
+  {"".join(flare_sections)}
+
+  {"".join(checkpoint_sections)}
+
+  <section class="card">
+    <h2>Detailed Summary Metrics</h2>
+    <table>
+      <thead><tr><th>Metric</th>{th_cols}</tr></thead>
+      <tbody>{"".join(tr_rows)}</tbody>
+    </table>
+  </section>
+
+  <footer>Generated by tokbench (zero-CDN standalone HTML report)</footer>
+</div>
+</body>
+</html>
+"""
+
+
+def write_html_report(artifacts: list[dict[str, Any]], output_path: Path) -> None:
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    output_path.write_text(render_html_report(artifacts), encoding="utf-8")

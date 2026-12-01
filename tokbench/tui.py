@@ -1,0 +1,786 @@
+"""Zero-dependency responsive live ANSI TUI dashboard for tokbench.
+
+Adapts cleanly from narrow terminals (40-75 cols) up to ultrawide displays
+without line-wrap glitches, using ANSI-aware visual truncation and adaptive
+multi-column lane grids. Works on Linux, macOS, and Windows (VT100 enabled).
+"""
+
+from __future__ import annotations
+
+import collections
+import dataclasses
+import math
+import os
+import re
+import shutil
+import statistics
+import sys
+import threading
+import time
+from dataclasses import dataclass
+from typing import Any
+
+from .telemetry import flare_kv_stats
+
+# ANSI helpers
+_ESC = "\x1b"
+_RESET = f"{_ESC}[0m"
+_BOLD = f"{_ESC}[1m"
+_DIM = f"{_ESC}[2m"
+_CYAN = f"{_ESC}[36m"
+_BRIGHT_CYAN = f"{_ESC}[96m"
+_GREEN = f"{_ESC}[92m"
+_YELLOW = f"{_ESC}[93m"
+_RED = f"{_ESC}[91m"
+_MAGENTA = f"{_ESC}[95m"
+_BLUE = f"{_ESC}[94m"
+_GRAY = f"{_ESC}[90m"
+_WHITE = f"{_ESC}[97m"
+
+_ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+_SPARK_CHARS = " ▁▂▃▄▅▆▇█"
+
+_CLASS_TAG = {
+    "interactive": ("Chat", _BRIGHT_CYAN),
+    "agentic_multiturn": ("Code", _MAGENTA),
+    "heavy_prefill": ("Docs", _YELLOW),
+    "long_decode": ("Long", _BLUE),
+}
+
+
+def strip_ansi(text: str) -> str:
+    return _ANSI_RE.sub("", text)
+
+
+def ansi_visible_len(text: str) -> int:
+    return len(_ANSI_RE.sub("", text))
+
+
+def ansi_truncate(text: str, max_cols: int) -> str:
+    """Truncate a string containing ANSI escapes to at most `max_cols` visible chars."""
+    if max_cols <= 0:
+        return ""
+    if ansi_visible_len(text) <= max_cols:
+        return text
+    out: list[str] = []
+    vis = 0
+    i = 0
+    n = len(text)
+    limit = max(1, max_cols - 1)
+    while i < n and vis < limit:
+        if text[i] == "\x1b":
+            m = _ANSI_RE.match(text, i)
+            if m:
+                out.append(m.group(0))
+                i = m.end()
+                continue
+        out.append(text[i])
+        vis += 1
+        i += 1
+    out.append(f"{_RESET}…")
+    return "".join(out)
+
+
+def enable_windows_vt100() -> bool:
+    """Enable ANSI escape processing on Windows consoles if needed."""
+    if os.name != "nt":
+        return True
+    ok = False
+    try:
+        import ctypes
+
+        kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+        # Enable on both STD_OUTPUT_HANDLE (-11) and STD_ERROR_HANDLE (-12)
+        for std_id in (-11, -12):
+            handle = kernel32.GetStdHandle(std_id)
+            mode = ctypes.c_uint32()
+            if kernel32.GetConsoleMode(handle, ctypes.byref(mode)):
+                kernel32.SetConsoleMode(handle, mode.value | 0x0004)
+                ok = True
+    except Exception:
+        pass
+    return ok
+
+
+def should_use_tui(*, force_tui: bool, no_tui: bool, quiet: bool) -> bool:
+    if quiet or no_tui:
+        return False
+    if force_tui:
+        return True
+    try:
+        return sys.stderr.isatty()
+    except Exception:
+        return False
+
+
+def _pct_ceil(values: list[float], p: float) -> float | None:
+    if not values:
+        return None
+    ordered = sorted(values)
+    idx = max(0, min(len(ordered) - 1, math.ceil(p * len(ordered)) - 1))
+    return ordered[idx]
+
+
+@dataclass
+class LaneLiveState:
+    lane_id: int
+    traffic_class: str = ""
+    status: str = "idle"  # "idle" | "prefill" | "decode" | "error"
+    turn: int = 0
+    sent_perf: float = 0.0
+    first_tok_perf: float | None = None
+    last_tok_perf: float | None = None
+    tokens_out: float = 0.0
+    max_tokens: int = 1
+    target_prompt_tokens: int = 0
+    completed_count: int = 0
+    error_count: int = 0
+    is_reasoning: bool = False
+
+
+class LiveMonitor:
+    """Thread-safe state collector + responsive live ANSI renderer."""
+
+    def __init__(
+        self,
+        *,
+        title: str,
+        scenario_name: str,
+        model: str,
+        concurrency: int,
+        mode: str,
+        enable_render: bool = True,
+        refresh_hz: float = 5.0,
+    ) -> None:
+        self.title = title
+        self.scenario_name = scenario_name
+        self.model = model
+        self.concurrency = max(1, concurrency)
+        self.mode = mode
+        self.enable_render = enable_render
+        self.refresh_interval = 1.0 / max(1.0, refresh_hz)
+
+        self._lock = threading.Lock()
+        self.phase: str = "init"
+        self.phase_elapsed: float = 0.0
+        self.phase_total: float = 1.0
+        self.engine_detected: str = "probing..."
+        self.stage_label: str = f"C={concurrency}"
+
+        self.lanes: dict[int, LaneLiveState] = {
+            i: LaneLiveState(lane_id=i) for i in range(self.concurrency)
+        }
+        self.inflight: int = 0
+        self.completed_total: int = 0
+        self.errors_total: int = 0
+        self.stalls_250_total: int = 0
+        self.stalls_1000_total: int = 0
+
+        # Rolling per-second decode & prefill token buckets (float for coalesced scaling)
+        self._sec_tokens: dict[int, float] = {}
+        self._sec_prefill: dict[int, float] = {}
+        self._prompt_scale: float = 1.0
+        self._prompt_scale_samples: int = 0
+        self._peak_decode_tok_s: float = 0.0
+        self._peak_prefill_tok_s: float = 0.0
+        self._recent_ttft_ms: collections.deque[float] = collections.deque(maxlen=120)
+        self._recent_itl_ms: collections.deque[float] = collections.deque(maxlen=400)
+
+        # Window steady-state counters (reset when entering measure)
+        self._measure_start_perf: float | None = None
+        self._measure_end_perf: float | None = None
+        self._measure_tokens: float = 0.0
+        self._measure_prefill_tokens: float = 0.0
+
+        # Latest Flare/server telemetry sample
+        self.telemetry_prev: dict[str, Any] | None = None
+        self.telemetry_curr: dict[str, Any] | None = None
+        self.telemetry_prev_t: float = 0.0
+        self.telemetry_curr_t: float = 0.0
+        self.checkpoints: list[dict[str, Any]] = []
+
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._in_alt_screen = False
+
+    def set_engine(self, engine: str) -> None:
+        with self._lock:
+            self.engine_detected = engine
+
+    def set_stage(self, stage_label: str, concurrency: int) -> None:
+        with self._lock:
+            self.stage_label = stage_label
+            self.concurrency = max(1, concurrency)
+            self.lanes = {i: LaneLiveState(lane_id=i) for i in range(self.concurrency)}
+            self.inflight = 0
+            self.completed_total = 0
+            self.errors_total = 0
+            self.stalls_250_total = 0
+            self.stalls_1000_total = 0
+            self._recent_ttft_ms.clear()
+            self._recent_itl_ms.clear()
+            self._measure_start_perf = None
+            self._measure_end_perf = None
+            self._measure_tokens = 0.0
+            self._measure_prefill_tokens = 0.0
+            self._peak_decode_tok_s = 0.0
+            self._peak_prefill_tok_s = 0.0
+            self._sec_tokens.clear()
+            self._sec_prefill.clear()
+            self.checkpoints.clear()
+
+    def set_lane_classes(self, class_names: list[str]) -> None:
+        with self._lock:
+            for i, cname in enumerate(class_names):
+                lane = self.lanes.setdefault(i, LaneLiveState(lane_id=i))
+                lane.traffic_class = cname
+
+    def set_phase(self, phase: str, elapsed: float, total: float) -> None:
+        now = time.perf_counter()
+        with self._lock:
+            was_measure = self.phase.endswith("measure")
+            is_measure = phase.endswith("measure")
+            if is_measure and not was_measure:
+                self._measure_start_perf = now
+                self._measure_end_perf = None
+                self._measure_tokens = 0.0
+                self._measure_prefill_tokens = 0.0
+                self._peak_decode_tok_s = 0.0
+                self._peak_prefill_tok_s = 0.0
+                self._recent_ttft_ms.clear()
+                self._recent_itl_ms.clear()
+                self.stalls_250_total = 0
+                self.stalls_1000_total = 0
+            elif was_measure and not is_measure and self._measure_end_perf is None:
+                self._measure_end_perf = now
+            self.phase = phase
+            self.phase_elapsed = max(0.0, elapsed)
+            self.phase_total = max(0.001, total)
+
+    def on_request_start(
+        self,
+        lane_id: int,
+        traffic_class: str,
+        max_tokens: int,
+        turn: int,
+        target_prompt_tokens: int = 0,
+    ) -> None:
+        now = time.perf_counter()
+        slot = lane_id % max(1, self.concurrency)
+        with self._lock:
+            lane = self.lanes.setdefault(slot, LaneLiveState(lane_id=slot))
+            lane.traffic_class = traffic_class
+            lane.status = "prefill"
+            lane.turn = turn
+            lane.sent_perf = now
+            lane.first_tok_perf = None
+            lane.last_tok_perf = None
+            lane.tokens_out = 0.0
+            lane.max_tokens = max(1, max_tokens)
+            lane.target_prompt_tokens = max(0, int(target_prompt_tokens))
+            lane.is_reasoning = False
+            self.inflight += 1
+
+    def observe_prompt_tokens(self, actual_prompt_tokens: int | None, target_prompt_tokens: int) -> None:
+        if not actual_prompt_tokens or target_prompt_tokens <= 0:
+            return
+        ratio = max(0.3, min(3.0, actual_prompt_tokens / float(target_prompt_tokens)))
+        with self._lock:
+            if self._prompt_scale_samples == 0:
+                self._prompt_scale = ratio
+            else:
+                alpha = 0.25 if self._prompt_scale_samples < 12 else 0.12
+                self._prompt_scale = (1.0 - alpha) * self._prompt_scale + alpha * ratio
+            self._prompt_scale_samples += 1
+
+    def on_token(self, lane_id: int, count: float, is_reasoning: bool) -> None:
+        now = time.perf_counter()
+        sec = int(now)
+        slot = lane_id % max(1, self.concurrency)
+        with self._lock:
+            lane = self.lanes.setdefault(slot, LaneLiveState(lane_id=slot))
+            lane.status = "decode"
+            lane.is_reasoning = is_reasoning
+            if lane.first_tok_perf is None:
+                lane.first_tok_perf = now
+                if lane.sent_perf > 0:
+                    self._recent_ttft_ms.append((now - lane.sent_perf) * 1000.0)
+                if lane.target_prompt_tokens > 0:
+                    est_pf = lane.target_prompt_tokens * self._prompt_scale
+                    self._sec_prefill[sec] = self._sec_prefill.get(sec, 0.0) + est_pf
+                    if self._measure_start_perf is not None and self.phase.endswith("measure"):
+                        self._measure_prefill_tokens += est_pf
+            elif lane.last_tok_perf is not None:
+                gap_ms = (now - lane.last_tok_perf) * 1000.0
+                if gap_ms >= 1.0:
+                    self._recent_itl_ms.append(gap_ms)
+                if gap_ms >= 250.0:
+                    self.stalls_250_total += 1
+                if gap_ms >= 1000.0:
+                    self.stalls_1000_total += 1
+            lane.last_tok_perf = now
+            lane.tokens_out += count
+
+            self._sec_tokens[sec] = self._sec_tokens.get(sec, 0.0) + count
+            if self._measure_start_perf is not None and self.phase.endswith("measure"):
+                self._measure_tokens += count
+            cutoff = sec - 90
+            if len(self._sec_tokens) > 100:
+                for old_k in [k for k in self._sec_tokens if k < cutoff]:
+                    del self._sec_tokens[old_k]
+            if len(self._sec_prefill) > 100:
+                for old_k in [k for k in self._sec_prefill if k < cutoff]:
+                    del self._sec_prefill[old_k]
+
+    def on_request_end(self, lane_id: int, status: str) -> None:
+        slot = lane_id % max(1, self.concurrency)
+        with self._lock:
+            lane = self.lanes.setdefault(slot, LaneLiveState(lane_id=slot))
+            self.inflight = max(0, self.inflight - 1)
+            if status == "ok":
+                lane.status = "idle"
+                lane.completed_count += 1
+                self.completed_total += 1
+            elif status == "cancelled_shutdown":
+                lane.status = "idle"
+            else:
+                lane.status = "error"
+                lane.error_count += 1
+                self.errors_total += 1
+
+    def on_telemetry(self, engine: str, snap: dict[str, Any]) -> None:
+        now = time.perf_counter()
+        with self._lock:
+            self.engine_detected = engine
+            if self.telemetry_curr is not None:
+                self.telemetry_prev = self.telemetry_curr
+                self.telemetry_prev_t = self.telemetry_curr_t
+            self.telemetry_curr = snap
+            self.telemetry_curr_t = now
+
+    def record_checkpoint(self, checkpoint: dict[str, Any]) -> None:
+        with self._lock:
+            self.checkpoints.append(dict(checkpoint))
+
+    def start(self) -> None:
+        if not self.enable_render:
+            return
+        enable_windows_vt100()
+        self._stop.clear()
+        try:
+            sys.stderr.write(f"{_ESC}[?1049h{_ESC}[?25l{_ESC}[2J{_ESC}[H")
+            sys.stderr.flush()
+            self._in_alt_screen = True
+        except Exception:
+            self._in_alt_screen = False
+            return
+        self._thread = threading.Thread(target=self._render_loop, name="tui-render", daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=2.0)
+            self._thread = None
+        if self._in_alt_screen:
+            try:
+                sys.stderr.write(f"{_ESC}[?25h{_ESC}[?1049l")
+                sys.stderr.flush()
+            except Exception:
+                pass
+            self._in_alt_screen = False
+
+    def _render_loop(self) -> None:
+        while not self._stop.is_set():
+            try:
+                cols, rows = shutil.get_terminal_size((108, 32))
+                frame = self.render_frame(width=cols, height=rows)
+                sys.stderr.write(f"{_ESC}[H" + frame + f"{_ESC}[J")
+                sys.stderr.flush()
+            except Exception:
+                pass
+            self._stop.wait(self.refresh_interval)
+
+    def render_frame(self, *, width: int = 108, height: int = 34) -> str:
+        """Render one responsive ANSI TUI frame with strict width & height clamping."""
+        now = time.perf_counter()
+        cur_sec = int(now)
+        w = max(40, min(144, int(width)))
+        max_lines = max(12, int(height) - 1)
+        is_narrow = w < 74
+        is_medium = 74 <= w < 102
+
+        with self._lock:
+            phase = self.phase
+            p_el = self.phase_elapsed
+            p_tot = self.phase_total
+            engine = self.engine_detected
+            inflight = self.inflight
+            comp_tot = self.completed_total
+            err_tot = self.errors_total
+            st250 = self.stalls_250_total
+            st1000 = self.stalls_1000_total
+            stage_lbl = self.stage_label
+
+            tok_3s = sum(self._sec_tokens.get(cur_sec - k, 0.0) for k in (1, 2, 3)) / 3.0
+            if tok_3s == 0.0:
+                tok_3s = float(self._sec_tokens.get(cur_sec, 0.0))
+            if tok_3s > self._peak_decode_tok_s:
+                self._peak_decode_tok_s = tok_3s
+            peak_dec = self._peak_decode_tok_s
+
+            pf_3s = sum(self._sec_prefill.get(cur_sec - k, 0.0) for k in (1, 2, 3)) / 3.0
+            if pf_3s == 0.0:
+                pf_3s = float(self._sec_prefill.get(cur_sec, 0.0))
+            if pf_3s > self._peak_prefill_tok_s:
+                self._peak_prefill_tok_s = pf_3s
+            peak_pf = self._peak_prefill_tok_s
+
+            win_tok_s: float | None = None
+            win_pf_s: float | None = None
+            if self._measure_start_perf is not None:
+                end_t = self._measure_end_perf if self._measure_end_perf is not None else now
+                dt = max(0.2, end_t - self._measure_start_perf)
+                win_tok_s = self._measure_tokens / dt
+                win_pf_s = self._measure_prefill_tokens / dt
+
+            spark_len = 12 if is_narrow else (20 if is_medium else 30)
+            spark_vals = [self._sec_tokens.get(cur_sec - k, 0.0) for k in range(spark_len, 0, -1)]
+            pf_spark_vals = [self._sec_prefill.get(cur_sec - k, 0.0) for k in range(spark_len, 0, -1)]
+            ttfts = list(self._recent_ttft_ms)
+            itls = list(self._recent_itl_ms)
+            lanes_copy = [dataclasses.replace(self.lanes[i]) for i in sorted(self.lanes)[: self.concurrency]]
+            tel_curr = dict(self.telemetry_curr) if self.telemetry_curr else None
+            tel_prev = dict(self.telemetry_prev) if self.telemetry_prev else None
+            tel_dt = max(0.1, self.telemetry_curr_t - self.telemetry_prev_t) if (tel_curr and tel_prev) else 1.0
+            cps = list(self.checkpoints[-(2 if is_narrow else 4):])
+
+        lines: list[str] = []
+        clr = f"{_ESC}[K"
+
+        def push(text: str) -> None:
+            lines.append(ansi_truncate(text, w) + clr)
+
+        # 1. Header bar
+        eng_color = _BRIGHT_CYAN if engine == "flare" else _GREEN
+        phase_color = _YELLOW if "warmup" in phase else (_GREEN if "measure" in phase else _MAGENTA)
+        if is_narrow:
+            push(
+                f"{_BOLD}{_WHITE}TOKBENCH{_RESET} {_DIM}│{_RESET} "
+                f"{_CYAN}{self.scenario_name}{_RESET} ({stage_lbl}) {eng_color}{engine.upper()}{_RESET}"
+            )
+            push(f" {_DIM}model:{_RESET} {self.model}")
+        else:
+            push(
+                f"{_BOLD}{_WHITE} TOKBENCH {_RESET}"
+                f"{_DIM}│{_RESET} {_BOLD}{self.title}{_RESET} "
+                f"{_DIM}│{_RESET} {_CYAN}{self.scenario_name}{_RESET} ({stage_lbl}) "
+                f"{_DIM}│{_RESET} {eng_color}{engine.upper()}{_RESET}"
+            )
+            push(f" {_DIM}model:{_RESET} {self.model}  {_DIM}mode:{_RESET} {self.mode}  {_DIM}Ctrl+C to stop{_RESET}")
+
+        # 2. Progress bar
+        pct = min(1.0, p_el / max(0.001, p_tot))
+        if is_narrow:
+            bar_w = max(8, w - 30)
+            filled = int(round(pct * bar_w))
+            pbar = f"{phase_color}{'█' * filled}{_GRAY}{'░' * (bar_w - filled)}{_RESET}"
+            push(f" {phase_color}{_BOLD}{phase.upper()[:7]:<7}{_RESET} [{pbar}] {p_el:4.0f}/{p_tot:4.0f}s")
+        else:
+            bar_w = max(14, min(44, w - 42))
+            filled = int(round(pct * bar_w))
+            pbar = f"{phase_color}{'█' * filled}{_GRAY}{'░' * (bar_w - filled)}{_RESET}"
+            push(
+                f" {phase_color}{_BOLD}{phase.upper():<11}{_RESET} [{pbar}] "
+                f"{p_el:5.1f}s/{p_tot:5.1f}s ({pct * 100:5.1f}%)"
+            )
+        push(f"{_GRAY}{'─' * w}{_RESET}")
+
+        # 3. Headline KPIs + sparkline
+        ttft_p50_v = statistics.median(ttfts) if ttfts else None
+        ttft_p99_v = _pct_ceil(ttfts, 0.99)
+        itl_p50_v = statistics.median(itls) if itls else None
+        itl_p99_v = _pct_ceil(itls, 0.99)
+        ttft_p50 = f"{ttft_p50_v:.0f}ms" if ttft_p50_v is not None else "-"
+        ttft_p99 = f"{ttft_p99_v:.0f}ms" if ttft_p99_v is not None else "-"
+        itl_p50 = f"{itl_p50_v:.1f}ms" if itl_p50_v is not None else "-"
+        itl_p99 = f"{itl_p99_v:.1f}ms" if itl_p99_v is not None else "-"
+        win_str = f"{win_tok_s:,.1f}" if win_tok_s is not None else "-"
+        pf_avg_str = f"{win_pf_s:,.0f}" if win_pf_s is not None else "-"
+        spark = _make_sparkline(spark_vals)
+        pf_spark = _make_sparkline(pf_spark_vals)
+        stall_col = _RED if st250 > 0 else _GREEN
+        err_col = _RED if err_tot > 0 else _GREEN
+
+        if is_narrow:
+            push(
+                f" {_BOLD}Dec/s{_RESET} live:{_GREEN}{_BOLD}{tok_3s:>6.1f}{_RESET} "
+                f"avg:{_BRIGHT_CYAN}{win_str:>6}{_RESET} max:{_YELLOW}{peak_dec:>6.0f}{_RESET}"
+            )
+            push(
+                f" {_BOLD}Fill/s{_RESET} live:{_CYAN}{_BOLD}{pf_3s:>6.0f}{_RESET} "
+                f"avg:{_CYAN}{pf_avg_str:>6}{_RESET} max:{_YELLOW}{peak_pf:>6.0f}{_RESET}"
+            )
+            push(
+                f" {_BOLD}TTFT{_RESET}  p50:{_WHITE}{ttft_p50:<7}{_RESET} p99:{_YELLOW}{ttft_p99:<7}{_RESET} "
+                f"{_BOLD}Gap{_RESET} p50:{_WHITE}{itl_p50}{_RESET}"
+            )
+            push(
+                f" {_BOLD}Reqs{_RESET}  live:{_BRIGHT_CYAN}{inflight}/{self.concurrency}{_RESET} "
+                f"ok:{_GREEN}{comp_tot}{_RESET} err:{err_col}{err_tot}{_RESET} "
+                f"stall:{stall_col}{st250}{_RESET}"
+            )
+        elif is_medium:
+            push(
+                f" {_BOLD}Decode/s {_RESET} live:{_GREEN}{_BOLD}{tok_3s:>7,.1f}{_RESET} "
+                f"avg:{_BRIGHT_CYAN}{win_str:>7}{_RESET} {_CYAN}{spark}{_RESET} "
+                f"max:{_YELLOW}{peak_dec:>7,.1f}{_RESET}"
+            )
+            push(
+                f" {_BOLD}Prefill/s{_RESET} live:{_CYAN}{_BOLD}{pf_3s:>7,.0f}{_RESET} "
+                f"avg:{_CYAN}{pf_avg_str:>7}{_RESET} {_BLUE}{pf_spark}{_RESET} "
+                f"max:{_YELLOW}{peak_pf:>7,.0f}{_RESET}"
+            )
+            push(
+                f" {_BOLD}Latency  {_RESET} TTFT p50:{_WHITE}{ttft_p50:>7}{_RESET} p99:{_YELLOW}{ttft_p99:>7}{_RESET}  "
+                f"Gap p50:{_WHITE}{itl_p50:>6}{_RESET} p99:{_YELLOW}{itl_p99:>6}{_RESET}"
+            )
+            push(
+                f" {_BOLD}Requests {_RESET} In-flight:{_BRIGHT_CYAN}{inflight:>2}/{self.concurrency:<2}{_RESET} "
+                f"OK:{_GREEN}{comp_tot:<4}{_RESET} Err:{err_col}{err_tot:<3}{_RESET} "
+                f"Stall>250ms:{stall_col}{st250}{_RESET} (>1s:{stall_col}{st1000}{_RESET})"
+            )
+        else:
+            push(
+                f" {_BOLD}Decode/s {_RESET}  live:{_GREEN}{_BOLD}{tok_3s:>8,.1f}{_RESET}  "
+                f"avg:{_BRIGHT_CYAN}{_BOLD}{win_str:>8}{_RESET}  "
+                f"{_CYAN}{spark}{_RESET}  max:{_YELLOW}{_BOLD}{peak_dec:>8,.1f}{_RESET}"
+            )
+            push(
+                f" {_BOLD}Prefill/s{_RESET}  live:{_CYAN}{_BOLD}{pf_3s:>8,.0f}{_RESET}  "
+                f"avg:{_CYAN}{pf_avg_str:>8}{_RESET}  "
+                f"{_BLUE}{pf_spark}{_RESET}  max:{_YELLOW}{_BOLD}{peak_pf:>8,.0f}{_RESET}"
+            )
+            push(
+                f" {_BOLD}Latency  {_RESET}  TTFT p50:{_WHITE}{ttft_p50:>7}{_RESET} p99:{_YELLOW}{ttft_p99:>7}{_RESET}  "
+                f"Gap p50:{_WHITE}{itl_p50:>6}{_RESET} p99:{_YELLOW}{itl_p99:>6}{_RESET}  "
+                f"Stalls>250ms:{stall_col}{st250}{_RESET} (>1s:{stall_col}{st1000}{_RESET})"
+            )
+            push(
+                f" {_BOLD}Requests {_RESET}  In-flight:{_BRIGHT_CYAN}{inflight:>2}/{self.concurrency:<2}{_RESET}  "
+                f"Completed:{_GREEN}{comp_tot:<4}{_RESET}  Errors:{err_col}{err_tot:<3}{_RESET}"
+            )
+
+        # 4. Optional Flare Helios Telemetry strip
+        if engine == "flare" and tel_curr:
+            act = tel_curr.get("active", 0)
+            pend = tel_curr.get("pending", 0)
+            kv_st = flare_kv_stats(tel_curr)
+            alloc_kv_pct = kv_st["allocated_pct"] or 0.0
+            cache_kv_pct = kv_st["cached_tail_pct"] or 0.0
+            kv_col = _RED if (alloc_kv_pct >= 96 and pend > 0) else (_YELLOW if alloc_kv_pct >= 90 else _GREEN)
+
+            gpu_str = "-"
+            ple_str = "-"
+            if tel_prev:
+                d_gpu = max(0, tel_curr.get("replay_gpu_ns", 0) - tel_prev.get("replay_gpu_ns", 0))
+                d_ple = max(0, tel_curr.get("replay_readiness_wait_ns", 0) - tel_prev.get("replay_readiness_wait_ns", 0))
+                gpu_busy = min(100.0, d_gpu / (tel_dt * 1e9) * 100.0)
+                ple_pct = (d_ple / d_gpu * 100.0) if d_gpu > 0 else 0.0
+                gpu_str = f"{gpu_busy:3.0f}%"
+                ple_str = f"{ple_pct:4.1f}%"
+
+            pend_col = _RED if pend > 0 else _GREEN
+            if is_narrow:
+                push(
+                    f" {_BOLD}{_BRIGHT_CYAN}Helios{_RESET} act:{_WHITE}{act}{_RESET} pnd:{pend_col}{pend}{_RESET} "
+                    f"KV:{kv_col}{alloc_kv_pct:.0f}%{_RESET} GPU:{_WHITE}{gpu_str}{_RESET} PLE:{_YELLOW}{ple_str}{_RESET}"
+                )
+            else:
+                push(
+                    f" {_BOLD}{_BRIGHT_CYAN}Helios   {_RESET}  Active:{_WHITE}{act:>2}{_RESET}  "
+                    f"Pending:{pend_col}{pend:>2}{_RESET}  "
+                    f"KV alloc:{kv_col}{alloc_kv_pct:4.1f}%{_RESET} {_DIM}(cache:{cache_kv_pct:.0f}%){_RESET}  "
+                    f"GPU:{_WHITE}{gpu_str:>4}{_RESET}  PLE:{_YELLOW}{ple_str:>5}{_RESET}"
+                )
+
+        push(f"{_GRAY}{'─' * w}{_RESET}")
+
+        # 4b. Rolling Checkpoints Strip
+        if cps:
+            if is_narrow:
+                push(f" {_BOLD}Checkpoints{_RESET} {_DIM}Int / Cum tok/s | TTFT50 | Stall{_RESET}")
+                for cp in cps:
+                    t50 = f"{cp['interval_ttft_p50_ms']:.0f}ms" if cp.get("interval_ttft_p50_ms") is not None else "-"
+                    sc = _RED if cp.get("interval_stalls_gt_250ms", 0) > 0 else _GREEN
+                    push(
+                        f" {_CYAN}{cp['label']:<7}{_RESET} "
+                        f"{_GREEN}{cp['interval_output_tok_s']:>6.1f}{_RESET}/{_BRIGHT_CYAN}{cp['cumulative_output_tok_s']:<6.1f}{_RESET} "
+                        f"{t50:>6} {sc}st:{cp.get('interval_stalls_gt_250ms', 0)}{_RESET}"
+                    )
+            else:
+                push(
+                    f" {_BOLD}Checkpoints{_RESET} "
+                    f"{_DIM}{'Interval':<9} {'Int/s':>7} {'Cum/s':>7} "
+                    f"{'TTFT50':>7} {'TTFT99':>7} {'ITL50':>7} {'Stall':>5} {'KV%':>5}{_RESET}"
+                )
+                for cp in cps:
+                    t50 = f"{cp['interval_ttft_p50_ms']:.0f}ms" if cp.get("interval_ttft_p50_ms") is not None else "-"
+                    t99 = f"{cp['interval_ttft_p99_ms']:.0f}ms" if cp.get("interval_ttft_p99_ms") is not None else "-"
+                    i50 = f"{cp['interval_itl_p50_ms']:.1f}ms" if cp.get("interval_itl_p50_ms") is not None else "-"
+                    kv = f"{cp['kv_pct']:.0f}%" if cp.get("kv_pct") is not None else "-"
+                    sc = _RED if cp.get("interval_stalls_gt_250ms", 0) > 0 else _GREEN
+                    push(
+                        f" {_CYAN}{cp['label']:<9}{_RESET} "
+                        f"{_GREEN}{cp['interval_output_tok_s']:>7.1f}{_RESET} "
+                        f"{_BRIGHT_CYAN}{cp['cumulative_output_tok_s']:>7.1f}{_RESET} "
+                        f"{t50:>7} {t99:>7} {i50:>7} "
+                        f"{sc}{cp.get('interval_stalls_gt_250ms', 0):>5}{_RESET} {kv:>5}"
+                    )
+            push(f"{_GRAY}{'─' * w}{_RESET}")
+
+        # 5. Responsive Parallel Lanes Live Grid + Live Per-Type & Per-State Counts
+        type_active: dict[str, int] = {}
+        type_total: dict[str, int] = {}
+        n_pref = n_dec = n_stal = n_idle = n_err = 0
+        for ln in lanes_copy:
+            tc = ln.traffic_class or "other"
+            type_total[tc] = type_total.get(tc, 0) + 1
+            if ln.status in ("prefill", "decode"):
+                type_active[tc] = type_active.get(tc, 0) + 1
+            if ln.status == "prefill":
+                n_pref += 1
+            elif ln.status == "decode":
+                st_ms = (now - ln.last_tok_perf) * 1000.0 if ln.last_tok_perf else 0.0
+                if st_ms >= 250.0:
+                    n_stal += 1
+                else:
+                    n_dec += 1
+            elif ln.status == "error":
+                n_err += 1
+            else:
+                n_idle += 1
+
+        type_pills: list[str] = []
+        for tc_key in ("interactive", "agentic_multiturn", "heavy_prefill", "long_decode"):
+            tot_tc = type_total.get(tc_key, 0)
+            if tot_tc > 0:
+                tag, col = _CLASS_TAG[tc_key]
+                act_tc = type_active.get(tc_key, 0)
+                type_pills.append(f"{col}{tag}{_RESET}:{_WHITE}{act_tc}/{tot_tc}{_RESET}")
+        for tc_key, tot_tc in sorted(type_total.items()):
+            if tc_key not in _CLASS_TAG and tot_tc > 0:
+                act_tc = type_active.get(tc_key, 0)
+                type_pills.append(f"{_GRAY}{tc_key[:3].upper()}{_RESET}:{act_tc}/{tot_tc}")
+
+        state_summary = (
+            f"{_YELLOW}fill:{n_pref}{_RESET} {_GREEN}stream:{n_dec}{_RESET} "
+            f"{(_RED if n_stal else _DIM)}stall:{n_stal}{_RESET} {_GRAY}idle:{n_idle}{_RESET}"
+            + (f" {_RED}err:{n_err}{_RESET}" if n_err else "")
+        )
+
+        compact_cells = w < 86
+        cell_stride = 20 if compact_cells else 27
+        n_cols = max(1, min(4, (w - 1) // cell_stride))
+        avail_rows = max(2, max_lines - len(lines) - (4 if is_narrow else 3))
+        max_visible_lanes = n_cols * avail_rows
+        shown_lanes = lanes_copy[:max_visible_lanes]
+        n_rows = (len(shown_lanes) + n_cols - 1) // n_cols if shown_lanes else 0
+
+        if is_narrow:
+            push(f" {_BOLD}Lanes{_RESET} {' '.join(type_pills)}")
+            push(f"  {state_summary}")
+        else:
+            push(f" {_BOLD}Lanes{_RESET}  {'  '.join(type_pills)}  {_DIM}│{_RESET}  {state_summary}")
+
+        sep = " " if compact_cells else "  "
+        for r in range(n_rows):
+            row_cells: list[str] = []
+            for c in range(n_cols):
+                idx = r + c * n_rows
+                if idx >= len(shown_lanes):
+                    continue
+                row_cells.append(_format_lane_cell(shown_lanes[idx], now, compact=compact_cells))
+            push(" " + sep.join(row_cells))
+
+        if len(lanes_copy) > max_visible_lanes and len(lines) < max_lines - 1:
+            push(f" {_DIM}... +{len(lanes_copy) - max_visible_lanes} more lanes (resize terminal to view all){_RESET}")
+
+        if len(lines) < max_lines:
+            if is_narrow:
+                push(f" {_DIM}Chat=Q&A Code=agent Docs=prefill Long=gen │ {_GREEN}█{_GRAY}=ans {_MAGENTA}█{_GRAY}=think{_RESET}")
+            else:
+                push(
+                    f" {_DIM}Legend: {_BRIGHT_CYAN}Chat{_GRAY}=quick Q&A · {_MAGENTA}Code{_GRAY}=multi-turn cache · "
+                    f"{_YELLOW}Docs{_GRAY}=heavy prefill · {_BLUE}Long{_GRAY}=long output · "
+                    f"{_GREEN}█{_GRAY}=ans {_MAGENTA}█{_GRAY}=think · {_YELLOW}FILL{_GRAY}=prefill {_RED}STAL{_GRAY}=>250ms{_RESET}"
+                )
+
+        return "\n".join(lines[:max_lines])
+
+
+def _make_sparkline(values: list[float]) -> str:
+    if not values:
+        return ""
+    peak = max(values)
+    if peak <= 0:
+        return "▁" * len(values)
+    chars = []
+    scale = len(_SPARK_CHARS) - 1
+    for v in values:
+        idx = int(round((v / peak) * scale))
+        chars.append(_SPARK_CHARS[max(0, min(scale, idx))])
+    return "".join(chars)
+
+
+def _format_lane_cell(lane: LaneLiveState, now: float, *, compact: bool = False) -> str:
+    tag, tag_col = _CLASS_TAG.get(lane.traffic_class, ("Lane", _GRAY))
+    prefix = f"{_DIM}L{lane.lane_id:02d}{_RESET} {tag_col}{tag:<4}{_RESET}"
+    tok_int = int(round(lane.tokens_out))
+
+    if compact:
+        # 18 visible chars total: "L00 INT [██░░] 120"
+        if lane.status == "prefill":
+            wait_s = min(99.9, max(0.0, now - lane.sent_perf))
+            col = _RED if wait_s >= 3.0 else _YELLOW
+            return f"{prefix} {col}{'FIL ' + f'{wait_s:4.1f}s':<10}{_RESET}"
+        if lane.status == "decode":
+            stalled_ms = (now - lane.last_tok_perf) * 1000.0 if lane.last_tok_perf else 0.0
+            if stalled_ms >= 250.0:
+                st_s = min(99.9, stalled_ms / 1000.0)
+                return f"{prefix} {_RED}{'STL ' + f'{st_s:4.1f}s':<10}{_RESET}"
+            frac = min(1.0, lane.tokens_out / max(1, lane.max_tokens))
+            f = int(round(frac * 4))
+            bar_col = _MAGENTA if lane.is_reasoning else _GREEN
+            bar = f"{bar_col}{'█' * f}{_GRAY}{'░' * (4 - f)}{_RESET}"
+            return f"{prefix} [{bar}]{tok_int:>4}"
+        if lane.status == "error":
+            return f"{prefix} {_RED}{f'ERR x{lane.error_count}':<10}{_RESET}"
+        return f"{prefix} {_GRAY}{f'idle({lane.completed_count:>2})':<10}{_RESET}"
+
+    # Full 24 visible chars total: "L00 INT [████░░] 140/280"
+    if lane.status == "prefill":
+        wait_s = min(99.9, max(0.0, now - lane.sent_perf))
+        col = _RED if wait_s >= 3.0 else _YELLOW
+        return f"{prefix} {col}{'FILL ' + f'{wait_s:4.1f}s':<16}{_RESET}"
+
+    if lane.status == "decode":
+        stalled_ms = (now - lane.last_tok_perf) * 1000.0 if lane.last_tok_perf else 0.0
+        if stalled_ms >= 250.0:
+            st_s = min(99.9, stalled_ms / 1000.0)
+            return f"{prefix} {_RED}{'STAL ' + f'{st_s:4.1f}s':<16}{_RESET}"
+        frac = min(1.0, lane.tokens_out / max(1, lane.max_tokens))
+        bw = 6
+        f = int(round(frac * bw))
+        bar_col = _MAGENTA if lane.is_reasoning else _GREEN
+        bar = f"{bar_col}{'█' * f}{_GRAY}{'░' * (bw - f)}{_RESET}"
+        if tok_int >= 1000 or lane.max_tokens >= 1000:
+            counts = f"{tok_int / 1000.0:.1f}k/{lane.max_tokens / 1000.0:.1f}k"[:7]
+        else:
+            counts = f"{tok_int:>3}/{lane.max_tokens:<3}"[:7]
+        return f"{prefix} [{bar}] {counts:<7}"
+
+    if lane.status == "error":
+        return f"{prefix} {_RED}{f'ERR! (x{lane.error_count})':<16}{_RESET}"
+
+    return f"{prefix} {_GRAY}{f'idle ({lane.completed_count:>2} ok)':<16}{_RESET}"

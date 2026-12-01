@@ -1,0 +1,381 @@
+"""Command-line interface for tokbench."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import sys
+import time
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+from . import __version__
+from .compare import format_comparison, format_single_summary, load_artifact, should_use_color
+from .engine import parse_duration_seconds, run_benchmark
+from .report import write_html_report
+from .scenarios import SCENARIOS, load_scenario
+from .tui import should_use_tui
+from .tui_launcher import run_interactive_launcher
+
+
+def _make_progress_printer(quiet: bool) -> Any:
+    if quiet:
+        return None
+    last_print = [0.0]
+
+    def cb(phase: str, elapsed: float, total: float, inflight: int, completed: int) -> None:
+        now = time.perf_counter()
+        if now - last_print[0] < 1.0:
+            return
+        last_print[0] = now
+        pct = min(100.0, (elapsed / max(0.001, total)) * 100.0)
+        msg = f"\r[{phase:<14}] {elapsed:5.1f}s / {total:5.1f}s ({pct:5.1f}%) | inflight={inflight:<3} | completed={completed:<4}"
+        sys.stderr.write(msg)
+        sys.stderr.flush()
+
+    return cb
+
+
+def _make_checkpoint_printer(quiet: bool) -> Any:
+    if quiet:
+        return None
+
+    def cb(cp: dict[str, Any]) -> None:
+        t50 = f"{cp['interval_ttft_p50_ms']:.0f}ms" if cp.get("interval_ttft_p50_ms") is not None else "-"
+        t99 = f"{cp['interval_ttft_p99_ms']:.0f}ms" if cp.get("interval_ttft_p99_ms") is not None else "-"
+        i50 = f"{cp['interval_itl_p50_ms']:.1f}ms" if cp.get("interval_itl_p50_ms") is not None else "-"
+        kv = f" | KV={cp['kv_pct']:.0f}%" if cp.get("kv_pct") is not None else ""
+        sys.stderr.write(
+            f"\r\x1b[K[CHECKPOINT {cp['at_label']}] ({cp['label']}) "
+            f"interval={cp['interval_output_tok_s']:.1f} tok/s (cum={cp['cumulative_output_tok_s']:.1f}) | "
+            f"TTFT p50={t50} p99={t99} | ITL p50={i50} | "
+            f"stalls>250={cp['interval_stalls_gt_250ms']}{kv}\n"
+        )
+        sys.stderr.flush()
+
+    return cb
+
+
+def cmd_scenarios(_args: argparse.Namespace) -> int:
+    print("Built-in scenarios:\n")
+    for name, spec in SCENARIOS.items():
+        mode = spec["mode"]
+        if mode == "suite":
+            shape = f"6-stage diagnostic gauntlet (~{spec['duration_seconds']:.0f}s/stage)"
+            classes = " → ".join(f"{s['name']}(C={s['concurrency']})" for s in spec["suite_stages"])
+        elif mode == "sweep":
+            shape = f"stages={spec['stages']}, {spec['duration_seconds']:.0f}s/stage"
+            classes = ", ".join(f"{c['name']}(w={c['weight']})" for c in spec["classes"])
+        elif mode == "open-loop":
+            shape = f"open-loop rps={spec['rps']}, cap={spec['concurrency']}, {spec['duration_seconds']:.0f}s"
+            classes = ", ".join(f"{c['name']}(w={c['weight']})" for c in spec["classes"])
+        else:
+            shape = f"C={spec['concurrency']}, warmup={spec['warmup_seconds']:.0f}s + measure={spec['duration_seconds']:.0f}s"
+            classes = ", ".join(f"{c['name']}(w={c['weight']})" for c in spec["classes"])
+        print(f"  {name:<18} [{shape}]")
+        print(f"    {spec['description']}")
+        print(f"    {'Stages' if mode == 'suite' else 'Mix'}: {classes}\n")
+    return 0
+
+
+def _slug(text: str) -> str:
+    cleaned = re.sub(r"[^a-zA-Z0-9._-]+", "-", text.strip()).strip("-")
+    return cleaned[:48] or "run"
+
+
+def _ensure_http_url(raw: str | None) -> str:
+    if not raw:
+        return "http://127.0.0.1:8000"
+    s = raw.strip()
+    return s if "://" in s else "http://" + s
+
+
+def cmd_run(args: argparse.Namespace) -> int:
+    base_url = _ensure_http_url(args.base_url or args.url)
+
+    # Interactive menu if explicitly requested via --menu (or zero-arg TTY launch)
+    if getattr(args, "menu", False):
+        if not sys.stdin.isatty() or not sys.stderr.isatty():
+            sys.stderr.write("Note: --menu requires an interactive terminal; running directly.\n")
+        else:
+            choice = run_interactive_launcher(
+                initial_url=base_url,
+                initial_scenario=args.scenario,
+                initial_concurrency=args.concurrency,
+                initial_duration=args.duration,
+                initial_checkpoint=args.checkpoint,
+                initial_api_key=args.api_key,
+                initial_model=args.model,
+                initial_label=args.label,
+                insecure_tls=args.insecure,
+            )
+            if choice.action == "quit":
+                return 0
+            if choice.action == "compare" and choice.compare_files:
+                artifacts = [load_artifact(p) for p in choice.compare_files]
+                use_col = should_use_color(force_no_color=getattr(args, "no_color", False))
+                print(format_comparison(artifacts, color=use_col))
+                return 0
+            base_url = choice.base_url
+            args.scenario = choice.scenario
+            if choice.concurrency is not None:
+                args.concurrency = choice.concurrency
+            if choice.duration is not None:
+                args.duration = choice.duration
+            if choice.checkpoint is not None:
+                args.checkpoint = choice.checkpoint
+            if choice.label is not None:
+                args.label = choice.label
+            if choice.api_key is not None:
+                args.api_key = choice.api_key
+            if choice.model is not None:
+                args.model = choice.model
+
+    scenario = load_scenario(args.scenario)
+    extra_body: dict[str, Any] | None = None
+    if args.extra_body:
+        parsed_extra = json.loads(args.extra_body)
+        if not isinstance(parsed_extra, dict):
+            raise SystemExit("Error: --extra-body must be a JSON object (e.g. '{\"chat_template_kwargs\":{...}}').")
+        if parsed_extra.get("stream") is False:
+            raise SystemExit("Error: --extra-body cannot set \"stream\": false (SSE streaming is required).")
+        extra_body = parsed_extra
+
+    if args.concurrency is not None and args.concurrency <= 0:
+        raise SystemExit("Error: --concurrency must be > 0.")
+    if args.timeout <= 0:
+        raise SystemExit("Error: --timeout must be > 0.")
+
+    use_tui = should_use_tui(force_tui=args.tui, no_tui=args.no_tui, quiet=args.quiet)
+
+    if not args.quiet and not use_tui:
+        sys.stderr.write(
+            f"Starting tokbench v{__version__} | target={base_url} | scenario={scenario.get('name')}\n"
+        )
+        sys.stderr.flush()
+
+    warmup_s = parse_duration_seconds(args.warmup) if args.warmup is not None else None
+    duration_s = parse_duration_seconds(args.duration) if args.duration is not None else None
+    drain_s = parse_duration_seconds(args.drain) if args.drain is not None else None
+    checkpoint_s = parse_duration_seconds(args.checkpoint) if args.checkpoint is not None else None
+    if duration_s is not None and duration_s <= 0:
+        raise SystemExit("Error: --duration must be > 0.")
+    if drain_s is not None and drain_s <= 0:
+        raise SystemExit("Error: --drain must be > 0.")
+
+    artifact = run_benchmark(
+        base_url=base_url,
+        scenario=scenario,
+        model=args.model,
+        api_key=args.api_key,
+        label=args.label,
+        hardware=args.hardware,
+        notes=args.notes,
+        mode_override=args.mode,
+        concurrency_override=args.concurrency,
+        rps_override=args.rps,
+        warmup_override=warmup_s,
+        duration_override=duration_s,
+        drain_override=drain_s,
+        seed=args.seed,
+        run_nonce=args.run_nonce,
+        prompt_scale=args.prompt_scale,
+        output_scale=args.output_scale,
+        temperature_override=args.temperature,
+        echo_assistant=args.echo_assistant,
+        insecure_tls=args.insecure,
+        include_stream_options=not args.no_stream_options,
+        timeout_seconds=args.timeout,
+        extra_body=extra_body,
+        progress_cb=None if use_tui else _make_progress_printer(args.quiet),
+        use_tui=use_tui,
+        checkpoint_seconds=checkpoint_s,
+        checkpoint_cb=None if use_tui else _make_checkpoint_printer(args.quiet),
+    )
+
+    if not args.quiet and not use_tui:
+        sys.stderr.write("\r" + " " * 96 + "\r")
+        sys.stderr.flush()
+
+    out_path: Path | None = Path(args.output) if args.output else None
+    html_path: Path | None = Path(args.html) if args.html else None
+
+    if not args.no_save and out_path is None and html_path is None:
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+        eng = _slug(artifact["meta"].get("engine_detected", "server"))
+        scen_slug = _slug(artifact["config"].get("scenario_name", "bench"))
+        auto_dir = Path("tokbench-runs")
+        base_stem = f"{stamp}_{eng}_{scen_slug}"
+        out_path = auto_dir / f"{base_stem}.json"
+        if out_path.exists():
+            ms_suffix = datetime.now().strftime("%f")[:3]
+            base_stem = f"{base_stem}-{ms_suffix}"
+            out_path = auto_dir / f"{base_stem}.json"
+        html_path = auto_dir / f"{base_stem}.html"
+
+    if out_path is not None:
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(json.dumps(artifact, indent=2), encoding="utf-8")
+
+    if html_path is not None:
+        write_html_report([artifact], html_path)
+
+    use_col = should_use_color(force_no_color=getattr(args, "no_color", False))
+    print(format_single_summary(artifact, color=use_col))
+    if out_path is not None or html_path is not None:
+        dim = "\x1b[90m" if use_col else ""
+        cyn = "\x1b[36m" if use_col else ""
+        rst = "\x1b[0m" if use_col else ""
+        print(f"\n{dim}{'─' * 72}{rst}")
+        if out_path is not None:
+            print(f"  {dim}Saved JSON{rst}  {cyn}{out_path}{rst}")
+        if html_path is not None:
+            print(f"  {dim}Saved HTML{rst}  {cyn}{html_path}{rst}")
+    return 0
+
+
+def cmd_compare(args: argparse.Namespace) -> int:
+    if len(args.files) < 2:
+        raise SystemExit("Error: `compare` requires at least 2 JSON artifact files.")
+    artifacts = [load_artifact(p) for p in args.files]
+    use_col = False if args.markdown else should_use_color(force_no_color=getattr(args, "no_color", False))
+    print(format_comparison(artifacts, markdown=args.markdown, color=use_col))
+    if args.html:
+        html_path = Path(args.html)
+        write_html_report(artifacts, html_path)
+        sys.stderr.write(f"\nSaved comparison HTML report: {html_path}\n")
+    return 0
+
+
+def cmd_report(args: argparse.Namespace) -> int:
+    artifacts = [load_artifact(p) for p in args.files]
+    out = Path(args.output)
+    write_html_report(artifacts, out)
+    print(f"Wrote self-contained HTML report ({len(artifacts)} run(s)) to {out}")
+    return 0
+
+
+def cmd_inspect(args: argparse.Namespace) -> int:
+    artifact = load_artifact(args.file)
+    use_col = should_use_color(force_no_color=getattr(args, "no_color", False))
+    print(format_single_summary(artifact, color=use_col))
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="tokbench",
+        description=(
+            "Realistic, repeatable, 1-2 minute cross-engine LLM mixed-load benchmark "
+            "(works against Flare, KK, vLLM, SGLang, llama.cpp, and any OpenAI-compatible server)."
+        ),
+    )
+    p.add_argument("--version", action="version", version=f"tokbench {__version__}")
+    sub = p.add_subparsers(dest="command", required=True)
+
+    # scenarios
+    sp_scen = sub.add_parser("scenarios", help="List built-in mixed-load scenarios.")
+    sp_scen.set_defaults(func=cmd_scenarios)
+
+    # run
+    sp_run = sub.add_parser("run", help="Run a repeatable mixed-load benchmark against an OpenAI-compatible server (default command).")
+    sp_run.add_argument("url", nargs="?", default=None, help="Optional positional server URL (default: http://127.0.0.1:8000)")
+    sp_run.add_argument("--base-url", default=None, help="Server base URL (overrides positional url; default: http://127.0.0.1:8000)")
+    sp_run.add_argument("--model", help="Model ID (auto-discovered from GET /v1/models if omitted)")
+    sp_run.add_argument("--api-key", help="Optional Bearer API key")
+    sp_run.add_argument("--scenario", default="mixed-c32", help="Built-in scenario name or path to custom scenario JSON (default: mixed-c32)")
+    sp_run.add_argument("--mode", choices=("closed-loop", "open-loop", "sweep", "suite"), help="Override scenario driving mode")
+    sp_run.add_argument("-c", "--concurrency", type=int, help="Override concurrency (or max in-flight cap in open-loop)")
+    sp_run.add_argument("--rps", type=float, help="Override request arrival rate (req/s) for open-loop mode")
+    sp_run.add_argument("--warmup", type=str, help="Override warmup duration (e.g. '15s', '30', '1m')")
+    sp_run.add_argument("-d", "--duration", type=str, help="Override steady-state measurement duration (e.g. '90s', '2m', '5m', '1m30s')")
+    sp_run.add_argument("--drain", type=str, help="Override max drain time after window closes (e.g. '15s')")
+    sp_run.add_argument(
+        "--checkpoint",
+        type=str,
+        help="Rolling checkpoint interval (e.g. '1m', '30s', '2m'; auto='1m' when duration >= 90s; '0' disables)",
+    )
+    sp_run.add_argument("--seed", type=int, default=42, help="Deterministic PRNG seed (default: 42)")
+    sp_run.add_argument(
+        "--run-nonce",
+        default="auto",
+        help="Nonce for cold prompts ('auto' prevents cross-run cache leakage; pass a fixed string to test warm cross-run cache)",
+    )
+    sp_run.add_argument("--prompt-scale", type=float, default=1.0, help="Multiply scenario prompt token targets (e.g. 0.5 or 2.0)")
+    sp_run.add_argument("--output-scale", type=float, default=1.0, help="Multiply scenario output token targets")
+    sp_run.add_argument("--temperature", type=float, help="Override sampling temperature (default: 0.0 for deterministic comparability)")
+    sp_run.add_argument("--echo-assistant", action="store_true", help="Echo real server replies in multi-turn sessions (enabled by default on built-in agentic classes)")
+    sp_run.add_argument("--extra-body", help="Optional JSON object merged into every chat completion request body")
+    sp_run.add_argument("--no-stream-options", action="store_true", help="Do not send stream_options={include_usage:true}")
+    sp_run.add_argument("--insecure", action="store_true", help="Skip TLS certificate verification for self-signed HTTPS servers")
+    sp_run.add_argument("--timeout", type=float, default=180.0, help="Per-request HTTP socket timeout in seconds")
+    sp_run.add_argument("--label", help="Human-readable label for this run (e.g. 'Flare TP4 RAM-PLE' or 'KK TP4')")
+    sp_run.add_argument("--hardware", help="Optional hardware tag stored in artifact metadata (e.g. '4x RTX 6000 Pro')")
+    sp_run.add_argument("--notes", help="Optional freeform notes stored in artifact metadata")
+    sp_run.add_argument("-o", "--output", help="Path to write full JSON result artifact (auto-saved under ./tokbench-runs/ if omitted)")
+    sp_run.add_argument("--html", help="Path to write a self-contained HTML visual report (auto-saved alongside JSON if omitted)")
+    sp_run.add_argument("--no-save", action="store_true", help="Do not auto-save JSON/HTML artifacts to ./tokbench-runs/")
+    sp_run.add_argument("--menu", action="store_true", help="Open interactive scenario/settings launcher menu before running")
+    sp_run.add_argument("--tui", action="store_true", help="Force live ANSI TUI dashboard (auto-enabled on TTYs)")
+    sp_run.add_argument("--no-tui", action="store_true", help="Disable live TUI and use simple single-line progress")
+    sp_run.add_argument("--no-color", action="store_true", help="Disable ANSI color in terminal summary output")
+    sp_run.add_argument("-q", "--quiet", action="store_true", help="Suppress live TUI and progress output on stderr")
+    sp_run.set_defaults(func=cmd_run)
+
+    # compare
+    sp_cmp = sub.add_parser("compare", help="Compare two or more saved JSON run artifacts side by side.")
+    sp_cmp.add_argument("files", nargs="+", help="Two or more JSON artifacts produced by `run -o`")
+    sp_cmp.add_argument("--markdown", action="store_true", help="Format comparison table as GitHub/Discord Markdown")
+    sp_cmp.add_argument("--no-color", action="store_true", help="Disable ANSI color in terminal output")
+    sp_cmp.add_argument("--html", help="Also generate a side-by-side self-contained HTML visual comparison report")
+    sp_cmp.set_defaults(func=cmd_compare)
+
+    # report
+    sp_rep = sub.add_parser("report", help="Generate a self-contained HTML report from 1+ JSON artifacts.")
+    sp_rep.add_argument("files", nargs="+", help="One or more JSON artifacts")
+    sp_rep.add_argument("-o", "--output", required=True, help="Output HTML file path")
+    sp_rep.set_defaults(func=cmd_report)
+
+    # inspect
+    sp_ins = sub.add_parser("inspect", help="Print the terminal summary for an existing JSON artifact.")
+    sp_ins.add_argument("file", help="Path to a saved JSON artifact")
+    sp_ins.add_argument("--no-color", action="store_true", help="Disable ANSI color in terminal output")
+    sp_ins.set_defaults(func=cmd_inspect)
+
+    return p
+
+
+_SUBCOMMANDS = frozenset({"run", "compare", "report", "scenarios", "inspect"})
+_ROOT_FLAGS = frozenset({"-h", "--help", "--version"})
+
+
+def _normalize_argv(argv: list[str], *, is_tty: bool | None = None) -> list[str]:
+    """Allow zero-flag / positional-URL invocation without typing `run`.
+
+    Examples:
+        tokbench.pyz                     -> interactive menu on TTY, else run localhost:8000
+        tokbench.pyz 192.168.0.213:8002  -> run http://192.168.0.213:8002
+        tokbench.pyz -d 2m               -> run -d 2m
+    """
+    if not argv:
+        tty_mode = (sys.stdin.isatty() and sys.stderr.isatty()) if is_tty is None else is_tty
+        return ["run", "--menu"] if tty_mode else ["run"]
+    first = argv[0]
+    if first == "menu":
+        return ["run", "--menu", *argv[1:]]
+    if first in _SUBCOMMANDS or first in _ROOT_FLAGS:
+        return argv
+    return ["run", *argv]
+
+
+def main(argv: list[str] | None = None) -> int:
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    parser = build_parser()
+    args = parser.parse_args(_normalize_argv(raw_argv))
+    try:
+        return int(args.func(args))
+    except KeyboardInterrupt:
+        sys.stderr.write("\nInterrupted by user.\n")
+        return 130

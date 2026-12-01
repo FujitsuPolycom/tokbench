@@ -1,0 +1,479 @@
+"""Auto-detected server telemetry sidecar (Flare Helios, vLLM, SGLang, llama.cpp).
+
+Always optional and non-fatal: if a target server (such as KK or an external
+proxy) does not expose `/metrics`, telemetry cleanly records `engine="generic"`
+and never interferes with the benchmark.
+"""
+
+from __future__ import annotations
+
+import math
+import re
+import threading
+import time
+from typing import Any
+
+from .client import OpenAISSEClient
+
+_FLARE_SENTINEL_KEYS = ("prefill_tokens", "generated_tokens", "replay_gpu_ns", "total_pages")
+_PROM_LINE_RE = re.compile(
+    r'^([a-zA-Z_:][a-zA-Z0-9_:]*)(\{[^}]*\})?\s+([+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?|[+-]?Inf|NaN)(?:\s+\d+)?$'
+)
+_PROM_LABEL_RE = re.compile(r'([a-zA-Z_][a-zA-Z0-9_]*)="((?:[^"\\]|\\.)*)"')
+
+
+def flare_kv_stats(snap: dict[str, Any]) -> dict[str, float | None]:
+    """Single canonical Flare KV pool calculation used across telemetry, TUI, checkpoints, and HTML.
+
+    Helios deducts active pages, cached tail pages, AND snapshot-alias backing
+    pages of cached checkpoints from `free_pages`, while `cached_pages` reports
+    prefix-cache tail pages only. Therefore:
+    - `allocated_pct = (total - free) / total * 100` (active + cache + snapshot aliases)
+    - `cached_tail_pct = cached / total * 100` (evictable prefix-cache tail pages)
+    - `free_pct = free / total * 100`
+    """
+    tot = int(snap.get("total_pages", 0) or 0)
+    if tot <= 0:
+        return {"allocated_pct": None, "cached_tail_pct": None, "free_pct": None}
+    free = max(0, int(snap.get("free_pages", 0) or 0))
+    cached = max(0, int(snap.get("cached_pages", 0) or 0))
+    allocated = max(0, tot - free)
+    return {
+        "allocated_pct": round(allocated / tot * 100.0, 1),
+        "cached_tail_pct": round(min(tot, cached) / tot * 100.0, 1),
+        "free_pct": round(min(tot, free) / tot * 100.0, 1),
+    }
+
+
+def parse_prometheus_text(text: str) -> list[tuple[str, dict[str, str], float]]:
+    """Zero-dep Prometheus exposition parser supporting quoted labels, timestamps, and NaN/Inf."""
+    out: list[tuple[str, dict[str, str], float]] = []
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        m = _PROM_LINE_RE.match(line)
+        if not m:
+            continue
+        name, raw_labels, raw_val = m.group(1), m.group(2), m.group(3)
+        labels: dict[str, str] = {}
+        if raw_labels:
+            for lm in _PROM_LABEL_RE.finditer(raw_labels):
+                labels[lm.group(1)] = lm.group(2)
+        try:
+            val = float(raw_val)
+            if math.isnan(val) or math.isinf(val):
+                continue
+        except ValueError:
+            continue
+        out.append((name, labels, val))
+    return out
+
+
+def discover_model(client: OpenAISSEClient) -> tuple[str | None, list[str], dict[str, Any]]:
+    """Query GET /v1/models to discover available model IDs and optional Flare metadata."""
+    try:
+        status, data = client.get_json(client.models_path, timeout=5.0)
+        if status == 200 and isinstance(data, dict) and isinstance(data.get("data"), list):
+            ids = [item.get("id") for item in data["data"] if isinstance(item, dict) and isinstance(item.get("id"), str)]
+            extra: dict[str, Any] = {}
+            if data["data"] and isinstance(data["data"][0], dict):
+                if isinstance(data["data"][0].get("flare"), dict):
+                    fl = data["data"][0]["flare"]
+                    extra = {
+                        "max_concurrency": fl.get("max_concurrency"),
+                        "prefill_chunk_size": fl.get("prefill_chunk_size"),
+                        "vocab_size": fl.get("vocab_size"),
+                    }
+            return (ids[0] if ids else None), ids, extra
+    except Exception:
+        pass
+    return None, [], {}
+
+
+class TelemetrySidecar:
+    """Polls server telemetry passively during warmup + steady-state window."""
+
+    def __init__(self, client: OpenAISSEClient, *, poll_interval_s: float = 1.0, on_sample: Any = None) -> None:
+        self.client = client
+        self.poll_interval_s = max(0.25, poll_interval_s)
+        self.on_sample = on_sample
+        self.engine_detected: str = "generic"
+        self.samples: list[dict[str, Any]] = []
+        self.window_start_snap: dict[str, Any] | None = None
+        self.window_end_snap: dict[str, Any] | None = None
+        self.window_start_snap_perf: float | None = None
+        self.window_end_snap_perf: float | None = None
+        self.prom_start: list[tuple[str, dict[str, str], float]] = []
+        self.prom_end: list[tuple[str, dict[str, str], float]] = []
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._t0_perf: float = 0.0
+        self._lock = threading.Lock()
+
+    def probe(self) -> str:
+        """Detect Flare JSON metrics or generic Prometheus metrics."""
+        try:
+            status, payload = self.client.get_json(f"{self.client.metrics_path}?format=json", timeout=3.0)
+            if status == 200 and isinstance(payload, dict) and all(k in payload for k in _FLARE_SENTINEL_KEYS):
+                self.engine_detected = "flare"
+                return self.engine_detected
+        except Exception:
+            pass
+
+        try:
+            status, text = self.client.get_text(self.client.metrics_path, timeout=3.0)
+            if status == 200 and text:
+                if "flare_" in text:
+                    self.engine_detected = "flare-prom"
+                elif "vllm:" in text:
+                    self.engine_detected = "vllm"
+                elif "sglang:" in text:
+                    self.engine_detected = "sglang"
+                elif "llamacpp:" in text:
+                    self.engine_detected = "llamacpp"
+                else:
+                    self.engine_detected = "prometheus"
+        except Exception:
+            self.engine_detected = "generic"
+
+        return self.engine_detected
+
+    def _fetch_one(self) -> dict[str, Any] | None:
+        if self.engine_detected == "flare":
+            try:
+                status, data = self.client.get_json(f"{self.client.metrics_path}?format=json", timeout=1.5)
+                if status == 200 and isinstance(data, dict):
+                    return data
+            except Exception:
+                return None
+        elif self.engine_detected in ("vllm", "sglang", "llamacpp", "flare-prom", "prometheus"):
+            try:
+                status, text = self.client.get_text(self.client.metrics_path, timeout=1.5)
+                if status == 200:
+                    return self._extract_generic_prom(parse_prometheus_text(text))
+            except Exception:
+                return None
+        return None
+
+    @staticmethod
+    def _extract_generic_prom(rows: list[tuple[str, dict[str, str], float]]) -> dict[str, Any]:
+        snap: dict[str, Any] = {}
+        ratio_vals: list[float] = []
+        sum_wanted = {
+            "vllm:num_requests_running": "running",
+            "vllm:num_requests_waiting": "waiting",
+            "sglang:num_running_reqs": "running",
+            "sglang:num_queue_reqs": "waiting",
+            "llamacpp:requests_processing": "running",
+            "llamacpp:requests_deferred": "waiting",
+        }
+        ratio_wanted = {
+            "vllm:gpu_cache_usage_perc",
+            "vllm:kv_cache_usage_perc",
+            "sglang:token_usage",
+        }
+        for name, _labels, val in rows:
+            if name in sum_wanted:
+                k = sum_wanted[name]
+                snap[k] = snap.get(k, 0.0) + val
+            elif name in ratio_wanted:
+                # Normalize if exported as 0..100 vs 0..1
+                ratio_vals.append(val / 100.0 if val > 1.5 else val)
+        if ratio_vals:
+            snap["kv_cache_usage_ratio"] = sum(ratio_vals) / len(ratio_vals)
+        return snap
+
+    def start(self, t0_perf: float) -> None:
+        self._t0_perf = t0_perf
+        if self.engine_detected == "generic":
+            return
+        self._stop.clear()
+        self._thread = threading.Thread(target=self._loop, name="telemetry-poller", daemon=True)
+        self._thread.start()
+
+    def _loop(self) -> None:
+        while not self._stop.is_set():
+            snap = self._fetch_one()
+            if snap is not None:
+                with self._lock:
+                    self.samples.append({"t_s": round(time.perf_counter() - self._t0_perf, 3), "data": snap})
+                if self.on_sample is not None:
+                    self.on_sample(self.engine_detected, snap)
+            self._stop.wait(self.poll_interval_s)
+
+    def mark_window_start(self) -> None:
+        if self.engine_detected == "generic":
+            return
+        snap = self._fetch_one()
+        if snap is not None:
+            self.window_start_snap = snap
+            self.window_start_snap_perf = time.perf_counter()
+        if self.engine_detected == "flare":
+            try:
+                st, txt = self.client.get_text(f"{self.client.metrics_path}?format=prometheus", timeout=1.5)
+                if st != 200:
+                    st, txt = self.client.get_text(self.client.metrics_path, timeout=1.5)
+                if st == 200:
+                    self.prom_start = parse_prometheus_text(txt)
+            except Exception:
+                pass
+
+    def mark_window_end(self) -> None:
+        if self.engine_detected == "generic":
+            return
+        snap = self._fetch_one()
+        if snap is not None:
+            self.window_end_snap = snap
+            self.window_end_snap_perf = time.perf_counter()
+        if self.engine_detected == "flare":
+            try:
+                st, txt = self.client.get_text(f"{self.client.metrics_path}?format=prometheus", timeout=1.5)
+                if st != 200:
+                    st, txt = self.client.get_text(self.client.metrics_path, timeout=1.5)
+                if st == 200:
+                    self.prom_end = parse_prometheus_text(txt)
+            except Exception:
+                pass
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=3.0)
+
+    def summarize(self, *, window_seconds: float, target_concurrency: int) -> dict[str, Any]:
+        with self._lock:
+            samples = list(self.samples)
+
+        result: dict[str, Any] = {
+            "engine_detected": self.engine_detected,
+            "sample_count": len(samples),
+            "samples": samples,
+        }
+        if self.engine_detected != "flare":
+            if samples:
+                in_win = [s["data"] for s in samples if 0.0 <= s["t_s"] <= window_seconds]
+                if in_win:
+                    running = [d["running"] for d in in_win if "running" in d]
+                    waiting = [d["waiting"] for d in in_win if "waiting" in d]
+                    kv = [d["kv_cache_usage_ratio"] for d in in_win if "kv_cache_usage_ratio" in d]
+                    result["summary"] = {
+                        "avg_running": round(sum(running) / len(running), 2) if running else None,
+                        "avg_waiting": round(sum(waiting) / len(waiting), 2) if waiting else None,
+                        "peak_kv_usage_pct": round(max(kv) * 100.0, 1) if kv else None,
+                    }
+            return result
+
+        start = self.window_start_snap
+        end = self.window_end_snap
+        if not start or not end:
+            return result
+
+        def delta(key: str) -> int:
+            return max(0, int(end.get(key, 0)) - int(start.get(key, 0)))
+
+        d_prefill = delta("prefill_tokens")
+        d_gen = delta("generated_tokens")
+        d_draft_steps = delta("draft_steps")
+        d_verify_steps = delta("verify_steps")
+        d_verif_drafts = delta("verification_drafts")
+        d_verif_rounds = delta("verification_rounds")
+        d_accepted = delta("accepted_drafts")
+        d_completed = delta("completed")
+        d_failed = delta("failed")
+        d_gpu_ns = delta("replay_gpu_ns")
+        d_ple_wait_ns = delta("replay_readiness_wait_ns")
+        d_reused = delta("reused_tokens")
+        d_host_hits = delta("host_hits")
+        d_host_reused = delta("host_reused_tokens")
+        d_host_in = delta("host_bytes_in")
+        d_host_out = delta("host_bytes_out")
+
+        in_win = [s["data"] for s in samples if 0.0 <= s["t_s"] <= window_seconds]
+        avg_active = sum(d.get("active", 0) for d in in_win) / len(in_win) if in_win else float(end.get("active", 0))
+        max_active = max((d.get("active", 0) for d in in_win), default=int(end.get("active", 0)))
+        avg_pending = sum(d.get("pending", 0) for d in in_win) / len(in_win) if in_win else float(end.get("pending", 0))
+        max_pending = max((d.get("pending", 0) for d in in_win), default=int(end.get("pending", 0)))
+
+        total_pages = int(end.get("total_pages", 0))
+        page_tokens = int(end.get("page_tokens", 0))
+        kv_rows = [flare_kv_stats(d) for d in in_win]
+        alloc_vals = [k["allocated_pct"] for k in kv_rows if k["allocated_pct"] is not None]
+        cache_vals = [k["cached_tail_pct"] for k in kv_rows if k["cached_tail_pct"] is not None]
+        avg_alloc_pct = sum(alloc_vals) / len(alloc_vals) if alloc_vals else flare_kv_stats(end)["allocated_pct"]
+        peak_alloc_pct = max(alloc_vals) if alloc_vals else flare_kv_stats(end)["allocated_pct"]
+        avg_cached_tail_pct = sum(cache_vals) / len(cache_vals) if cache_vals else flare_kv_stats(end)["cached_tail_pct"]
+
+        actual_snap_s = (
+            max(0.1, self.window_end_snap_perf - self.window_start_snap_perf)
+            if (self.window_start_snap_perf is not None and self.window_end_snap_perf is not None)
+            else max(0.1, window_seconds)
+        )
+        window_ns = actual_snap_s * 1e9
+        gpu_busy_pct = min(100.0, (d_gpu_ns / window_ns) * 100.0)
+        ple_wait_pct_of_gpu = (d_ple_wait_ns / d_gpu_ns) * 100.0 if d_gpu_ns > 0 else 0.0
+        ple_wait_pct_of_wall = min(100.0, (d_ple_wait_ns / window_ns) * 100.0)
+        draft_accept_rate = (d_accepted / d_verif_drafts) if d_verif_drafts > 0 else None
+        tok_per_verif_round = (d_gen / d_verif_rounds) if d_verif_rounds > 0 else None
+        avg_batch_per_step = (d_verif_rounds / d_verify_steps) if d_verify_steps > 0 else None
+        total_prompt_handled = d_prefill + d_reused + d_host_reused
+        prefix_reuse_pct = ((d_reused + d_host_reused) / total_prompt_handled * 100.0) if total_prompt_handled > 0 else 0.0
+
+        decode_weight_bytes = int(end.get("decode_weight_bytes", 0))
+        effective_bw_gbs = (
+            (decode_weight_bytes * d_verify_steps) / (actual_snap_s * 1e9)
+            if decode_weight_bytes > 0
+            else None
+        )
+
+        graph_launches = _diff_prom_by_label(self.prom_start, self.prom_end, "flare_graph_launches_total")
+
+        summary = {
+            "learned_drafter": bool(end.get("learned_drafter", False)),
+            "snap_window_seconds": round(actual_snap_s, 3),
+            "server_generated_tok_s": round(d_gen / actual_snap_s, 2),
+            "server_prefill_tok_s": round(d_prefill / actual_snap_s, 2),
+            "generated_tokens": d_gen,
+            "prefill_tokens": d_prefill,
+            "reused_tokens": d_reused,
+            "host_reused_tokens": d_host_reused,
+            "prefix_reuse_pct": round(prefix_reuse_pct, 1),
+            "completed_requests": d_completed,
+            "failed_requests": d_failed,
+            "avg_active_slots": round(avg_active, 2),
+            "max_active_slots": max_active,
+            "avg_pending_queue": round(avg_pending, 2),
+            "max_pending_queue": max_pending,
+            "gpu_busy_pct": round(gpu_busy_pct, 1),
+            "ple_readiness_wait_pct_of_gpu": round(ple_wait_pct_of_gpu, 2),
+            "ple_readiness_wait_pct_of_wall": round(ple_wait_pct_of_wall, 2),
+            "verify_steps": d_verify_steps,
+            "draft_steps": d_draft_steps,
+            "avg_batch_per_verify_step": round(avg_batch_per_step, 2) if avg_batch_per_step is not None else None,
+            "draft_acceptance_rate": round(draft_accept_rate, 3) if draft_accept_rate is not None else None,
+            "tokens_per_verify_round": round(tok_per_verif_round, 2) if tok_per_verif_round is not None else None,
+            "total_kv_pages": total_pages,
+            "page_tokens": page_tokens,
+            "total_kv_token_capacity": total_pages * page_tokens,
+            # Honest canonical KV metrics (legacy keys kept as aliases for backward compat)
+            "avg_kv_allocated_pct": round(avg_alloc_pct, 1) if avg_alloc_pct is not None else None,
+            "peak_kv_allocated_pct": round(peak_alloc_pct, 1) if peak_alloc_pct is not None else None,
+            "avg_kv_cached_tail_pct": round(avg_cached_tail_pct, 1) if avg_cached_tail_pct is not None else None,
+            "avg_kv_occupancy_pct": round(avg_alloc_pct, 1) if avg_alloc_pct is not None else None,
+            "peak_kv_occupancy_pct": round(peak_alloc_pct, 1) if peak_alloc_pct is not None else None,
+            "avg_cached_kv_pct": round(avg_cached_tail_pct, 1) if avg_cached_tail_pct is not None else None,
+            "host_hits": d_host_hits,
+            "host_mb_in": round(d_host_in / (1024 * 1024), 2),
+            "host_mb_out": round(d_host_out / (1024 * 1024), 2),
+            "effective_weight_bw_gbs": round(effective_bw_gbs, 1) if effective_bw_gbs is not None else None,
+            "graph_launches": graph_launches,
+        }
+        result["summary"] = summary
+        result["diagnostics"] = build_flare_diagnostics(summary, target_concurrency=target_concurrency)
+        return result
+
+
+def _diff_prom_by_label(
+    start: list[tuple[str, dict[str, str], float]],
+    end: list[tuple[str, dict[str, str], float]],
+    metric_name: str,
+) -> dict[str, int]:
+    if not start or not end:
+        return {}
+
+    def collect(rows: list[tuple[str, dict[str, str], float]]) -> dict[str, float]:
+        acc: dict[str, float] = {}
+        for name, labels, val in rows:
+            if name != metric_name:
+                continue
+            key = ",".join(f"{k}={v}" for k, v in sorted(labels.items())) or "total"
+            acc[key] = acc.get(key, 0.0) + val
+        return acc
+
+    s_map = collect(start)
+    e_map = collect(end)
+    out: dict[str, int] = {}
+    for k, ev in e_map.items():
+        diff = int(round(ev - s_map.get(k, 0.0)))
+        if diff > 0:
+            out[k] = diff
+    return out
+
+
+def build_flare_diagnostics(summary: dict[str, Any], *, target_concurrency: int) -> list[dict[str, str]]:
+    """Generate actionable plain-English bottleneck findings from Flare telemetry."""
+    findings: list[dict[str, str]] = []
+    avg_active = summary.get("avg_active_slots", 0.0)
+    avg_pending = summary.get("avg_pending_queue", 0.0)
+    gpu_busy = summary.get("gpu_busy_pct", 0.0)
+    ple_pct = summary.get("ple_readiness_wait_pct_of_gpu", 0.0)
+    peak_alloc = summary.get("peak_kv_allocated_pct")
+    avg_cached_tail = summary.get("avg_kv_cached_tail_pct") or 0.0
+    acc = summary.get("draft_acceptance_rate")
+    learned = summary.get("learned_drafter", False)
+
+    if target_concurrency >= 4 and avg_active < target_concurrency * 0.75 and avg_pending >= 1.0:
+        findings.append({
+            "severity": "high",
+            "area": "admission_cap",
+            "message": (
+                f"Helios averaged only {avg_active:.1f} active slots vs C={target_concurrency} "
+                f"(avg pending={avg_pending:.1f}, max pending={summary.get('max_pending_queue', 0)}). "
+                "Concurrency is being throttled by KV pool size or prepared max batch capacity."
+            ),
+        })
+
+    if ple_pct >= 5.0:
+        findings.append({
+            "severity": "high" if ple_pct >= 12.0 else "medium",
+            "area": "ram_ple_readiness",
+            "message": (
+                f"Exposed embedding readiness wait consumed {ple_pct:.1f}% of GPU replay time "
+                f"({summary.get('ple_readiness_wait_pct_of_wall', 0):.1f}% of wall time). "
+                "RAM PLE delivery is directly stalling CUDA graph execution."
+            ),
+        })
+
+    if gpu_busy > 0 and gpu_busy < 75.0:
+        findings.append({
+            "severity": "high" if gpu_busy < 60.0 else "medium",
+            "area": "host_bubble",
+            "message": (
+                f"GPU replay busy time was only {gpu_busy:.1f}% of the measurement window "
+                f"({100.0 - gpu_busy:.1f}% host scheduling, submission, HTTP, or stall bubbles)."
+            ),
+        })
+
+    # Only flag KV pressure when there is actual queueing OR allocated KV is near 100% with low evictable cache
+    if peak_alloc is not None and peak_alloc >= 96.0 and (avg_pending >= 0.5 or avg_cached_tail < 15.0):
+        findings.append({
+            "severity": "high" if avg_pending >= 1.0 else "medium",
+            "area": "kv_pressure",
+            "message": (
+                f"Allocated KV pool peaked at {peak_alloc:.1f}% with only {avg_cached_tail:.1f}% evictable "
+                f"cache tails (avg pending={avg_pending:.1f}, cap={summary.get('total_kv_token_capacity', 0):,} tok)."
+            ),
+        })
+
+    if learned and acc is not None and acc < 0.45:
+        findings.append({
+            "severity": "medium",
+            "area": "speculative_acceptance",
+            "message": (
+                f"Draft acceptance rate averaged {acc * 100.0:.1f}% "
+                f"({summary.get('tokens_per_verify_round', 0):.2f} tok/verify round). "
+                "Verify whether speculative draft width is net-positive at this concurrency."
+            ),
+        })
+
+    if not findings:
+        findings.append({
+            "severity": "info",
+            "area": "healthy",
+            "message": (
+                f"No Helios internal bottleneck flagged: GPU busy={gpu_busy:.1f}%, "
+                f"PLE wait={ple_pct:.1f}% of GPU, active={avg_active:.1f}/{target_concurrency}, pending={avg_pending:.1f}."
+            ),
+        })
+
+    return findings

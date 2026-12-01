@@ -1,0 +1,553 @@
+"""Interactive zero-dependency TUI launcher menu for tokbench.
+
+Shows a clean scenario picker with a plain-English Scenario Card explaining what
+each workload simulates and how it runs, a live background server probe, single-key
+parameter editing (URL, Concurrency, Duration, Checkpoints, Label), and one-key
+launch into the live benchmark TUI. Works on Windows (msvcrt) and Unix (termios).
+"""
+
+from __future__ import annotations
+
+import os
+import select
+import shlex
+import shutil
+import sys
+import threading
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from .client import OpenAISSEClient
+from .engine import format_duration_short, parse_duration_seconds
+from .scenarios import SCENARIOS
+from .telemetry import TelemetrySidecar, discover_model
+from .tui import (
+    _BLUE,
+    _BOLD,
+    _BRIGHT_CYAN,
+    _CYAN,
+    _DIM,
+    _ESC,
+    _GRAY,
+    _GREEN,
+    _MAGENTA,
+    _RED,
+    _RESET,
+    _WHITE,
+    _YELLOW,
+    ansi_truncate,
+    enable_windows_vt100,
+)
+
+# Concise plain-English "What it catches" blurb for each built-in scenario
+_SCENARIO_CATCHES: dict[str, str] = {
+    "mixed-c32": "Realistic C=32 mixed load: shared-prefix coding agents, heavy-prefill HoL decode stalls, KV & admission pressure.",
+    "realistic-prod": "Full production simulation with 2K org-wide shared tool prefixes, real assistant echo, log-skewed prompts & tool think times.",
+    "full-diagnostic": "6-stage dev-regression gauntlet: C=4 low-latency, C=32 raw decode, prefix-cache reuse, prefill storm, full mixed C=32 & KV pressure.",
+    "mixed-c4": "Low-concurrency C=4 mixed check (1 per class) — ideal for single-GPU, GB10/Spark, and snappy interactive dev validation.",
+    "mixed-c8": "Moderate C=8 mixed workload (3 interactive, 3 agents, 1 heavy prefill, 1 long decode) — great for TP1/TP2/Spark dev builds.",
+    "mixed-c16": "Same 4-class mixed serving profile scaled to C=16 for single-GPU or smaller KV pools.",
+    "mixed-c64": "Heavy C=64 saturation to expose admission queueing, KV page exhaustion, and scheduler fairness.",
+    "decode-saturation": "Pure C=32 decode ceiling without heavy prefills — isolates raw decode/speculation speed from prefill interference.",
+    "prefill-storm": "12 decode lanes hammered by 4 cold 14K-28K prefills — immediately exposes chunked-prefill decode freezes.",
+    "agentic-coding": "24 multi-turn coding agents with real assistant echo & 2K shared tool prefix — tests KV prefix caching & eviction.",
+    "kv-pressure": "32 long-context lanes (8K-18K) pushing KV pool saturation — tests eviction & host-cache offload.",
+    "mixed-open": "Open-loop Poisson arrivals with explicit client queue-wait tracking — reveals true queueing & TTFT collapse under load.",
+    "sweep-quick": "Staircase (C=1 → 4 → 8 → 16 → 32) mapping throughput scaling vs latency degradation.",
+}
+
+_CLASS_META = {
+    "interactive": ("Chat", "Interactive Chat", _BRIGHT_CYAN),
+    "agentic_multiturn": ("Code", "Multi-Turn Coding Agent", _MAGENTA),
+    "heavy_prefill": ("Docs", "Heavy Prefill", _YELLOW),
+    "long_decode": ("Long", "Long Output", _BLUE),
+}
+
+
+@dataclass
+class LaunchConfig:
+    action: str  # "run" | "compare" | "quit"
+    base_url: str = "http://127.0.0.1:8000"
+    scenario: str = "mixed-c32"
+    concurrency: int | None = None
+    duration: str | None = None
+    checkpoint: str | None = None
+    label: str | None = None
+    api_key: str | None = None
+    model: str | None = None
+    compare_files: list[str] | None = None
+
+
+def _normalize_url_input(raw: str) -> str:
+    s = raw.strip()
+    if not s:
+        return "http://127.0.0.1:8000"
+    if "://" not in s:
+        s = "http://" + s
+    return s
+
+
+def _read_key() -> str:
+    """Read one logical key ('UP', 'DOWN', 'ENTER', 'ESC', or char) cross-platform."""
+    if os.name == "nt":
+        import msvcrt
+
+        ch = msvcrt.getwch()
+        if ch in ("\x00", "\xe0"):
+            ext = msvcrt.getwch()
+            return {"H": "UP", "P": "DOWN", "K": "LEFT", "M": "RIGHT"}.get(ext, "")
+        if ch in ("\r", "\n"):
+            return "ENTER"
+        if ch == "\x1b":
+            return "ESC"
+        if ch == "\x03":
+            raise KeyboardInterrupt
+        return ch
+
+    import termios
+    import tty
+
+    fd = sys.stdin.fileno()
+    old = termios.tcgetattr(fd)
+    try:
+        tty.setraw(fd)
+        raw = os.read(fd, 1)
+        if not raw:
+            return ""
+        ch = raw.decode("utf-8", errors="replace")
+        if ch == "\x03":
+            raise KeyboardInterrupt
+        if ch in ("\r", "\n"):
+            return "ENTER"
+        if ch == "\x1b":
+            # Non-blocking check for escape-sequence continuation bytes so bare ESC never hangs!
+            rlist, _, _ = select.select([fd], [], [], 0.05)
+            if not rlist:
+                return "ESC"
+            b2 = os.read(fd, 1).decode("utf-8", errors="replace")
+            if b2 == "[":
+                rlist2, _, _ = select.select([fd], [], [], 0.05)
+                if rlist2:
+                    b3 = os.read(fd, 1).decode("utf-8", errors="replace")
+                    return {"A": "UP", "B": "DOWN", "C": "RIGHT", "D": "LEFT"}.get(b3, "ESC")
+            return "ESC"
+        return ch
+    finally:
+        termios.tcsetattr(fd, termios.TCSADRAIN, old)
+
+
+def _prompt_line(prompt_text: str, current: str = "") -> str | None:
+    """Temporarily restore normal cursor to read one clean line of input."""
+    sys.stderr.write(f"{_ESC}[?25h\n {_BOLD}{_BRIGHT_CYAN}{prompt_text}{_RESET}")
+    if current:
+        sys.stderr.write(f" {_DIM}[current: {current}]{_RESET}")
+    sys.stderr.write(": ")
+    sys.stderr.flush()
+    try:
+        val = input()
+    except (EOFError, KeyboardInterrupt):
+        return None
+    finally:
+        sys.stderr.write(f"{_ESC}[?25l")
+        sys.stderr.flush()
+    return val.strip()
+
+
+def _wrap_plain(text: str, max_w: int) -> list[str]:
+    words = text.split()
+    lines: list[str] = []
+    cur: list[str] = []
+    cur_len = 0
+    for w in words:
+        add = len(w) + (1 if cur else 0)
+        if cur and cur_len + add > max_w:
+            lines.append(" ".join(cur))
+            cur = [w]
+            cur_len = len(w)
+        else:
+            cur.append(w)
+            cur_len += add
+    if cur:
+        lines.append(" ".join(cur))
+    return lines or [""]
+
+
+def render_launcher_frame(
+    *,
+    scenario_names: list[str],
+    selected_idx: int,
+    cfg: LaunchConfig,
+    probe_state: dict[str, Any],
+    recent_runs: list[Path],
+    width: int = 104,
+    height: int = 34,
+) -> str:
+    """Render one responsive frame of the interactive TUI launcher menu."""
+    w = max(44, min(124, int(width)))
+    max_lines = max(16, int(height) - 1)
+    narrow = w < 78
+    clr = f"{_ESC}[K"
+    lines: list[str] = []
+
+    def push(text: str) -> None:
+        lines.append(ansi_truncate(text, w) + clr)
+
+    # 1. Title & Live Server Status
+    push(f"{_BOLD}{_WHITE} TOKBENCH {_RESET}{_DIM}│{_RESET} {_CYAN}Interactive Workload Launcher{_RESET}")
+    st = probe_state.get("status", "probing")
+    if st == "online":
+        eng = probe_state.get("engine", "generic").upper()
+        eng_col = _BRIGHT_CYAN if eng == "FLARE" else _GREEN
+        mdl = probe_state.get("model") or "(set --model)"
+        status_line = f"{_GREEN}● ONLINE{_RESET}  url={_WHITE}{cfg.base_url}{_RESET}  engine={eng_col}{_BOLD}{eng}{_RESET}  model={_CYAN}{mdl}{_RESET}"
+    elif st == "probing":
+        status_line = f"{_YELLOW}◌ PROBING{_RESET} url={_WHITE}{cfg.base_url}{_RESET} ..."
+    else:
+        status_line = f"{_YELLOW}○ OFFLINE{_RESET} url={_WHITE}{cfg.base_url}{_RESET} {_DIM}(press U to set URL, R to retry){_RESET}"
+    push(" " + status_line)
+    push(f"{_GRAY}{'─' * w}{_RESET}")
+
+    # 2. Scenario Picker List (2-column compact if >9 scenarios on wide terminal, else scrollable)
+    push(f" {_BOLD}Scenarios{_RESET} {_DIM}(↑/↓ or j/k to select, Enter to launch){_RESET}")
+    if not narrow and len(scenario_names) > 10:
+        half = (len(scenario_names) + 1) // 2
+        col_w = max(36, (w - 4) // 2)
+        for r in range(half):
+            cells = []
+            for idx in (r, r + half):
+                if idx >= len(scenario_names):
+                    continue
+                name = scenario_names[idx]
+                spec = SCENARIOS[name]
+                mode = spec["mode"]
+                if mode == "suite":
+                    tag = f"6-stage gauntlet"
+                elif mode == "sweep":
+                    tag = f"sweep C={spec['stages']}"
+                elif mode == "open-loop":
+                    tag = f"open {spec['rps']}rps"
+                else:
+                    tag = f"C={spec['concurrency']} · {format_duration_short(spec['duration_seconds'])}"
+                if idx == selected_idx:
+                    cell = f"{_BRIGHT_CYAN}{_BOLD}▸ {name:<17}{_RESET} {_WHITE}{tag}{_RESET}"
+                else:
+                    cell = f"  {name:<17} {_DIM}{tag}{_RESET}"
+                pad = max(1, col_w - len(f"  {name:<17} {tag}"))
+                cells.append(cell + (" " * pad))
+            push(" " + "".join(cells))
+    else:
+        for idx, name in enumerate(scenario_names):
+            spec = SCENARIOS[name]
+            mode = spec["mode"]
+            if mode == "suite":
+                tag = "6-stage gauntlet"
+            elif mode == "sweep":
+                tag = f"sweep {spec['stages']}"
+            elif mode == "open-loop":
+                tag = f"open {spec['rps']}rps"
+            else:
+                tag = f"C={spec['concurrency']} · {format_duration_short(spec['duration_seconds'])}"
+
+            if idx == selected_idx:
+                pointer = f"{_BRIGHT_CYAN}{_BOLD}▸ {name:<18}{_RESET}"
+                meta_txt = f"{_WHITE}{tag}{_RESET}"
+            else:
+                pointer = f"  {name:<18}"
+                meta_txt = f"{_DIM}{tag}{_RESET}"
+            push(f" {pointer} {meta_txt}")
+
+    push(f"{_GRAY}{'─' * w}{_RESET}")
+
+    # 3. Clean, Concise Scenario Card ("What it simulates" + "How it runs")
+    sel_name = scenario_names[selected_idx]
+    spec = SCENARIOS[sel_name]
+    is_multistage = spec["mode"] in ("sweep", "suite")
+    eff_c = cfg.concurrency if (cfg.concurrency is not None and not is_multistage) else spec.get("concurrency", 32)
+    eff_dur_s = parse_duration_seconds(cfg.duration) if cfg.duration else float(spec.get("duration_seconds", 90.0))
+    warm_s = float(spec.get("warmup_seconds", 15.0))
+    drain_s = float(spec.get("drain_seconds", 12.0))
+    if cfg.checkpoint is not None:
+        cp_s = parse_duration_seconds(cfg.checkpoint)
+        cp_lbl = "off" if cp_s <= 0 else f"every {format_duration_short(cp_s)}"
+    else:
+        cp_lbl = "every 1m (auto)" if (not is_multistage and eff_dur_s >= 90.0) else "off (auto)"
+
+    push(f" {_BOLD}{_BRIGHT_CYAN}Selected: {sel_name}{_RESET}")
+
+    catch = _SCENARIO_CATCHES.get(sel_name) or spec.get("description", "")
+    for wl in _wrap_plain(catch, max(32, w - 4)):
+        push(f"  {_WHITE}{wl}{_RESET}")
+
+    if spec["mode"] == "suite":
+        st_names = " → ".join(f"{s['name']}(C={s['concurrency']})" for s in spec["suite_stages"])
+        for sl in _wrap_plain("Stages: " + st_names, max(32, w - 4)):
+            push(f"  {_CYAN}{sl}{_RESET}")
+        how_str = (
+            f"6 sequential diagnostic stages · ~{format_duration_short(eff_dur_s)}/stage "
+            f"(override with [D]) · outputs Strengths/Weaknesses Scorecard"
+        )
+    else:
+        classes = spec["classes"]
+        total_w = sum(c["weight"] for c in classes)
+        bar_total = min(36, max(16, w - 26))
+        bar_segs: list[str] = []
+        legend_parts: list[str] = []
+        used_chars = 0
+        for ci, c in enumerate(classes):
+            tag, _long_lbl, col = _CLASS_META.get(c["name"], (c["name"][:3].upper(), c["name"], _WHITE))
+            frac = c["weight"] / max(1, total_w)
+            seg_len = max(1, int(round(frac * bar_total))) if ci < len(classes) - 1 else max(1, bar_total - used_chars)
+            used_chars += seg_len
+            bar_segs.append(f"{col}{'█' * seg_len}{_RESET}")
+            p_lo, p_hi = c["prompt_tokens"]
+            o_lo, o_hi = c["output_tokens"]
+            if narrow:
+                legend_parts.append(f"{col}{tag}{_RESET} {frac * 100:.0f}%")
+            else:
+                legend_parts.append(
+                    f"{col}{tag}{_RESET} {frac * 100:.0f}% {_DIM}({p_lo // 1000 if p_lo >= 1000 else p_lo}"
+                    f"{'K' if p_lo >= 1000 else ''}-{p_hi // 1000 if p_hi >= 1000 else p_hi}"
+                    f"{'K' if p_hi >= 1000 else ''}→{o_lo}-{o_hi}){_RESET}"
+                )
+        push(f"  {_DIM}Mix:{_RESET} [{''.join(bar_segs)}]")
+        push(f"  " + "  ".join(legend_parts))
+
+        if spec["mode"] == "sweep":
+            how_str = (
+                f"Staircase stages {spec['stages']} · each: {format_duration_short(warm_s)} warmup → "
+                f"{format_duration_short(eff_dur_s)} measure → {format_duration_short(drain_s)} drain"
+            )
+        elif spec["mode"] == "open-loop":
+            how_str = (
+                f"Open-loop Poisson @ {spec.get('rps', 3.0)} req/s (cap {eff_c}) · "
+                f"{format_duration_short(warm_s)} warmup → {format_duration_short(eff_dur_s)} measure · checkpoints {cp_lbl}"
+            )
+        else:
+            how_str = (
+                f"Closed-loop C={eff_c} · {format_duration_short(warm_s)} warmup → "
+                f"{format_duration_short(eff_dur_s)} measure → {format_duration_short(drain_s)} drain · checkpoints {cp_lbl}"
+            )
+
+    for hl in _wrap_plain("How it runs: " + how_str, max(32, w - 4)):
+        push(f"  {_DIM}{hl}{_RESET}")
+
+    push(f"{_GRAY}{'─' * w}{_RESET}")
+
+    # 4. Current Run Settings + Single-Key Controls
+    lbl_show = cfg.label or "(auto)"
+    key_show = "set" if cfg.api_key else "none"
+    c_disp = "(stages)" if is_multistage else str(eff_c)
+    if narrow:
+        push(
+            f" {_YELLOW}[U]{_RESET}URL  {_YELLOW}[C]{_RESET}C={c_disp}  "
+            f"{_YELLOW}[D]{_RESET}Dur={format_duration_short(eff_dur_s)}  {_YELLOW}[P]{_RESET}CP={cp_lbl.split()[0]}"
+        )
+        push(
+            f" {_YELLOW}[L]{_RESET}Label:{lbl_show[:14]}  {_YELLOW}[A]{_RESET}Auth:{key_show}  "
+            f"{_YELLOW}[R]{_RESET}Probe  {_YELLOW}[V]{_RESET}Compare({len(recent_runs)})"
+        )
+    else:
+        push(
+            f" {_YELLOW}[U]{_RESET} URL  {_YELLOW}[C]{_RESET} Concurrency={_WHITE}{c_disp}{_RESET}  "
+            f"{_YELLOW}[D]{_RESET} Duration={_WHITE}{format_duration_short(eff_dur_s)}{_RESET}  "
+            f"{_YELLOW}[P]{_RESET} Checkpoints={_WHITE}{cp_lbl}{_RESET}"
+        )
+        push(
+            f" {_YELLOW}[L]{_RESET} Label={_WHITE}{lbl_show}{_RESET}  "
+            f"{_YELLOW}[A]{_RESET} Auth={_WHITE}{key_show}{_RESET}  "
+            f"{_YELLOW}[R]{_RESET} Re-probe  "
+            f"{_YELLOW}[V]{_RESET} Compare saved ({len(recent_runs)})"
+        )
+
+    # Equivalent CLI command (shell-quoted)
+    cli_parts = ["python", "tokbench.pyz", cfg.base_url]
+    if sel_name != "mixed-c32":
+        cli_parts += ["--scenario", sel_name]
+    if cfg.concurrency is not None and not is_multistage:
+        cli_parts += ["-c", str(cfg.concurrency)]
+    if cfg.duration:
+        cli_parts += ["-d", cfg.duration]
+    if cfg.checkpoint:
+        cli_parts += ["--checkpoint", cfg.checkpoint]
+    if cfg.model:
+        cli_parts += ["--model", shlex.quote(cfg.model)]
+    if cfg.label:
+        cli_parts += ["--label", shlex.quote(cfg.label)]
+    push(f" {_DIM}CLI:{_RESET} {_CYAN}{' '.join(cli_parts)}{_RESET}")
+    push(f" {_GREEN}{_BOLD}[Enter] Launch Benchmark{_RESET}    {_DIM}[Q] Quit{_RESET}")
+
+    return "\n".join(lines[:max_lines])
+
+
+def run_interactive_launcher(
+    *,
+    initial_url: str = "http://127.0.0.1:8000",
+    initial_scenario: str = "mixed-c32",
+    initial_concurrency: int | None = None,
+    initial_duration: str | None = None,
+    initial_checkpoint: str | None = None,
+    initial_api_key: str | None = None,
+    initial_model: str | None = None,
+    initial_label: str | None = None,
+    insecure_tls: bool = False,
+) -> LaunchConfig:
+    """Run the interactive TUI launcher menu and return the chosen LaunchConfig."""
+    enable_windows_vt100()
+    scenario_names = list(SCENARIOS.keys())
+    selected_idx = scenario_names.index(initial_scenario) if initial_scenario in scenario_names else 0
+
+    cfg = LaunchConfig(
+        action="quit",
+        base_url=_normalize_url_input(initial_url),
+        scenario=scenario_names[selected_idx],
+        concurrency=initial_concurrency,
+        duration=initial_duration,
+        checkpoint=initial_checkpoint,
+        label=initial_label,
+        api_key=initial_api_key,
+        model=initial_model,
+    )
+
+    probe_state: dict[str, Any] = {"status": "probing", "engine": "generic", "model": initial_model}
+    probe_lock = threading.Lock()
+    probe_seq = [0]
+
+    def trigger_probe() -> None:
+        with probe_lock:
+            probe_seq[0] += 1
+            my_seq = probe_seq[0]
+            probe_state["status"] = "probing"
+            target_url = cfg.base_url
+            target_key = cfg.api_key
+
+        def _worker() -> None:
+            try:
+                client = OpenAISSEClient(
+                    target_url, api_key=target_key, timeout_seconds=3.0, insecure_tls=insecure_tls
+                )
+                mdl, _, _ = discover_model(client)
+                tel = TelemetrySidecar(client)
+                eng = tel.probe()
+                online = mdl is not None or eng != "generic"
+                with probe_lock:
+                    if probe_seq[0] == my_seq:
+                        probe_state["status"] = "online" if online else "offline"
+                        probe_state["engine"] = eng
+                        probe_state["model"] = cfg.model or mdl
+            except Exception:
+                with probe_lock:
+                    if probe_seq[0] == my_seq:
+                        probe_state["status"] = "offline"
+
+        threading.Thread(target=_worker, name="launcher-probe", daemon=True).start()
+
+    trigger_probe()
+
+    def list_recent_runs() -> list[Path]:
+        runs_dir = Path("tokbench-runs")
+        if not runs_dir.is_dir():
+            return []
+        return sorted(runs_dir.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True)
+
+    dur_cycle = ["30s", "1m", "90s", "2m", "3m", "5m"]
+    c_cycle = [4, 8, 16, 32, 64]
+    cp_cycle = [None, "30s", "1m", "2m", "0"]
+
+    sys.stderr.write(f"{_ESC}[?1049h{_ESC}[?25l{_ESC}[2J")
+    sys.stderr.flush()
+    try:
+        while True:
+            cols, rows = shutil.get_terminal_size((104, 34))
+            recent = list_recent_runs()
+            with probe_lock:
+                ps = dict(probe_state)
+            frame = render_launcher_frame(
+                scenario_names=scenario_names,
+                selected_idx=selected_idx,
+                cfg=cfg,
+                probe_state=ps,
+                recent_runs=recent,
+                width=cols,
+                height=rows,
+            )
+            sys.stderr.write(f"{_ESC}[H" + frame + f"{_ESC}[J")
+            sys.stderr.flush()
+
+            try:
+                key = _read_key()
+            except KeyboardInterrupt:
+                cfg.action = "quit"
+                return cfg
+
+            k_low = key.lower()
+            if key == "UP" or k_low == "k":
+                selected_idx = (selected_idx - 1) % len(scenario_names)
+                cfg.scenario = scenario_names[selected_idx]
+            elif key == "DOWN" or k_low == "j":
+                selected_idx = (selected_idx + 1) % len(scenario_names)
+                cfg.scenario = scenario_names[selected_idx]
+            elif key.isdigit():
+                n = int(key)
+                idx = 9 if n == 0 else n - 1
+                if 0 <= idx < len(scenario_names):
+                    selected_idx = idx
+                    cfg.scenario = scenario_names[selected_idx]
+            elif key == "ENTER":
+                cfg.action = "run"
+                return cfg
+            elif k_low == "q" or key == "ESC":
+                cfg.action = "quit"
+                return cfg
+            elif k_low == "r":
+                trigger_probe()
+            elif k_low == "u":
+                val = _prompt_line("Server URL (e.g. 192.168.0.213:8002)", cfg.base_url)
+                if val:
+                    cfg.base_url = _normalize_url_input(val)
+                    trigger_probe()
+            elif k_low == "c":
+                if SCENARIOS[cfg.scenario]["mode"] in ("sweep", "suite"):
+                    continue
+                cur_c = cfg.concurrency or SCENARIOS[cfg.scenario].get("concurrency", 32)
+                val = _prompt_line("Concurrency (Enter to cycle 4/8/16/32/64, or type number)", str(cur_c))
+                if val is None:
+                    continue
+                if val == "":
+                    nxt = c_cycle[(c_cycle.index(cur_c) + 1) % len(c_cycle)] if cur_c in c_cycle else 32
+                    cfg.concurrency = nxt
+                elif val.isdigit() and int(val) > 0:
+                    cfg.concurrency = int(val)
+            elif k_low == "d":
+                cur_d = cfg.duration or format_duration_short(SCENARIOS[cfg.scenario].get("duration_seconds", 90))
+                val = _prompt_line("Duration (Enter to cycle 30s/1m/90s/2m/3m/5m, or type e.g. 4m)", cur_d)
+                if val is None:
+                    continue
+                if val == "":
+                    cfg.duration = dur_cycle[(dur_cycle.index(cur_d) + 1) % len(dur_cycle)] if cur_d in dur_cycle else "2m"
+                else:
+                    try:
+                        parse_duration_seconds(val)
+                        cfg.duration = val
+                    except ValueError:
+                        pass
+            elif k_low == "p":
+                cur_idx = cp_cycle.index(cfg.checkpoint) if cfg.checkpoint in cp_cycle else 0
+                cfg.checkpoint = cp_cycle[(cur_idx + 1) % len(cp_cycle)]
+            elif k_low == "l":
+                val = _prompt_line("Run Label (empty for auto)", cfg.label or "")
+                if val is not None:
+                    cfg.label = val or None
+            elif k_low == "a":
+                val = _prompt_line("API Key (empty for none)", "set" if cfg.api_key else "")
+                if val is not None:
+                    cfg.api_key = val or None
+                    trigger_probe()
+            elif k_low == "v":
+                if len(recent) >= 2:
+                    cfg.action = "compare"
+                    cfg.compare_files = [str(recent[1]), str(recent[0])]
+                    return cfg
+    finally:
+        sys.stderr.write(f"{_ESC}[?25h{_ESC}[?1049l")
+        sys.stderr.flush()
