@@ -861,6 +861,17 @@ def format_single_summary(
                     f"{_fmt_num(cp['interval_stalls_gt_250ms'], digits=0):>10} "
                     f"{st_c.grade_pct_low_good(kv, warn=80, bad=92, width=6)}"
                 )
+        stab = st.get("stability")
+        if isinstance(stab, dict) and stab.get("checkpoint_count"):
+            g = str(stab.get("grade") or "-")
+            g_col = _GREEN if g == "STEADY" else (_YELLOW if g == "DRIFT" else _RED)
+            fl = float(stab.get("first_to_last_pct") or 0.0)
+            fl_sign = "+" if fl >= 0 else ""
+            lines.append(
+                f"  {st_c.dim('Stability  ')} {st_c.wrap(f'[{g}]', _BOLD, g_col)} "
+                f"{_fmt_num(stab.get('min_tok_s'))}–{_fmt_num(stab.get('max_tok_s'))} tok/s "
+                f"({stab['checkpoint_count']} intervals) · 1st→last {fl_sign}{fl:.1f}% · CV {stab.get('cv_pct', 0.0):.1f}%"
+            )
 
     # Flare Helios Internal Telemetry (compact 3 rows on wide)
     tel = st.get("telemetry") or {}
@@ -1237,6 +1248,22 @@ def _format_share_card(
         if r_parts:
             out.append(_box_row(st_c.dim("Repeats  " + " · ".join(r_parts))))
 
+    stab_card = st.get("stability")
+    if isinstance(stab_card, dict) and stab_card.get("checkpoint_count"):
+        g = str(stab_card.get("grade") or "-")
+        g_col = _GREEN if g == "STEADY" else (_YELLOW if g == "DRIFT" else _RED)
+        fl = float(stab_card.get("first_to_last_pct") or 0.0)
+        fl_sign = "+" if fl >= 0 else ""
+        cv_v = float(stab_card.get("cv_pct") or 0.0)
+        stab_detail = f"(1st→last {fl_sign}{fl:.1f}%, CV {cv_v:.1f}%)"
+        out.append(
+            _box_row(
+                f"{st_c.dim('Stability')} {st_c.wrap(g, _BOLD, g_col)} · "
+                f"{_fmt_num(stab_card.get('min_tok_s'))}–{_fmt_num(stab_card.get('max_tok_s'))} tok/s "
+                f"{st_c.dim(stab_detail)}"
+            )
+        )
+
     avg_in_s = _fmt_short_tok(cmp_d.get("avg_prompt_tokens"))
     avg_out_s = _fmt_short_tok(cmp_d.get("avg_completion_tokens"))
     eos_v = cmp_d.get("early_eos_pct")
@@ -1344,6 +1371,18 @@ def format_comparison(
             else:
                 rep_cells.append("n=1")
         rows.append(("Repeats (n)", rep_cells, "-", "neutral"))
+
+    if any(isinstance(p.get("stability"), dict) for p in primaries):
+        stab_cells: list[str] = []
+        for p in primaries:
+            sb = p.get("stability")
+            if isinstance(sb, dict) and sb.get("grade"):
+                fl = float(sb.get("first_to_last_pct") or 0.0)
+                fl_s = f"+{fl:.1f}%" if fl >= 0 else f"{fl:.1f}%"
+                stab_cells.append(f"{sb['grade']} ({fl_s}, CV {sb.get('cv_pct', 0.0):.1f}%)")
+            else:
+                stab_cells.append("-")
+        rows.append(("Stability (1st→last, CV)", stab_cells, "-", "neutral"))
 
     all_classes = sorted({c for p in primaries for c in p.get("by_class", {})})
     class_rows: list[tuple[str, list[str], str, str]] = []

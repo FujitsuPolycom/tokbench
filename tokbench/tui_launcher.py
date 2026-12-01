@@ -46,7 +46,8 @@ from .tui import (
 _SCENARIO_CATCHES: dict[str, str] = {
     "mixed-c32": "Realistic C=32 mixed load: shared-prefix coding agents, heavy-prefill HoL decode stalls, KV & admission pressure.",
     "realistic-prod": "Full production simulation with 2K org-wide shared tool prefixes, real assistant echo, log-skewed prompts & tool think times.",
-    "full-diagnostic": "6-stage dev-regression gauntlet: C=4 low-latency, C=32 raw decode, prefix-cache reuse, prefill storm, full mixed C=32 & KV pressure.",
+    "soak-5m": "5-min all-in-one proving ground (30s warmup + 5m soak w/ 1m checkpoints): mixes Chat, Code, Long & 24K-96K Docs to prove speed + thermal/KV stability.",
+    "full-diagnostic": "7-stage dev-regression gauntlet: C=4 chat, C=32 decode, prefix reuse, prefill storm, mixed C=32, KV pressure & 32K-96K long context.",
     "mixed-c4": "Low-concurrency C=4 mixed check (1 per class) — ideal for single-GPU, GB10/Spark, and snappy interactive dev validation.",
     "mixed-c8": "Moderate C=8 mixed workload (3 interactive, 3 agents, 1 heavy prefill, 1 long decode) — great for TP1/TP2/Spark dev builds.",
     "mixed-c16": "Same 4-class mixed serving profile scaled to C=16 for single-GPU or smaller KV pools.",
@@ -58,6 +59,7 @@ _SCENARIO_CATCHES: dict[str, str] = {
     "agentic-open-sweep": "Open-loop arrival-rate sweep (2 → 4 → 6 → 8 req/s) on the coding-agent mix — pinpoints the RPS knee before queueing collapse.",
     "kv-pressure": "32 long-context lanes (8K-18K) pushing KV pool saturation — tests eviction & host-cache offload.",
     "long-context-mixed": "C=20 long-context stress (32K-128K cold prefills + 12K-24K agents + short canaries) — exposes multi-chunk HoL stalls & KV offload.",
+    "0x90-heavy-mix": "50/50 C=16 heavy-mix (8× 150K-250K 0%-cache cold prefills + 8× multi-turn agents) — tests HoL queueing, aged SRPT & decode floors.",
     "mixed-open": "Open-loop Poisson arrivals with explicit client queue-wait tracking — reveals true queueing & TTFT collapse under load.",
     "sweep-quick": "Staircase (C=1 → 4 → 8 → 16 → 32) mapping throughput scaling vs latency degradation.",
 }
@@ -235,7 +237,7 @@ def _wrap_plain(text: str, max_w: int) -> list[str]:
 def _scenario_tag(spec: dict[str, Any]) -> str:
     mode = spec["mode"]
     if mode == "suite":
-        return "6-stage gauntlet"
+        return f"{len(spec['suite_stages'])}-stage gauntlet"
     if mode == "sweep":
         rps_stages = spec.get("rps_stages")
         if rps_stages:

@@ -161,12 +161,71 @@ SCENARIOS: dict[str, dict[str, Any]] = {
         "temperature": 0.0,
         "classes": _mixed_classes(9, 14, 4, 5, prod=True),
     },
+    "soak-5m": {
+        "name": "soak-5m",
+        "description": (
+            "5-minute sustained all-in-one proving ground (30s warmup + 5m steady-state + 1m checkpoints): "
+            "mixes Chat canaries, multi-turn prefix-reusing Code agents, Long reasoning streams, and "
+            "24K-96K cold repo prefills to measure both peak ability and thermal/KV stability over time."
+        ),
+        "mode": "closed-loop",
+        "concurrency": 24,
+        "warmup_seconds": 30.0,
+        "duration_seconds": 300.0,
+        "drain_seconds": 25.0,
+        "stagger_seconds": 5.0,
+        "temperature": 0.0,
+        "classes": [
+            {
+                "name": "interactive",
+                "weight": 6,
+                "kind": "cold",
+                "skew": "log",
+                "prompt_tokens": [300, 1500],
+                "output_tokens": [128, 320],
+                "think_time_ms": [150, 600],
+            },
+            {
+                "name": "agentic_multiturn",
+                "weight": 10,
+                "kind": "agentic_multiturn",
+                "echo_assistant": True,
+                "use_tools": True,
+                "shared_prefix_pool": "soak_org_tools",
+                "shared_prefix_slots": 2,
+                "shared_prefix_tokens": 2048,
+                "prompt_tokens": [4000, 10000],
+                "turn_delta_tokens": [400, 1200],
+                "turns_per_session": [5, 8],
+                "output_tokens": [160, 420],
+                "think_time_ms": [100, 500],
+            },
+            {
+                "name": "long_decode",
+                "weight": 4,
+                "kind": "cold",
+                "prompt_tokens": [512, 2048],
+                "output_tokens": [450, 768],
+                "think_time_ms": [50, 250],
+            },
+            {
+                "name": "heavy_prefill",
+                "weight": 4,
+                "kind": "cold",
+                "skew": "log",
+                "prompt_tokens": [24000, 96000],
+                "output_tokens": [96, 192],
+                "think_time_ms": [400, 1200],
+                "slo_ttft_ms": 25000.0,
+            },
+        ],
+    },
     "full-diagnostic": {
         "name": "full-diagnostic",
         "description": (
-            "Comprehensive 6-stage dev-regression gauntlet (~4.5 min total, or pass -d 25s for fast mode): "
+            "Comprehensive 7-stage dev-regression gauntlet (~5.5 min total, or pass -d 25s for fast mode): "
             "tests low-C responsiveness (C=4), raw decode ceiling (C=32), multi-turn prefix caching, "
-            "prefill-vs-decode HoL isolation, full C=32 mixed load, and KV pool pressure."
+            "prefill-vs-decode HoL isolation, full C=32 mixed load, KV pool pressure, and 32K-96K long context."
         ),
         "mode": "suite",
         "warmup_seconds": 10.0,
@@ -294,6 +353,49 @@ SCENARIOS: dict[str, dict[str, Any]] = {
                         "prompt_tokens": [10000, 18000],
                         "output_tokens": [200, 380],
                         "think_time_ms": [0, 150],
+                    },
+                ],
+            },
+            {
+                "name": "long-context",
+                "axis": "Long-Context 32K-96K",
+                "concurrency": 16,
+                "warmup_seconds": 10.0,
+                "duration_seconds": 40.0,
+                "drain_seconds": 20.0,
+                "classes": [
+                    {
+                        "name": "interactive",
+                        "weight": 6,
+                        "kind": "cold",
+                        "prompt_tokens": [1000, 2500],
+                        "output_tokens": [128, 280],
+                        "think_time_ms": [100, 300],
+                    },
+                    {
+                        "name": "agentic_multiturn",
+                        "weight": 6,
+                        "kind": "agentic_multiturn",
+                        "echo_assistant": True,
+                        "use_tools": True,
+                        "shared_prefix_pool": "gauntlet_long",
+                        "shared_prefix_slots": 2,
+                        "shared_prefix_tokens": 4096,
+                        "prompt_tokens": [12000, 20000],
+                        "turn_delta_tokens": [800, 1800],
+                        "turns_per_session": [4, 6],
+                        "output_tokens": [140, 320],
+                        "think_time_ms": [100, 300],
+                    },
+                    {
+                        "name": "heavy_prefill",
+                        "weight": 4,
+                        "kind": "cold",
+                        "skew": "log",
+                        "prompt_tokens": [32000, 96000],
+                        "output_tokens": [96, 160],
+                        "think_time_ms": [200, 600],
+                        "slo_ttft_ms": 25000.0,
                     },
                 ],
             },
@@ -553,6 +655,48 @@ SCENARIOS: dict[str, dict[str, Any]] = {
             },
         ],
     },
+    "0x90-heavy-mix": {
+        "name": "0x90-heavy-mix",
+        "description": (
+            "Synthetic 0x90 mixed-load reproducer (C=16, exact 50/50 split): 8 lanes of 0%-cache "
+            "150K-250K cold prefills + 8 lanes of standard multi-turn coding-agent sessions. Tweak "
+            "concurrency (-c) or length (--prompt-scale) to match live traces."
+        ),
+        "mode": "closed-loop",
+        "concurrency": 16,
+        "warmup_seconds": 20.0,
+        "duration_seconds": 120.0,
+        "drain_seconds": 45.0,
+        "stagger_seconds": 4.0,
+        "temperature": 0.0,
+        "classes": [
+            {
+                "name": "agentic_multiturn",
+                "weight": 8,
+                "kind": "agentic_multiturn",
+                "echo_assistant": True,
+                "use_tools": True,
+                "shared_prefix_pool": "ox90_agentic_v1",
+                "shared_prefix_slots": 2,
+                "shared_prefix_tokens": 2048,
+                "prompt_tokens": [4500, 10000],
+                "turn_delta_tokens": [400, 1200],
+                "turns_per_session": [5, 8],
+                "output_tokens": [150, 420],
+                "think_time_ms": [150, 800],
+            },
+            {
+                "name": "heavy_prefill",
+                "weight": 8,
+                "kind": "cold",
+                "length_skew": "uniform",
+                "prompt_tokens": [150000, 250000],
+                "output_tokens": [128, 320],
+                "think_time_ms": [200, 800],
+                "slo_ttft_ms": 45000.0,
+            },
+        ],
+    },
     "mixed-open": {
         "name": "mixed-open",
         "description": (
@@ -661,7 +805,8 @@ def list_scenarios_summary() -> str:
     for name, spec in SCENARIOS.items():
         mode = spec["mode"]
         if mode == "suite":
-            shape = f"6-stage diagnostic gauntlet (~{spec['duration_seconds']:.0f}s/stage)"
+            n_st = len(spec["suite_stages"])
+            shape = f"{n_st}-stage diagnostic gauntlet (~{spec['duration_seconds']:.0f}s/stage)"
             classes = " → ".join(f"{s['name']}(C={s['concurrency']})" for s in spec["suite_stages"])
         elif mode == "sweep":
             if spec.get("rps_stages"):

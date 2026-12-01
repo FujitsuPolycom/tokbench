@@ -389,6 +389,13 @@ def build_suite_scorecard(stages: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 grade = "WEAK"
             p_txt = f" · pending {pend:.1f}" if tel else ""
             note = f"{out_s:,.0f} tok/s · TTFT p99 {ttft_p99:.0f}ms · stalled {stalled_pct:.1f}%{p_txt}"
+        elif name == "long-context":
+            inter_t99 = ((st.get("by_class") or {}).get("interactive") or {}).get("ttft_ms", {}).get("p99") or ttft_p99
+            if err_pct == 0 and stalled_pct < 12.0 and slo_pct >= 75:
+                grade = "STRONG"
+            elif err_pct >= 1.0 or stalled_pct >= 25.0 or slo_pct < 50:
+                grade = "WEAK"
+            note = f"{out_s:,.0f} tok/s · stalled {stalled_pct:.1f}% · inter TTFT p99 {inter_t99:.0f}ms · SLO {slo_pct:.0f}%"
         else:
             note = f"{out_s:,.0f} tok/s · TTFT p50 {ttft_p50:.0f}ms · SLO {slo_pct:.0f}%"
 
@@ -617,6 +624,55 @@ def _compute_checkpoints(
             "flare": flare_iv or None,
         })
     return out
+
+
+def compute_checkpoint_stability(
+    checkpoints: list[dict[str, Any]],
+    *,
+    checkpoint_seconds: float,
+    error_rate_pct: float = 0.0,
+) -> dict[str, Any] | None:
+    """Summarize interval-to-interval stability across rolling checkpoints (e.g. 5x1m soak)."""
+    if not checkpoints or len(checkpoints) < 2:
+        return None
+    # Exclude a tiny trailing stub (<50% of nominal checkpoint interval) if >=2 full intervals exist
+    full_cps = [
+        cp for cp in checkpoints
+        if checkpoint_seconds <= 0 or (float(cp.get("end_s", 0.0)) - float(cp.get("start_s", 0.0))) >= checkpoint_seconds * 0.5
+    ]
+    used = full_cps if len(full_cps) >= 2 else checkpoints
+    vals = [float(cp["interval_output_tok_s"]) for cp in used if cp.get("interval_output_tok_s") is not None]
+    if len(vals) < 2:
+        return None
+    mean_v = sum(vals) / len(vals)
+    min_v = min(vals)
+    max_v = max(vals)
+    stdev_v = statistics.pstdev(vals) if len(vals) >= 2 else 0.0
+    cv_pct = (stdev_v / mean_v * 100.0) if mean_v > 0 else 0.0
+    first_v, last_v = vals[0], vals[-1]
+    first_to_last_pct = ((last_v - first_v) / first_v * 100.0) if first_v > 0 else 0.0
+    max_stalls = max((int(cp.get("interval_stalls_gt_250ms") or 0) for cp in used), default=0)
+    tot_errs = sum(int(cp.get("interval_errors") or 0) for cp in used)
+
+    if tot_errs == 0 and error_rate_pct < 0.1 and abs(first_to_last_pct) < 6.0 and cv_pct < 6.0:
+        grade = "STEADY"
+    elif error_rate_pct < 1.0 and abs(first_to_last_pct) < 15.0 and cv_pct < 15.0:
+        grade = "DRIFT"
+    else:
+        grade = "UNSTABLE"
+
+    return {
+        "checkpoint_count": len(used),
+        "interval_seconds": round(checkpoint_seconds, 1) if checkpoint_seconds > 0 else None,
+        "min_tok_s": round(min_v, 1),
+        "max_tok_s": round(max_v, 1),
+        "mean_tok_s": round(mean_v, 1),
+        "cv_pct": round(cv_pct, 1),
+        "first_to_last_pct": round(first_to_last_pct, 1),
+        "max_interval_stalls_250ms": max_stalls,
+        "total_interval_errors": tot_errs,
+        "grade": grade,
+    }
 
 
 def compute_workload_fingerprint(
@@ -947,6 +1003,11 @@ def aggregate_stage(
         telemetry_summary=telemetry_summary,
         fallback_tok_scale=fallback_tok_scale,
     )
+    stability = compute_checkpoint_stability(
+        checkpoints,
+        checkpoint_seconds=checkpoint_seconds,
+        error_rate_pct=error_rate_pct,
+    )
 
     user_tok_dist = summarize_dist(user_speeds)
     tpot_dist = summarize_dist(tpots)
@@ -1080,6 +1141,8 @@ def aggregate_stage(
     }
     if open_loop_info:
         out["open_loop"] = open_loop_info
+    if stability is not None:
+        out["stability"] = stability
     if stopped_early:
         out["stopped_early"] = True
         if planned_measure_seconds is not None:

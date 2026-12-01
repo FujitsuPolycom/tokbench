@@ -75,7 +75,7 @@ def cmd_scenarios(_args: argparse.Namespace) -> int:
     for name, spec in SCENARIOS.items():
         mode = spec["mode"]
         if mode == "suite":
-            shape = f"6-stage diagnostic gauntlet (~{spec['duration_seconds']:.0f}s/stage)"
+            shape = f"{len(spec['suite_stages'])}-stage diagnostic gauntlet (~{spec['duration_seconds']:.0f}s/stage)"
             classes = " → ".join(f"{s['name']}(C={s['concurrency']})" for s in spec["suite_stages"])
         elif mode == "sweep":
             if spec.get("rps_stages"):

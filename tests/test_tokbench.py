@@ -991,12 +991,31 @@ class TestTokbench(unittest.TestCase):
         self.assertIn("agentic-open", proc.stdout)
         self.assertIn("agentic-open-sweep", proc.stdout)
         self.assertIn("long-context-mixed", proc.stdout)
+        self.assertIn("0x90-heavy-mix", proc.stdout)
 
         # 2. Verify long-context-mixed covers 32K-128K prompts and custom 30s heavy_prefill SLO
         lc = load_scenario("long-context-mixed")
         hp = next(c for c in lc["classes"] if c["name"] == "heavy_prefill")
         self.assertEqual(hp["prompt_tokens"], [32000, 128000])
         self.assertEqual(hp["slo_ttft_ms"], 30000.0)
+
+        # 2b. Verify 0x90-heavy-mix exact 50/50 C=16 split and cold 150K-250K prompt generation
+        ox = load_scenario("0x90-heavy-mix")
+        self.assertEqual(ox["concurrency"], 16)
+        ox_lanes = assign_lanes(ox["classes"], ox["concurrency"])
+        self.assertEqual(sum(1 for c in ox_lanes if c["name"] == "agentic_multiturn"), 8)
+        self.assertEqual(sum(1 for c in ox_lanes if c["name"] == "heavy_prefill"), 8)
+        ox_hp = next(c for c in ox["classes"] if c["name"] == "heavy_prefill")
+        self.assertEqual(ox_hp["prompt_tokens"], [150000, 250000])
+        self.assertEqual(ox_hp["slo_ttft_ms"], 45000.0)
+        factory = DeterministicPromptFactory(seed=42, run_nonce="ox90test", prompt_scale=0.05)
+        r0 = factory.next_request(0, ox_hp)
+        r1 = factory.next_request(0, ox_hp)
+        self.assertEqual(r0.expected_cache_mode, "cold")
+        self.assertEqual(r1.expected_cache_mode, "cold")
+        self.assertNotEqual(r0.prompt_fingerprint, r1.prompt_fingerprint)
+        self.assertIn("ox90test-heavy_prefill-l0-s0", r0.messages[1]["content"])
+        self.assertIn("ox90test-heavy_prefill-l0-s1", r1.messages[1]["content"])
 
         # 3. Run agentic-open-sweep with custom rps_stages against mock server
         state = _MockServerState(is_flare=False, model_id="TestModel", ttft_s=0.01, itl_s=0.005)
@@ -1164,6 +1183,67 @@ class TestTokbench(unittest.TestCase):
             # Comparability audit warns on partial run
             audit = audit_comparability([art, art])
             self.assertTrue(any(c["check"] == "stopped_early" for c in audit))
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_soak_5m_stability_and_7stage_diagnostic(self) -> None:
+        from tokbench.engine import compute_checkpoint_stability
+
+        # 1. soak-5m & 7-stage full-diagnostic definitions
+        soak = load_scenario("soak-5m")
+        self.assertEqual(soak["concurrency"], 24)
+        self.assertEqual(soak["duration_seconds"], 300.0)
+        self.assertEqual(soak["warmup_seconds"], 30.0)
+        hp = next(c for c in soak["classes"] if c["name"] == "heavy_prefill")
+        self.assertEqual(hp["prompt_tokens"], [24000, 96000])
+
+        diag = load_scenario("full-diagnostic")
+        self.assertEqual(len(diag["suite_stages"]), 7)
+        self.assertEqual(diag["suite_stages"][-1]["name"], "long-context")
+
+        # 2. Stability grading (STEADY vs DRIFT vs UNSTABLE)
+        steady_cps = [
+            {"start_s": i * 60.0, "end_s": (i + 1) * 60.0, "interval_output_tok_s": v, "interval_stalls_gt_250ms": 2, "interval_errors": 0}
+            for i, v in enumerate((1200.0, 1215.0, 1195.0, 1210.0, 1205.0))
+        ]
+        s_ok = compute_checkpoint_stability(steady_cps, checkpoint_seconds=60.0, error_rate_pct=0.0)
+        self.assertEqual(s_ok["grade"], "STEADY")
+        self.assertEqual(s_ok["checkpoint_count"], 5)
+
+        droop_cps = [
+            {"start_s": i * 60.0, "end_s": (i + 1) * 60.0, "interval_output_tok_s": v, "interval_stalls_gt_250ms": 10, "interval_errors": 0}
+            for i, v in enumerate((1200.0, 1140.0, 1080.0, 1020.0, 960.0))
+        ]
+        s_bad = compute_checkpoint_stability(droop_cps, checkpoint_seconds=60.0, error_rate_pct=0.0)
+        self.assertEqual(s_bad["grade"], "UNSTABLE")
+        self.assertAlmostEqual(s_bad["first_to_last_pct"], -20.0, places=1)
+
+        # 3. End-to-end mini-soak with checkpoints renders Stability in summary, share card, compare & HTML
+        state = _MockServerState(is_flare=True, model_id="TestModel", ttft_s=0.01, itl_s=0.004)
+        srv, url = _start_mock_server(state)
+        try:
+            art = run_benchmark(
+                base_url=url,
+                scenario=soak,
+                label="soak-test",
+                concurrency_override=4,
+                warmup_override=0.15,
+                duration_override=1.6,
+                drain_override=1.0,
+                checkpoint_seconds=0.5,
+                prompt_scale=0.01,
+                output_scale=0.05,
+            )
+            stab = art["primary"].get("stability")
+            self.assertIsNotNone(stab)
+            self.assertIn(stab["grade"], ("STEADY", "DRIFT", "UNSTABLE"))
+            txt = format_single_summary(art, color=False, width=100)
+            self.assertIn("Stability", txt)
+            cmp_md = format_comparison([art, art], markdown=True)
+            self.assertIn("Stability", cmp_md)
+            html_out = render_html_report([art])
+            self.assertIn("Soak Stability", html_out)
         finally:
             srv.shutdown()
             srv.server_close()

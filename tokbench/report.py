@@ -841,9 +841,24 @@ def render_html_report(artifacts: list[dict[str, Any]]) -> str:
                 f"<td>{_fmt(cp['interval_stalls_gt_250ms'], 0)}</td>"
                 f"<td>{_fmt(kv, 1, '%')}</td></tr>"
             )
+        stab = a["primary"].get("stability")
+        stab_banner = ""
+        if isinstance(stab, dict) and stab.get("grade"):
+            g = str(stab["grade"])
+            g_cls = "pass" if g == "STEADY" else ("warn" if g == "DRIFT" else "fail")
+            fl = float(stab.get("first_to_last_pct") or 0.0)
+            fl_s = f"+{fl:.1f}%" if fl >= 0 else f"{fl:.1f}%"
+            stab_banner = (
+                f'<div class="audit-row audit-{g_cls}" style="margin-bottom:10px">'
+                f'<span class="audit-tag">{_esc(g)}</span>'
+                f'<strong>Soak Stability ({int(stab.get("checkpoint_count", 0))} intervals):</strong> '
+                f'{_fmt(stab.get("min_tok_s"), 1)}–{_fmt(stab.get("max_tok_s"), 1)} tok/s · '
+                f'1st→last {fl_s} · CV {_fmt(stab.get("cv_pct"), 1, "%")}</div>'
+            )
         checkpoint_sections.append(
             f'<section class="card">'
             f'<h2>Rolling Checkpoints — {_esc(a["meta"]["label"])}</h2>'
+            f'{stab_banner}'
             f'<table><thead><tr><th>Interval</th><th>Int tok/s</th><th>Cum tok/s</th>'
             f'<th>Prefill/s</th><th>TTFT p50</th><th>TTFT p99</th><th>ITL p50</th>'
             f'<th>Stalls &gt;250ms</th><th>Avg KV%</th></tr></thead>'
