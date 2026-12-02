@@ -1,6 +1,6 @@
 # tokbench
 
-Zero-dependency mixed-load benchmark, trace replayer, and live TUI monitor for OpenAI-compatible LLM servers (`vLLM`, `SGLang`, `llama.cpp`, `TensorRT-LLM`, `Flare`, `Ollama`, etc.). Requires Python 3.10+ (stdlib only).
+Zero-dependency mixed-load benchmark, trace replayer, and live TUI monitor for OpenAI-compatible LLM servers (`vLLM`, `SGLang`, `llama.cpp`, `TensorRT-LLM`, `Hyperflare`, `Ollama`, etc.). Requires Python 3.10+ (stdlib only).
 
 Includes real prompt-trace replay, multimodal vision + strict JSON Schema + streaming tool-calling validation, reasoning `TTFA` / `Think%` tracking, adaptive `find-max` goodput search, zero-CDN interactive HTML graphs & Interactivity-vs-Throughput Pareto curves, a high-concurrency `asyncio` HTTP/1.1 keep-alive transport (`C=128+`), live output sanity & pre/post canary integrity checks, 5-minute soak stability grading, and side-by-side regression gating.
 
