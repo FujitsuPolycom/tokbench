@@ -58,6 +58,174 @@ AGENTIC_TOOLS: list[dict[str, Any]] = [
     },
 ]
 
+# Deterministic OpenAI function-calling toolsets for `tool_calling` workloads.
+# Each toolset models a realistic operations domain with strict parameter types
+# so streaming `delta.tool_calls` assembly, argument JSON validity, and raw
+# tool-tag leak detection can be verified deterministically.
+TOOL_CALLING_TOOLSETS: list[dict[str, Any]] = [
+    {
+        "name": "observability_triage",
+        "domain": "Observability / Metrics Triage",
+        "tools": [
+            {
+                "type": "function",
+                "function": {
+                    "name": "query_prometheus_metric",
+                    "description": "Query a Prometheus metric time series for a service over a recent lookback window.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "metric_name": {
+                                "type": "string",
+                                "description": "Exact Prometheus metric name to query.",
+                            },
+                            "service": {
+                                "type": "string",
+                                "description": "Target service identifier.",
+                            },
+                            "window_minutes": {
+                                "type": "integer",
+                                "minimum": 1,
+                                "description": "Lookback window in minutes.",
+                            },
+                        },
+                        "required": ["metric_name", "service", "window_minutes"],
+                        "additionalProperties": False,
+                    },
+                },
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "fetch_recent_errors",
+                    "description": "Fetch recent error log entries for a target service.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "service": {
+                                "type": "string",
+                                "description": "Target service identifier.",
+                            },
+                            "limit": {
+                                "type": "integer",
+                                "minimum": 1,
+                                "description": "Maximum number of error records to return.",
+                            },
+                        },
+                        "required": ["service", "limit"],
+                        "additionalProperties": False,
+                    },
+                },
+            },
+        ],
+    },
+    {
+        "name": "security_incident_response",
+        "domain": "Security / Incident Response",
+        "tools": [
+            {
+                "type": "function",
+                "function": {
+                    "name": "lookup_ioc_reputation",
+                    "description": "Look up threat intelligence reputation for an indicator of compromise.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "indicator": {
+                                "type": "string",
+                                "description": "Observed indicator value (IP, domain, or file hash).",
+                            },
+                            "indicator_type": {
+                                "type": "string",
+                                "description": "Indicator classification such as ipv4, domain, or sha256.",
+                            },
+                        },
+                        "required": ["indicator", "indicator_type"],
+                        "additionalProperties": False,
+                    },
+                },
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "isolate_host_endpoint",
+                    "description": "Place a compromised or suspicious host into network containment.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "hostname": {
+                                "type": "string",
+                                "description": "Target endpoint hostname to isolate.",
+                            },
+                            "reason": {
+                                "type": "string",
+                                "description": "Short incident justification code or summary.",
+                            },
+                            "dry_run": {
+                                "type": "boolean",
+                                "description": "If true, validate containment policy without applying network isolation.",
+                            },
+                        },
+                        "required": ["hostname", "reason", "dry_run"],
+                        "additionalProperties": False,
+                    },
+                },
+            },
+        ],
+    },
+    {
+        "name": "cluster_inference_ops",
+        "domain": "Cluster / Inference Ops",
+        "tools": [
+            {
+                "type": "function",
+                "function": {
+                    "name": "inspect_gpu_node",
+                    "description": "Inspect GPU health, scheduler slots, and optional KV cache statistics on an inference node.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "node_id": {
+                                "type": "string",
+                                "description": "Cluster GPU node identifier.",
+                            },
+                            "include_kv_stats": {
+                                "type": "boolean",
+                                "description": "Whether to include detailed KV page occupancy statistics.",
+                            },
+                        },
+                        "required": ["node_id", "include_kv_stats"],
+                        "additionalProperties": False,
+                    },
+                },
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "drain_worker_pool",
+                    "description": "Gracefully drain active requests from an inference worker pool before maintenance.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "pool_name": {
+                                "type": "string",
+                                "description": "Inference worker pool name.",
+                            },
+                            "max_wait_seconds": {
+                                "type": "integer",
+                                "minimum": 1,
+                                "description": "Maximum seconds to wait for in-flight requests to finish draining.",
+                            },
+                        },
+                        "required": ["pool_name", "max_wait_seconds"],
+                        "additionalProperties": False,
+                    },
+                },
+            },
+        ],
+    },
+]
+
 # Deterministic nested strict JSON Schemas for `structured_json` workloads.
 # Every object level declares `required` + `additionalProperties: False` so
 # strict constrained-decoding backends (xgrammar, llguidance, outlines, OpenAI)
@@ -446,6 +614,8 @@ class GeneratedRequest:
     prompt_fingerprint: str = ""
     response_format: dict[str, Any] | None = None
     expected_schema: dict[str, Any] | None = None
+    tool_choice: Any = None
+    expected_tools: list[dict[str, Any]] | None = None
 
     def __post_init__(self) -> None:
         if not self.prompt_fingerprint:
@@ -458,6 +628,9 @@ class GeneratedRequest:
             if self.response_format is not None:
                 h.update(b"\x05rf\x05")
                 h.update(json.dumps(self.response_format, sort_keys=True, default=str).encode("utf-8"))
+            if self.tool_choice is not None:
+                h.update(b"\x06tc\x06")
+                h.update(json.dumps(self.tool_choice, sort_keys=True, default=str).encode("utf-8"))
             self.prompt_fingerprint = h.hexdigest()[:16]
 
 
@@ -588,6 +761,8 @@ class DeterministicPromptFactory:
             return self._next_agentic(lane_id, seq, rng, class_spec, max_tokens, req_id)
         if kind == "structured_json":
             return self._next_structured_json(lane_id, seq, rng, class_spec, max_tokens, req_id)
+        if kind == "tool_calling":
+            return self._next_tool_calling(lane_id, seq, rng, class_spec, max_tokens, req_id)
         if kind == "vision":
             return self._next_vision(lane_id, seq, rng, class_spec, max_tokens, req_id)
 
@@ -708,6 +883,128 @@ class DeterministicPromptFactory:
             messages=messages,
             response_format=response_format,
             expected_schema=schema_obj,
+        )
+
+    def _next_tool_calling(
+        self,
+        lane_id: int,
+        seq: int,
+        rng: random.Random,
+        class_spec: dict[str, Any],
+        max_tokens: int,
+        req_id: str,
+    ) -> GeneratedRequest:
+        cls_name = class_spec["name"]
+        p_min, p_max = class_spec["prompt_tokens"]
+        skew = class_spec.get("length_skew", "log")
+        target_prompt = self._scale_prompt(self._sample_range(rng, p_min, p_max, skew=skew))
+        session_id = f"{self.run_nonce}-{cls_name}-l{lane_id}-s{seq}"
+        tag = f"{session_id} class={cls_name}"
+
+        toolset = rng.choice(TOOL_CALLING_TOOLSETS)
+        toolset_name = toolset["name"]
+
+        if toolset_name == "observability_triage":
+            service = f"{rng.choice(_SUBSYSTEMS)}-svc-{rng.randint(1, 9)}"
+            metric_name = rng.choice((
+                "helios_ttft_p99_ms",
+                "kv_cache_usage_ratio",
+                "decode_stall_events_total",
+                "ingress_queue_depth",
+            ))
+            window_minutes = rng.choice((5, 10, 15, 30, 60))
+            limit = rng.choice((10, 20, 25, 50))
+            task = (
+                "Triage the observability alert below by invoking the declared Prometheus/error-log tool(s) "
+                "using OpenAI function calling. Use ONLY the structured tool_calls mechanism with the exact "
+                "parameters listed below; never print raw XML tool tags, markdown tool blocks, or pseudo-calls.\n"
+                "Exact tool parameters:\n"
+                f"- metric_name: {metric_name}\n"
+                f"- service: {service}\n"
+                f"- window_minutes: {window_minutes}\n"
+                f"- limit: {limit}"
+            )
+        elif toolset_name == "security_incident_response":
+            indicator_type = rng.choice(("ipv4", "domain", "sha256"))
+            if indicator_type == "ipv4":
+                indicator = f"198.51.100.{rng.randint(10, 240)}"
+            elif indicator_type == "domain":
+                indicator = f"relay-{rng.randint(100, 999)}.example.invalid"
+            else:
+                indicator = hashlib.sha256(f"{session_id}:ioc".encode("utf-8")).hexdigest()
+            region = rng.choice(("west", "east", "core"))
+            hostname = f"worker-{region}-{rng.randint(1, 48):02d}"
+            reason = f"suspected_c2_beacon_{rng.randint(1000, 9999)}"
+            dry_run = rng.choice((True, False))
+            dry_run_str = "true" if dry_run else "false"
+            task = (
+                "Respond to the security incident excerpt below by invoking the declared threat-intel and/or "
+                "containment tool(s) using OpenAI function calling. Use ONLY the structured tool_calls mechanism "
+                "with the exact parameters listed below; never print raw XML tool tags or plain-text tool calls.\n"
+                "Exact tool parameters:\n"
+                f"- indicator: {indicator}\n"
+                f"- indicator_type: {indicator_type}\n"
+                f"- hostname: {hostname}\n"
+                f"- reason: {reason}\n"
+                f"- dry_run: {dry_run_str}"
+            )
+        else:
+            node_id = f"gpu-node-{rng.randint(1, 32):02d}"
+            include_kv_stats = rng.choice((True, False))
+            include_kv_str = "true" if include_kv_stats else "false"
+            pool_name = f"tp4-decode-pool-{rng.randint(1, 8)}"
+            max_wait_seconds = rng.choice((30, 60, 120, 180))
+            task = (
+                "Diagnose the cluster inference telemetry below by invoking the declared GPU node inspection "
+                "and/or worker-pool drain tool(s) using OpenAI function calling. Use ONLY the structured "
+                "tool_calls mechanism with the exact parameters listed below; never print raw XML tool tags "
+                "or plain-text tool calls.\n"
+                "Exact tool parameters:\n"
+                f"- node_id: {node_id}\n"
+                f"- include_kv_stats: {include_kv_str}\n"
+                f"- pool_name: {pool_name}\n"
+                f"- max_wait_seconds: {max_wait_seconds}"
+            )
+
+        shared_pool = class_spec.get("shared_prefix_pool")
+        shared_toks = self._scale_prompt(int(class_spec.get("shared_prefix_tokens", 0))) if shared_pool else 0
+        if shared_pool and shared_toks > 0:
+            pool_slots = max(1, int(class_spec.get("shared_prefix_slots", 2)))
+            slot_idx = self._class_rank(cls_name, lane_id) % pool_slots
+            sys_content = self._get_shared_prefix(str(shared_pool), slot_idx, shared_toks)
+            body_budget = max(64, target_prompt - shared_toks - estimate_tokens(task) - 16)
+            expected_cache = "shared_prefix"
+        else:
+            sys_content = (
+                "You are an automated infrastructure operations assistant with function-calling tools. "
+                "Always invoke the appropriate declared tool(s) via structured function calling using the "
+                "exact parameter values provided in the prompt. Never emit raw XML tags or prose instead of tool calls."
+            )
+            body_budget = max(40, target_prompt - estimate_tokens(task) - 16)
+            expected_cache = "cold"
+
+        context = build_technical_body(rng, body_budget, tag=tag)
+        user_content = f"{task}\n\n{context}"
+        messages = [
+            {"role": "system", "content": sys_content},
+            {"role": "user", "content": user_content},
+        ]
+        tools_payload = copy.deepcopy(toolset["tools"])
+        expected_tools = copy.deepcopy(toolset["tools"])
+        tool_choice = class_spec.get("tool_choice", "required")
+        return GeneratedRequest(
+            request_id=req_id,
+            traffic_class=cls_name,
+            lane_id=lane_id,
+            turn_index=0,
+            session_id=session_id,
+            expected_cache_mode=expected_cache,
+            target_prompt_tokens=target_prompt,
+            max_tokens=max_tokens,
+            messages=messages,
+            tools=tools_payload,
+            tool_choice=tool_choice,
+            expected_tools=expected_tools,
         )
 
     def _pick_image_size(self, rng: random.Random, class_spec: dict[str, Any]) -> tuple[int, int]:

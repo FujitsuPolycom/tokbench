@@ -7,7 +7,9 @@ import json
 import math
 import re
 import sys
+import tempfile
 import time
+import webbrowser
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -83,6 +85,12 @@ def cmd_scenarios(_args: argparse.Namespace) -> int:
             else:
                 shape = f"stages={spec['stages']}, {spec['duration_seconds']:.0f}s/stage"
             classes = ", ".join(f"{c['name']}(w={c['weight']})" for c in spec["classes"])
+        elif mode in ("find-max", "find-knee"):
+            start_rps = float(spec.get("knee_start_rps", spec.get("rps", 1.0)))
+            max_rps = float(spec.get("knee_max_rps", 64.0))
+            target_slo = float(spec.get("knee_target_slo_pct", 90.0))
+            shape = f"find-max {start_rps:g}->{max_rps:g} rps, target SLO>={target_slo:.0f}%"
+            classes = ", ".join(f"{c['name']}(w={c['weight']})" for c in spec["classes"])
         elif mode == "open-loop":
             shape = f"open-loop rps={spec['rps']}, cap={spec['concurrency']}, {spec['duration_seconds']:.0f}s"
             classes = ", ".join(f"{c['name']}(w={c['weight']})" for c in spec["classes"])
@@ -105,6 +113,108 @@ def _ensure_http_url(raw: str | None) -> str:
         return "http://127.0.0.1:8000"
     s = raw.strip()
     return s if "://" in s else "http://" + s
+
+
+def _osc8_link(path: Path, display: str, *, enabled: bool) -> str:
+    """Wrap display text in an ANSI OSC-8 terminal hyperlink when enabled."""
+    if not enabled:
+        return display
+    uri = path.resolve().as_uri()
+    return f"\x1b]8;;{uri}\x1b\\{display}\x1b]8;;\x1b\\"
+
+
+def _open_in_browser(html_path: Path) -> bool:
+    """Open an HTML file in the system default browser (never raises)."""
+    try:
+        return bool(webbrowser.open(html_path.resolve().as_uri(), new=2))
+    except Exception:
+        return False
+
+
+def _list_recent_run_jsons(runs_dir: Path | None = None) -> list[Path]:
+    """Return *.json files in runs_dir sorted newest-first by mtime."""
+    target = runs_dir if runs_dir is not None else Path("tokbench-runs")
+    if not target.is_dir():
+        return []
+    entries: list[tuple[float, Path]] = []
+    for p in target.glob("*.json"):
+        try:
+            if p.is_file():
+                entries.append((p.stat().st_mtime, p))
+        except OSError:
+            continue
+    entries.sort(key=lambda item: item[0], reverse=True)
+    return [p for _, p in entries]
+
+
+def _find_latest_run_json(runs_dir: Path | None = None) -> Path | None:
+    """Scan runs_dir (default ./tokbench-runs) newest-first and return the newest valid JSON file."""
+    for p in _list_recent_run_jsons(runs_dir):
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return p
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            continue
+    return None
+
+
+def _find_latest_run_html(runs_dir: Path | None = None) -> Path | None:
+    """Scan runs_dir (default ./tokbench-runs) newest-first and return the newest HTML file."""
+    target = runs_dir if runs_dir is not None else Path("tokbench-runs")
+    if not target.is_dir():
+        return None
+    entries: list[tuple[float, Path]] = []
+    for p in target.glob("*.html"):
+        try:
+            if p.is_file() and p.stat().st_size > 0:
+                entries.append((p.stat().st_mtime, p))
+        except OSError:
+            continue
+    if not entries:
+        return None
+    entries.sort(key=lambda item: item[0], reverse=True)
+    return entries[0][1]
+
+
+def _open_graphs_from_json_paths(
+    paths: list[Path],
+    *,
+    output: Path | None,
+    no_browser: bool,
+    use_col: bool,
+    compare_filename_fmt: str = "{stamp}_compare_{count}runs.html",
+) -> int:
+    artifacts: list[dict[str, Any]] = []
+    for p in paths:
+        if not p.is_file():
+            raise SystemExit(f"Error: file not found: {p}")
+        try:
+            artifacts.append(load_artifact(p))
+        except (OSError, json.JSONDecodeError, ValueError) as exc:
+            raise SystemExit(f"Error: failed to load {p}: {exc}")
+
+    if output is not None:
+        html_path = output
+    elif len(paths) == 1:
+        html_path = paths[0].with_suffix(".html")
+    else:
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+        fname = compare_filename_fmt.format(stamp=stamp, count=len(artifacts))
+        html_path = Path("tokbench-runs") / fname
+
+    write_html_report(artifacts, html_path)
+    resolved = html_path.resolve()
+    disp = _osc8_link(resolved, str(resolved), enabled=use_col)
+    if no_browser:
+        print(disp)
+        return 0
+    opened = _open_in_browser(html_path)
+    if opened:
+        print(f"Opened HTML graphs ({len(artifacts)} run(s)): {disp}")
+    else:
+        print(f"HTML graphs ready (open manually): {disp}")
+    return 0
 
 
 def cmd_run(args: argparse.Namespace) -> int:
@@ -148,10 +258,12 @@ def cmd_run(args: argparse.Namespace) -> int:
     scenario_explicit = args.scenario is not None
 
     # Interactive menu if explicitly requested via --menu (or zero-arg TTY launch)
+    launched_from_menu = False
     if getattr(args, "menu", False):
         if not sys.stdin.isatty() or not sys.stderr.isatty():
             sys.stderr.write("Note: --menu requires an interactive terminal; running directly.\n")
         else:
+            launched_from_menu = True
             choice = run_interactive_launcher(
                 initial_url=base_url,
                 initial_scenario=args.scenario or "mixed-c32",
@@ -172,6 +284,15 @@ def cmd_run(args: argparse.Namespace) -> int:
                 use_col = should_use_color(force_no_color=getattr(args, "no_color", False))
                 print(format_comparison(artifacts, color=use_col))
                 return 0
+            if choice.action == "graphs" and choice.compare_files:
+                use_col = should_use_color(force_no_color=getattr(args, "no_color", False))
+                return _open_graphs_from_json_paths(
+                    [Path(p) for p in choice.compare_files],
+                    output=None,
+                    no_browser=False,
+                    use_col=use_col,
+                    compare_filename_fmt="{stamp}_compare.html",
+                )
             base_url = choice.base_url
             args.scenario = choice.scenario
             if choice.concurrency is not None:
@@ -254,6 +375,15 @@ def cmd_run(args: argparse.Namespace) -> int:
         raise SystemExit("Error: --timeout must be > 0.")
     if args.repeats < 1:
         raise SystemExit("Error: --repeats must be >= 1.")
+    target_slo_arg = getattr(args, "target_slo", None)
+    max_rps_arg = getattr(args, "max_rps", None)
+    max_steps_arg = getattr(args, "max_steps", None)
+    if target_slo_arg is not None and (not math.isfinite(target_slo_arg) or not (0.0 < target_slo_arg <= 100.0)):
+        raise SystemExit("Error: --target-slo must be in (0, 100].")
+    if max_rps_arg is not None and (not math.isfinite(max_rps_arg) or max_rps_arg <= 0.0):
+        raise SystemExit("Error: --max-rps must be > 0.")
+    if max_steps_arg is not None and max_steps_arg < 2:
+        raise SystemExit("Error: --max-steps must be >= 2.")
 
     rps_stages: list[float] | None = None
     if args.rps_stages is not None:
@@ -328,6 +458,9 @@ def cmd_run(args: argparse.Namespace) -> int:
         prompt_template=prompt_template,
         transport=getattr(args, "transport", "auto"),
         run_canary=bool(getattr(args, "canary", False)),
+        target_slo_pct=target_slo_arg,
+        knee_max_rps=max_rps_arg,
+        knee_max_steps=max_steps_arg,
     )
 
     if not args.quiet and not use_tui:
@@ -336,6 +469,7 @@ def cmd_run(args: argparse.Namespace) -> int:
 
     out_path: Path | None = Path(args.output) if args.output else None
     html_path: Path | None = Path(args.html) if args.html else None
+    want_open = bool(getattr(args, "open", False))
 
     if not args.no_save and out_path is None and html_path is None:
         stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
@@ -354,6 +488,15 @@ def cmd_run(args: argparse.Namespace) -> int:
         out_path.parent.mkdir(parents=True, exist_ok=True)
         out_path.write_text(json.dumps(artifact, indent=2), encoding="utf-8")
 
+    if html_path is None and want_open:
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+        if args.no_save:
+            html_path = Path(tempfile.gettempdir()) / f"tokbench_{stamp}_graphs.html"
+        elif out_path is not None:
+            html_path = out_path.with_suffix(".html")
+        else:
+            html_path = Path("tokbench-runs") / f"{stamp}_graphs.html"
+
     if html_path is not None:
         write_html_report([artifact], html_path)
 
@@ -367,7 +510,10 @@ def cmd_run(args: argparse.Namespace) -> int:
         if out_path is not None:
             saved_parts.append(f"{dim}Saved JSON{rst} {cyn}{out_path}{rst}")
         if html_path is not None:
-            saved_parts.append(f"{dim}HTML{rst} {cyn}{html_path}{rst}")
+            html_disp = _osc8_link(html_path, str(html_path), enabled=use_col)
+            saved_parts.append(f"{dim}HTML{rst} {cyn}{html_disp}{rst}")
+            if not want_open:
+                saved_parts.append(f"{dim}open: tokbench open{rst}")
         print("  " + f" {dim}·{rst} ".join(saved_parts))
 
     exit_code = 0
@@ -382,6 +528,33 @@ def cmd_run(args: argparse.Namespace) -> int:
         print(delta_txt)
         if not passed:
             exit_code = 1
+
+    if want_open and html_path is not None:
+        opened = _open_in_browser(html_path)
+        html_disp = _osc8_link(html_path, str(html_path), enabled=use_col)
+        if opened:
+            print(f"  Opened HTML graphs in browser: {html_disp}")
+        else:
+            print(f"  HTML graphs ready (open manually): {html_disp}")
+    elif (
+        launched_from_menu
+        and html_path is not None
+        and sys.stdin.isatty()
+        and sys.stdout.isatty()
+        and not args.quiet
+    ):
+        ans = ""
+        try:
+            ans = input(
+                "  Press [G] + Enter to open interactive graphs in browser (Enter to skip): "
+            ).strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            ans = ""
+        if ans in ("g", "o"):
+            opened = _open_in_browser(html_path)
+            if not opened:
+                print(f"  Could not auto-launch browser; open manually: {html_path.resolve()}")
+
     return exit_code
 
 
@@ -414,10 +587,22 @@ def cmd_compare(args: argparse.Namespace) -> int:
         print("")
         print(verdict)
 
-    if args.html:
-        html_path = Path(args.html)
+    html_path: Path | None = Path(args.html) if args.html else None
+    want_open = bool(getattr(args, "open", False))
+    if html_path is None and want_open:
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+        html_path = Path("tokbench-runs") / f"compare_{stamp}.html"
+
+    if html_path is not None:
         write_html_report(artifacts, html_path)
-        sys.stderr.write(f"\nSaved comparison HTML report: {html_path}\n")
+        html_disp = _osc8_link(html_path, str(html_path), enabled=use_col)
+        sys.stderr.write(f"\nSaved comparison HTML report: {html_disp}\n")
+        if want_open:
+            opened = _open_in_browser(html_path)
+            if opened:
+                sys.stderr.write(f"Opened comparison HTML graphs in browser: {html_disp}\n")
+            else:
+                sys.stderr.write(f"Could not auto-launch browser; open manually: {html_path.resolve()}\n")
     return 0 if passed else 1
 
 
@@ -425,15 +610,278 @@ def cmd_report(args: argparse.Namespace) -> int:
     artifacts = [load_artifact(p) for p in args.files]
     out = Path(args.output)
     write_html_report(artifacts, out)
-    print(f"Wrote self-contained HTML report ({len(artifacts)} run(s)) to {out}")
+    use_col = should_use_color(force_no_color=getattr(args, "no_color", False))
+    out_disp = _osc8_link(out, str(out), enabled=use_col)
+    print(f"Wrote self-contained HTML report ({len(artifacts)} run(s)) to {out_disp}")
+    if getattr(args, "open", False):
+        opened = _open_in_browser(out)
+        if opened:
+            print(f"Opened HTML graphs in browser: {out_disp}")
+        else:
+            print(f"Could not auto-launch browser; open manually: {out.resolve()}")
     return 0
 
 
 def cmd_inspect(args: argparse.Namespace) -> int:
-    artifact = load_artifact(args.file)
+    src = Path(args.file)
+    artifact = load_artifact(src)
     use_col = should_use_color(force_no_color=getattr(args, "no_color", False))
     print(format_single_summary(artifact, color=use_col))
+    if getattr(args, "open", False):
+        html_path = src.with_suffix(".html")
+        write_html_report([artifact], html_path)
+        html_disp = _osc8_link(html_path, str(html_path), enabled=use_col)
+        opened = _open_in_browser(html_path)
+        if opened:
+            print(f"  Opened HTML graphs in browser: {html_disp}")
+        else:
+            print(f"  HTML graphs ready (open manually): {html_disp}")
     return 0
+
+
+def cmd_open(args: argparse.Namespace) -> int:
+    use_col = should_use_color(force_no_color=getattr(args, "no_color", False))
+    output_path = Path(args.output) if getattr(args, "output", None) else None
+    no_browser = bool(getattr(args, "no_browser", False))
+    latest_n = getattr(args, "latest", None)
+    raw_files: list[str] = list(getattr(args, "files", None) or [])
+
+    if latest_n is not None and raw_files:
+        raise SystemExit("Error: cannot combine positional files with --latest.")
+
+    if latest_n is not None:
+        if latest_n < 1:
+            raise SystemExit("Error: --latest must be >= 1.")
+        valid_jsons: list[Path] = []
+        for p in _list_recent_run_jsons():
+            try:
+                load_artifact(p)
+                valid_jsons.append(p)
+            except Exception:
+                continue
+            if len(valid_jsons) >= latest_n:
+                break
+        if not valid_jsons:
+            raise SystemExit(
+                "Error: no saved runs found in ./tokbench-runs/. Run a benchmark first or pass a JSON/HTML path."
+            )
+        valid_jsons.reverse()
+        return _open_graphs_from_json_paths(
+            valid_jsons,
+            output=output_path,
+            no_browser=no_browser,
+            use_col=use_col,
+            compare_filename_fmt="{stamp}_compare_{count}runs.html",
+        )
+
+    if not raw_files:
+        latest_json = _find_latest_run_json()
+        if latest_json is not None:
+            return _open_graphs_from_json_paths(
+                [latest_json],
+                output=output_path,
+                no_browser=no_browser,
+                use_col=use_col,
+                compare_filename_fmt="{stamp}_compare_{count}runs.html",
+            )
+        latest_html = _find_latest_run_html()
+        if latest_html is None:
+            raise SystemExit(
+                "Error: no saved runs found in ./tokbench-runs/. Run a benchmark first or pass a JSON/HTML path."
+            )
+        resolved = latest_html.resolve()
+        disp = _osc8_link(resolved, str(resolved), enabled=use_col)
+        if no_browser:
+            print(disp)
+            return 0
+        opened = _open_in_browser(latest_html)
+        if opened:
+            print(f"Opened HTML graphs: {disp}")
+        else:
+            print(f"HTML graphs ready (open manually): {disp}")
+        return 0
+
+    paths = [Path(f) for f in raw_files]
+    if len(paths) == 1 and paths[0].suffix.lower() in (".html", ".htm"):
+        html_path = paths[0]
+        if not html_path.is_file():
+            raise SystemExit(f"Error: file not found: {html_path}")
+        resolved = html_path.resolve()
+        disp = _osc8_link(resolved, str(resolved), enabled=use_col)
+        if no_browser:
+            print(disp)
+            return 0
+        opened = _open_in_browser(html_path)
+        if opened:
+            print(f"Opened HTML graphs: {disp}")
+        else:
+            print(f"HTML graphs ready (open manually): {disp}")
+        return 0
+
+    if any(p.suffix.lower() in (".html", ".htm") for p in paths):
+        raise SystemExit("Error: multi-file `open` accepts JSON run artifacts (not HTML files).")
+
+    return _open_graphs_from_json_paths(
+        paths,
+        output=output_path,
+        no_browser=no_browser,
+        use_col=use_col,
+        compare_filename_fmt="{stamp}_compare_{count}runs.html",
+    )
+
+
+def cmd_find_max(args: argparse.Namespace) -> int:
+    if getattr(args, "scenario", None) is None:
+        args.scenario = "find-max"
+    if getattr(args, "mode", None) is None:
+        args.mode = "find-max"
+    return cmd_run(args)
+
+
+def _add_run_arguments(sp: argparse.ArgumentParser, *, is_find_max: bool = False) -> None:
+    sp.add_argument("url", nargs="?", default=None, help="Optional positional server URL (default: http://127.0.0.1:8000)")
+    sp.add_argument("--base-url", default=None, help="Server base URL (overrides positional url; default: http://127.0.0.1:8000)")
+    sp.add_argument("--model", help="Model ID (auto-discovered from GET /v1/models if omitted)")
+    sp.add_argument("--api-key", help="Optional Bearer API key")
+    sp.add_argument(
+        "--scenario",
+        default=("find-max" if is_find_max else None),
+        help=(
+            "Built-in scenario name or path to custom scenario JSON providing traffic mix (default: find-max)"
+            if is_find_max
+            else "Built-in scenario name or path to custom scenario JSON (default: auto-match server max concurrency, fallback mixed-c32)"
+        ),
+    )
+    sp.add_argument(
+        "--mode",
+        choices=("closed-loop", "open-loop", "sweep", "suite", "find-max", "find-knee"),
+        default=("find-max" if is_find_max else None),
+        help="Override scenario driving mode",
+    )
+    sp.add_argument(
+        "-c",
+        "--concurrency",
+        type=int,
+        help="Override concurrency (or max in-flight cap in open-loop / find-max)",
+    )
+    sp.add_argument(
+        "--rps",
+        type=float,
+        help=(
+            "Starting arrival rate (req/s) for find-max adaptive ramp (default: 1.0)"
+            if is_find_max
+            else "Override request arrival rate (req/s) for open-loop or find-max start"
+        ),
+    )
+    sp.add_argument(
+        "--target-slo",
+        type=float,
+        default=None,
+        help="Target SLO goodput %% for find-max mode (default: 90)",
+    )
+    sp.add_argument(
+        "--max-rps",
+        type=float,
+        default=None,
+        help="Upper RPS ceiling for find-max adaptive ramp (default: 64)",
+    )
+    sp.add_argument(
+        "--max-steps",
+        type=int,
+        default=None,
+        help="Maximum probe stages for find-max search (default: 7)",
+    )
+    sp.add_argument(
+        "--rps-stages",
+        type=str,
+        default=None,
+        help="Comma-separated RPS values for open-loop sweep (e.g. '2,4,6,8')",
+    )
+    sp.add_argument(
+        "--repeats",
+        type=int,
+        default=1,
+        help="Number of measured repeats to run (reports median [min..max]; default: 1)",
+    )
+    sp.add_argument(
+        "--discard-first",
+        action="store_true",
+        help="Discard Run 1 as an extra cold-cache warmup pass before measured repeats",
+    )
+    sp.add_argument("--warmup", type=str, help="Override warmup duration (e.g. '15s', '30', '1m')")
+    sp.add_argument("-d", "--duration", type=str, help="Override steady-state measurement duration (e.g. '90s', '2m', '5m', '1m30s')")
+    sp.add_argument("--drain", type=str, help="Override max drain time after window closes (e.g. '15s')")
+    sp.add_argument(
+        "--checkpoint",
+        type=str,
+        help="Rolling checkpoint interval (e.g. '1m', '30s', '2m'; auto='1m' when duration >= 90s; '0' disables)",
+    )
+    sp.add_argument("--seed", type=int, default=42, help="Deterministic PRNG seed (default: 42)")
+    sp.add_argument(
+        "--run-nonce",
+        default="auto",
+        help="Nonce for cold prompts ('auto' prevents cross-run cache leakage; pass a fixed string to test warm cross-run cache)",
+    )
+    sp.add_argument("--prompt-scale", type=float, default=1.0, help="Multiply scenario prompt token targets (e.g. 0.5 or 2.0)")
+    sp.add_argument("--output-scale", type=float, default=1.0, help="Multiply scenario output token targets")
+    sp.add_argument("--temperature", type=float, help="Override sampling temperature (default: 0.0 for deterministic comparability)")
+    sp.add_argument("--echo-assistant", action="store_true", help="Echo real server replies in multi-turn sessions (enabled by default on built-in agentic classes)")
+    sp.add_argument("--extra-body", help="Optional JSON object merged into every chat completion request body")
+    sp.add_argument(
+        "--prompts",
+        default=None,
+        help="Replay real prompts from a JSONL/JSON trace (OpenAI chat, ShareGPT, or simple prompt format)",
+    )
+    sp.add_argument(
+        "--replay-timing",
+        action="store_true",
+        help="Replay trace timestamp_s arrival offsets in open-loop mode (requires --prompts)",
+    )
+    sp.add_argument(
+        "--corpus-dir",
+        default=None,
+        help="Recursively load local text documents/reports from a folder as one-shot analysis prompts",
+    )
+    sp.add_argument(
+        "--template",
+        default=None,
+        help="Prompt template for --corpus-dir supporting {{doc}}/{{this}} and {{filename}}",
+    )
+    sp.add_argument(
+        "--transport",
+        choices=("auto", "async", "threads"),
+        default="auto",
+        help="HTTP client transport (auto switches to asyncio at C>=64 for high concurrency)",
+    )
+    sp.add_argument(
+        "--canary",
+        action="store_true",
+        help="Run deterministic pre/post integrity canary probes to detect load-induced output corruption",
+    )
+    sp.add_argument("--no-stream-options", action="store_true", help="Do not send stream_options={include_usage:true}")
+    sp.add_argument("--insecure", action="store_true", help="Skip TLS certificate verification for self-signed HTTPS servers")
+    sp.add_argument("--timeout", type=float, default=180.0, help="Per-request HTTP socket timeout in seconds")
+    sp.add_argument("--label", help="Human-readable label for this run (e.g. 'Flare TP4 RAM-PLE' or 'KK TP4')")
+    sp.add_argument("--hardware", help="Optional hardware tag stored in artifact metadata (e.g. '4x RTX 6000 Pro')")
+    sp.add_argument("--notes", help="Optional freeform notes stored in artifact metadata")
+    sp.add_argument("-o", "--output", help="Path to write full JSON result artifact (auto-saved under ./tokbench-runs/ if omitted)")
+    sp.add_argument("--html", help="Path to write a self-contained HTML visual report (auto-saved alongside JSON if omitted)")
+    sp.add_argument(
+        "--open",
+        action="store_true",
+        help="Open the generated HTML graphs report in your default browser",
+    )
+    sp.add_argument("--no-save", action="store_true", help="Do not auto-save JSON/HTML artifacts to ./tokbench-runs/")
+    sp.add_argument("--baseline", help="Path to an existing tokbench JSON artifact to compare against immediately after the run")
+    sp.add_argument(
+        "--fail-on-regression",
+        help="Return exit code 1 if key metrics regress beyond this threshold (e.g. '5%%' or '5'; requires --baseline)",
+    )
+    sp.add_argument("--menu", action="store_true", help="Open interactive scenario/settings launcher menu before running")
+    sp.add_argument("--tui", action="store_true", help="Force live ANSI TUI dashboard (auto-enabled on TTYs)")
+    sp.add_argument("--no-tui", action="store_true", help="Disable live TUI and use simple single-line progress")
+    sp.add_argument("--no-color", action="store_true", help="Disable ANSI color in terminal summary output")
+    sp.add_argument("-q", "--quiet", action="store_true", help="Suppress live TUI and progress output on stderr")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -453,105 +901,16 @@ def build_parser() -> argparse.ArgumentParser:
 
     # run
     sp_run = sub.add_parser("run", help="Run a repeatable mixed-load benchmark against an OpenAI-compatible server (default command).")
-    sp_run.add_argument("url", nargs="?", default=None, help="Optional positional server URL (default: http://127.0.0.1:8000)")
-    sp_run.add_argument("--base-url", default=None, help="Server base URL (overrides positional url; default: http://127.0.0.1:8000)")
-    sp_run.add_argument("--model", help="Model ID (auto-discovered from GET /v1/models if omitted)")
-    sp_run.add_argument("--api-key", help="Optional Bearer API key")
-    sp_run.add_argument(
-        "--scenario",
-        default=None,
-        help="Built-in scenario name or path to custom scenario JSON (default: auto-match server max concurrency, fallback mixed-c32)",
-    )
-    sp_run.add_argument("--mode", choices=("closed-loop", "open-loop", "sweep", "suite"), help="Override scenario driving mode")
-    sp_run.add_argument("-c", "--concurrency", type=int, help="Override concurrency (or max in-flight cap in open-loop)")
-    sp_run.add_argument("--rps", type=float, help="Override request arrival rate (req/s) for open-loop mode")
-    sp_run.add_argument(
-        "--rps-stages",
-        type=str,
-        default=None,
-        help="Comma-separated RPS values for open-loop sweep (e.g. '2,4,6,8')",
-    )
-    sp_run.add_argument(
-        "--repeats",
-        type=int,
-        default=1,
-        help="Number of measured repeats to run (reports median [min..max]; default: 1)",
-    )
-    sp_run.add_argument(
-        "--discard-first",
-        action="store_true",
-        help="Discard Run 1 as an extra cold-cache warmup pass before measured repeats",
-    )
-    sp_run.add_argument("--warmup", type=str, help="Override warmup duration (e.g. '15s', '30', '1m')")
-    sp_run.add_argument("-d", "--duration", type=str, help="Override steady-state measurement duration (e.g. '90s', '2m', '5m', '1m30s')")
-    sp_run.add_argument("--drain", type=str, help="Override max drain time after window closes (e.g. '15s')")
-    sp_run.add_argument(
-        "--checkpoint",
-        type=str,
-        help="Rolling checkpoint interval (e.g. '1m', '30s', '2m'; auto='1m' when duration >= 90s; '0' disables)",
-    )
-    sp_run.add_argument("--seed", type=int, default=42, help="Deterministic PRNG seed (default: 42)")
-    sp_run.add_argument(
-        "--run-nonce",
-        default="auto",
-        help="Nonce for cold prompts ('auto' prevents cross-run cache leakage; pass a fixed string to test warm cross-run cache)",
-    )
-    sp_run.add_argument("--prompt-scale", type=float, default=1.0, help="Multiply scenario prompt token targets (e.g. 0.5 or 2.0)")
-    sp_run.add_argument("--output-scale", type=float, default=1.0, help="Multiply scenario output token targets")
-    sp_run.add_argument("--temperature", type=float, help="Override sampling temperature (default: 0.0 for deterministic comparability)")
-    sp_run.add_argument("--echo-assistant", action="store_true", help="Echo real server replies in multi-turn sessions (enabled by default on built-in agentic classes)")
-    sp_run.add_argument("--extra-body", help="Optional JSON object merged into every chat completion request body")
-    sp_run.add_argument(
-        "--prompts",
-        default=None,
-        help="Replay real prompts from a JSONL/JSON trace (OpenAI chat, ShareGPT, or simple prompt format)",
-    )
-    sp_run.add_argument(
-        "--replay-timing",
-        action="store_true",
-        help="Replay trace timestamp_s arrival offsets in open-loop mode (requires --prompts)",
-    )
-    sp_run.add_argument(
-        "--corpus-dir",
-        default=None,
-        help="Recursively load local text documents/reports from a folder as one-shot analysis prompts",
-    )
-    sp_run.add_argument(
-        "--template",
-        default=None,
-        help="Prompt template for --corpus-dir supporting {{doc}}/{{this}} and {{filename}}",
-    )
-    sp_run.add_argument(
-        "--transport",
-        choices=("auto", "async", "threads"),
-        default="auto",
-        help="HTTP client transport (auto switches to asyncio at C>=64 for high concurrency)",
-    )
-    sp_run.add_argument(
-        "--canary",
-        action="store_true",
-        help="Run deterministic pre/post integrity canary probes to detect load-induced output corruption",
-    )
-    sp_run.add_argument("--no-stream-options", action="store_true", help="Do not send stream_options={include_usage:true}")
-    sp_run.add_argument("--insecure", action="store_true", help="Skip TLS certificate verification for self-signed HTTPS servers")
-    sp_run.add_argument("--timeout", type=float, default=180.0, help="Per-request HTTP socket timeout in seconds")
-    sp_run.add_argument("--label", help="Human-readable label for this run (e.g. 'Flare TP4 RAM-PLE' or 'KK TP4')")
-    sp_run.add_argument("--hardware", help="Optional hardware tag stored in artifact metadata (e.g. '4x RTX 6000 Pro')")
-    sp_run.add_argument("--notes", help="Optional freeform notes stored in artifact metadata")
-    sp_run.add_argument("-o", "--output", help="Path to write full JSON result artifact (auto-saved under ./tokbench-runs/ if omitted)")
-    sp_run.add_argument("--html", help="Path to write a self-contained HTML visual report (auto-saved alongside JSON if omitted)")
-    sp_run.add_argument("--no-save", action="store_true", help="Do not auto-save JSON/HTML artifacts to ./tokbench-runs/")
-    sp_run.add_argument("--baseline", help="Path to an existing tokbench JSON artifact to compare against immediately after the run")
-    sp_run.add_argument(
-        "--fail-on-regression",
-        help="Return exit code 1 if key metrics regress beyond this threshold (e.g. '5%%' or '5'; requires --baseline)",
-    )
-    sp_run.add_argument("--menu", action="store_true", help="Open interactive scenario/settings launcher menu before running")
-    sp_run.add_argument("--tui", action="store_true", help="Force live ANSI TUI dashboard (auto-enabled on TTYs)")
-    sp_run.add_argument("--no-tui", action="store_true", help="Disable live TUI and use simple single-line progress")
-    sp_run.add_argument("--no-color", action="store_true", help="Disable ANSI color in terminal summary output")
-    sp_run.add_argument("-q", "--quiet", action="store_true", help="Suppress live TUI and progress output on stderr")
+    _add_run_arguments(sp_run, is_find_max=False)
     sp_run.set_defaults(func=cmd_run)
+
+    # find-max
+    sp_find = sub.add_parser(
+        "find-max",
+        help="Adaptively ramp & bisect open-loop RPS to find max sustainable goodput under SLO.",
+    )
+    _add_run_arguments(sp_find, is_find_max=True)
+    sp_find.set_defaults(func=cmd_find_max)
 
     # compare
     sp_cmp = sub.add_parser("compare", help="Compare two or more saved JSON run artifacts side by side.")
@@ -559,6 +918,11 @@ def build_parser() -> argparse.ArgumentParser:
     sp_cmp.add_argument("--markdown", action="store_true", help="Format comparison table as GitHub/Discord Markdown")
     sp_cmp.add_argument("--no-color", action="store_true", help="Disable ANSI color in terminal output")
     sp_cmp.add_argument("--html", help="Also generate a side-by-side self-contained HTML visual comparison report")
+    sp_cmp.add_argument(
+        "--open",
+        action="store_true",
+        help="Open the generated HTML graphs report in your default browser",
+    )
     sp_cmp.add_argument(
         "--fail-on-regression",
         help="Return exit code 1 if the final artifact regresses beyond this threshold vs the first (e.g. '5%%' or '5')",
@@ -569,18 +933,58 @@ def build_parser() -> argparse.ArgumentParser:
     sp_rep = sub.add_parser("report", help="Generate a self-contained HTML report from 1+ JSON artifacts.")
     sp_rep.add_argument("files", nargs="+", help="One or more JSON artifacts")
     sp_rep.add_argument("-o", "--output", required=True, help="Output HTML file path")
+    sp_rep.add_argument(
+        "--open",
+        action="store_true",
+        help="Open the generated HTML graphs report in your default browser",
+    )
     sp_rep.set_defaults(func=cmd_report)
 
     # inspect
     sp_ins = sub.add_parser("inspect", help="Print the terminal summary for an existing JSON artifact.")
     sp_ins.add_argument("file", help="Path to a saved JSON artifact")
     sp_ins.add_argument("--no-color", action="store_true", help="Disable ANSI color in terminal output")
+    sp_ins.add_argument(
+        "--open",
+        action="store_true",
+        help="Open the generated HTML graphs report in your default browser",
+    )
     sp_ins.set_defaults(func=cmd_inspect)
+
+    # open
+    sp_open = sub.add_parser(
+        "open",
+        help="Open interactive HTML graphs for the latest run or specified JSON/HTML run file(s).",
+    )
+    sp_open.add_argument(
+        "files",
+        nargs="*",
+        help="Optional JSON/HTML run file(s); omit to open the newest run in ./tokbench-runs/",
+    )
+    sp_open.add_argument(
+        "-o",
+        "--output",
+        default=None,
+        help="Optional output HTML path when generating/comparing from JSON",
+    )
+    sp_open.add_argument(
+        "--latest",
+        type=int,
+        default=None,
+        help="Open a side-by-side comparison graph of the N newest runs in ./tokbench-runs/ (e.g. --latest 2)",
+    )
+    sp_open.add_argument(
+        "--no-browser",
+        action="store_true",
+        help="Write/locate the HTML graphs file and print its path without launching a browser",
+    )
+    sp_open.add_argument("--no-color", action="store_true", help="Disable ANSI color/hyperlinks in terminal output")
+    sp_open.set_defaults(func=cmd_open)
 
     return p
 
 
-_SUBCOMMANDS = frozenset({"run", "compare", "report", "scenarios", "inspect"})
+_SUBCOMMANDS = frozenset({"run", "find-max", "compare", "report", "scenarios", "inspect", "open"})
 _ROOT_FLAGS = frozenset({"-h", "--help", "--version"})
 
 

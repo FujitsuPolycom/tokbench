@@ -66,6 +66,8 @@ _SCENARIO_CATCHES: dict[str, str] = {
     "vision-mixed": "C=8 multimodal mix (4 synthetic-PNG Vision lanes up to 1024x768 + 4 Chat canaries) — exposes vision encoder HoL decode stalls.",
     "doc-analysis": "C=16 pure one-shot cold document/TTP/report analysis (1.2K-64K docs, 0% prefix reuse) — exposes bimodal prefill HoL & sustained summary decode.",
     "high-c128": "High-concurrency C=128 mixed load (40 Chat, 48 Code, 12 Docs, 28 Long) built for large multi-GPU clusters via asyncio client.",
+    "tool-calling": "C=24 OpenAI function-calling mix (16 required tool-call lanes + 8 Chat canaries) — exposes streaming delta.tool_calls parser bugs, argument JSON corruption & raw tool-tag leaks.",
+    "find-max": "Adaptive max-goodput finder: ramps open-loop RPS up (or steps down on smaller GPUs) to bracket target SLO (default 90%), then bisects max sustainable goodput.",
 }
 
 _CLASS_META = {
@@ -74,6 +76,7 @@ _CLASS_META = {
     "heavy_prefill": ("Docs", "Heavy Prefill", _YELLOW),
     "long_decode": ("Long", "Long Output", _BLUE),
     "structured_json": ("JSON", "Structured JSON", _GREEN),
+    "tool_calling": ("Tool", "Tool Calling", _GREEN),
     "vision": ("Vis", "Multimodal Vision", _CYAN),
     "doc_small": ("DocS", "Small Doc/Rule (1-5K)", _BRIGHT_CYAN),
     "doc_medium": ("DocM", "Medium Report (6-20K)", _YELLOW),
@@ -83,7 +86,7 @@ _CLASS_META = {
 
 @dataclass
 class LaunchConfig:
-    action: str  # "run" | "compare" | "quit"
+    action: str  # "run" | "compare" | "graphs" | "quit"
     base_url: str = "http://127.0.0.1:8000"
     scenario: str = "mixed-c32"
     concurrency: int | None = None
@@ -224,6 +227,61 @@ def _prompt_line(prompt_text: str, current: str = "") -> str | None:
     return val.strip()
 
 
+def _parse_graphs_selection(raw: str, recent: list[Path]) -> tuple[list[str] | None, bool]:
+    """Parse user selection for [G] Graphs picker.
+
+    Returns (selected_paths, cancelled):
+      - empty string -> ([latest], False)
+      - q / Esc      -> (None, True)
+      - '1' / '1,2' / '1 2' -> (selected_paths, False)
+      - invalid      -> (None, False)
+    """
+    text = raw.strip()
+    if text == "":
+        return ([str(recent[0])] if recent else None), False
+    low = text.lower()
+    if low in ("q", "quit", "esc", "cancel") or "\x1b" in text:
+        return None, True
+    tokens = [tok for tok in text.replace(",", " ").split() if tok]
+    if not tokens:
+        return None, False
+    picked: list[str] = []
+    seen: set[int] = set()
+    for tok in tokens:
+        if not tok.isdigit():
+            return None, False
+        idx = int(tok) - 1
+        if not (0 <= idx < len(recent)):
+            return None, False
+        if idx not in seen:
+            seen.add(idx)
+            picked.append(str(recent[idx]))
+    return (picked if picked else None), False
+
+
+def _prompt_graphs_selection(recent: list[Path]) -> tuple[list[str] | None, bool]:
+    """Prompt user to open the latest run or compare numbered recent runs."""
+    show = recent[:8]
+    sys.stderr.write(f"{_ESC}[?25h\n {_BOLD}Recent saved runs{_RESET} {_DIM}(1 = newest):{_RESET}\n")
+    for idx, p in enumerate(show, start=1):
+        sys.stderr.write(f"   {_YELLOW}[{idx}]{_RESET} {p.name}\n")
+    if len(recent) > len(show):
+        sys.stderr.write(f"   {_DIM}... and {len(recent) - len(show)} older run(s){_RESET}\n")
+    sys.stderr.write(
+        f" {_BOLD}{_BRIGHT_CYAN}Open graphs — Enter for latest, or pick run #(s) e.g. 1 or 1,2{_RESET}"
+        f" {_DIM}(q to cancel){_RESET}: "
+    )
+    sys.stderr.flush()
+    try:
+        val = input()
+    except (EOFError, KeyboardInterrupt):
+        return None, True
+    finally:
+        sys.stderr.write(f"{_ESC}[?25l")
+        sys.stderr.flush()
+    return _parse_graphs_selection(val, recent)
+
+
 def _wrap_plain(text: str, max_w: int) -> list[str]:
     words = text.split()
     lines: list[str] = []
@@ -247,6 +305,11 @@ def _scenario_tag(spec: dict[str, Any]) -> str:
     mode = spec["mode"]
     if mode == "suite":
         return f"{len(spec['suite_stages'])}-stage gauntlet"
+    if mode in ("find-max", "find-knee"):
+        lo_r = f"{float(spec.get('knee_start_rps', spec.get('rps', 1.0))):g}"
+        hi_r = f"{float(spec.get('knee_max_rps', 64.0)):g}"
+        slo_t = f"{float(spec.get('knee_target_slo_pct', 90.0)):g}"
+        return f"find-max {lo_r}-{hi_r}rps ≥{slo_t}%"
     if mode == "sweep":
         rps_stages = spec.get("rps_stages")
         if rps_stages:
@@ -268,6 +331,7 @@ def render_launcher_frame(
     recent_runs: list[Path],
     width: int = 104,
     height: int = 34,
+    status_notice: str = "",
 ) -> str:
     """Render one responsive frame of the interactive TUI launcher menu."""
     w = max(44, min(124, int(width)))
@@ -347,7 +411,7 @@ def render_launcher_frame(
     # 3. Clean, Concise Scenario Card ("What it simulates" + "How it runs")
     sel_name = scenario_names[selected_idx]
     spec = SCENARIOS[sel_name]
-    is_multistage = spec["mode"] in ("sweep", "suite")
+    is_multistage = spec["mode"] in ("sweep", "suite", "find-max", "find-knee")
     eff_c = cfg.concurrency if (cfg.concurrency is not None and not is_multistage) else spec.get("concurrency", 32)
     eff_dur_s = parse_duration_seconds(cfg.duration) if cfg.duration else float(spec.get("duration_seconds", 90.0))
     warm_s = float(spec.get("warmup_seconds", 15.0))
@@ -398,7 +462,17 @@ def render_launcher_frame(
         push(f"  {_DIM}Mix:{_RESET} [{''.join(bar_segs)}]")
         push(f"  " + "  ".join(legend_parts))
 
-        if spec["mode"] == "sweep":
+        if spec["mode"] in ("find-max", "find-knee"):
+            lo_r = f"{float(spec.get('knee_start_rps', spec.get('rps', 1.0))):g}"
+            hi_r = f"{float(spec.get('knee_max_rps', 64.0)):g}"
+            slo_t = f"{float(spec.get('knee_target_slo_pct', 90.0)):g}"
+            max_st = int(spec.get("knee_max_steps", 7))
+            how_str = (
+                f"Adaptive max-goodput search {lo_r}→{hi_r} req/s (steps down if needed; target ≥{slo_t}% SLO, ≤{max_st} steps, cap {eff_c}) · "
+                f"each: {format_duration_short(warm_s)} warmup → {format_duration_short(eff_dur_s)} measure → "
+                f"{format_duration_short(drain_s)} drain"
+            )
+        elif spec["mode"] == "sweep":
             if spec.get("rps_stages"):
                 rps_lbl = ", ".join(f"{float(r):g}" for r in spec["rps_stages"])
                 cap_c = spec.get("concurrency", 96)
@@ -431,27 +505,32 @@ def render_launcher_frame(
     # 4. Current Run Settings + Single-Key Controls
     lbl_show = cfg.label or "(auto)"
     key_show = "set" if cfg.api_key else "none"
-    c_disp = "(stages)" if is_multistage else str(eff_c)
+    c_disp = "(auto-max)" if spec["mode"] in ("find-max", "find-knee") else ("(stages)" if is_multistage else str(eff_c))
     if narrow:
+        auth_flag = "*" if cfg.api_key else ""
         push(
             f" {_YELLOW}[U]{_RESET}URL  {_YELLOW}[C]{_RESET}C={c_disp}  "
             f"{_YELLOW}[D]{_RESET}Dur={format_duration_short(eff_dur_s)}  {_YELLOW}[P]{_RESET}CP={cp_lbl.split()[0]}"
         )
         push(
-            f" {_YELLOW}[L]{_RESET}Label:{lbl_show[:14]}  {_YELLOW}[A]{_RESET}Auth:{key_show}  "
-            f"{_YELLOW}[R]{_RESET}Probe  {_YELLOW}[V]{_RESET}Compare({len(recent_runs)})"
+            f" {_YELLOW}[L]{_RESET}Lbl:{lbl_show[:8]} {_YELLOW}[A]{_RESET}Auth{auth_flag} "
+            f"{_YELLOW}[R]{_RESET}Prb {_YELLOW}[V]{_RESET}Cmp({len(recent_runs)}) {_YELLOW}[G]{_RESET}Graphs"
         )
     else:
+        fixed_len = 63 + len(key_show) + len(str(len(recent_runs)))
+        lbl_max = max(6, w - fixed_len)
+        lbl_wide = lbl_show if len(lbl_show) <= lbl_max else lbl_show[: lbl_max - 1] + "…"
         push(
             f" {_YELLOW}[U]{_RESET} URL  {_YELLOW}[C]{_RESET} Concurrency={_WHITE}{c_disp}{_RESET}  "
             f"{_YELLOW}[D]{_RESET} Duration={_WHITE}{format_duration_short(eff_dur_s)}{_RESET}  "
             f"{_YELLOW}[P]{_RESET} Checkpoints={_WHITE}{cp_lbl}{_RESET}"
         )
         push(
-            f" {_YELLOW}[L]{_RESET} Label={_WHITE}{lbl_show}{_RESET}  "
+            f" {_YELLOW}[L]{_RESET} Label={_WHITE}{lbl_wide}{_RESET}  "
             f"{_YELLOW}[A]{_RESET} Auth={_WHITE}{key_show}{_RESET}  "
             f"{_YELLOW}[R]{_RESET} Re-probe  "
-            f"{_YELLOW}[V]{_RESET} Compare saved ({len(recent_runs)})"
+            f"{_YELLOW}[V]{_RESET} Compare({len(recent_runs)})  "
+            f"{_YELLOW}[G]{_RESET} Graphs"
         )
 
     # Equivalent CLI command (shell-quoted)
@@ -469,7 +548,8 @@ def render_launcher_frame(
     if cfg.label:
         cli_parts += ["--label", shlex.quote(cfg.label)]
     push(f" {_DIM}CLI:{_RESET} {_CYAN}{' '.join(cli_parts)}{_RESET}")
-    push(f" {_GREEN}{_BOLD}[Enter] Launch Benchmark{_RESET}    {_DIM}[Q] Quit{_RESET}")
+    notice_txt = f"  {_YELLOW}{status_notice}{_RESET}" if status_notice else ""
+    push(f" {_GREEN}{_BOLD}[Enter] Launch Benchmark{_RESET}    {_DIM}[Q] Quit{_RESET}{notice_txt}")
 
     return "\n".join(lines[:max_lines])
 
@@ -582,6 +662,7 @@ def run_interactive_launcher(
     last_probe_version = -1
     last_size: tuple[int, int] = (-1, -1)
     recent: list[Path] = []
+    status_notice = ""
 
     sys.stderr.write(f"{_ESC}[?1049h{_ESC}[?25l{_ESC}[2J")
     sys.stderr.flush()
@@ -611,6 +692,7 @@ def run_interactive_launcher(
                     recent_runs=recent,
                     width=cols,
                     height=rows,
+                    status_notice=status_notice,
                 )
                 sys.stderr.write(f"{_ESC}[H" + frame + f"{_ESC}[J")
                 sys.stderr.flush()
@@ -626,6 +708,10 @@ def run_interactive_launcher(
 
             if not key:
                 continue
+
+            if status_notice:
+                status_notice = ""
+                dirty = True
 
             w = max(44, min(124, int(cols)))
             narrow = w < 78
@@ -692,7 +778,7 @@ def run_interactive_launcher(
                     _save_last_url(cfg.base_url)
                     trigger_probe()
             elif k_low == "c":
-                if SCENARIOS[cfg.scenario]["mode"] in ("sweep", "suite"):
+                if SCENARIOS[cfg.scenario]["mode"] in ("sweep", "suite", "find-max", "find-knee"):
                     continue
                 cur_c = cfg.concurrency or SCENARIOS[cfg.scenario].get("concurrency", 32)
                 val = _prompt_line("Concurrency (Enter to cycle 4/8/16/32/64, or type number)", str(cur_c))
@@ -741,6 +827,26 @@ def run_interactive_launcher(
                     cfg.action = "compare"
                     cfg.compare_files = [str(recent[1]), str(recent[0])]
                     return cfg
+                status_notice = "Need 2+ saved runs to compare"
+                dirty = True
+            elif k_low == "g":
+                recent = list_recent_runs()
+                if not recent:
+                    status_notice = "No saved runs in ./tokbench-runs/"
+                    dirty = True
+                elif len(recent) == 1:
+                    cfg.action = "graphs"
+                    cfg.compare_files = [str(recent[0])]
+                    return cfg
+                else:
+                    picked, cancelled = _prompt_graphs_selection(recent)
+                    dirty = True
+                    if picked:
+                        cfg.action = "graphs"
+                        cfg.compare_files = picked
+                        return cfg
+                    if not cancelled:
+                        status_notice = f"Pick 1-{len(recent)} (e.g. 1 or 1,2)"
     finally:
         sys.stderr.write(f"{_ESC}[?25h{_ESC}[?1049l")
         sys.stderr.flush()

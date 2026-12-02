@@ -33,6 +33,7 @@ SLO_TTFT_MS_BY_CLASS: dict[str, float] = {
     "long_decode": 3000.0,
     "heavy_prefill": 10000.0,
     "structured_json": 3000.0,
+    "tool_calling": 3000.0,
     "vision": 6000.0,
     "doc_small": 3000.0,
     "doc_medium": 8000.0,
@@ -47,6 +48,7 @@ _SLO_CLASS_TAGS: dict[str, str] = {
     "heavy_prefill": "Docs",
     "long_decode": "Long",
     "structured_json": "JSON",
+    "tool_calling": "Tool",
     "vision": "Vis",
     "doc_small": "DocS",
     "doc_medium": "DocM",
@@ -324,10 +326,25 @@ def build_client_diagnostics(
         json_valid_n = int(sanity.get("json_valid_count") or 0)
         json_trunc_n = int(sanity.get("json_truncated_count") or 0)
         json_invalid_n = max(0, json_checked - json_valid_n)
-        if checked_n >= 5 and (clean_pct < 98.0 or (json_pct is not None and float(json_pct) < 95.0)):
+        tool_pct = sanity.get("tool_valid_pct")
+        tool_checked = int(sanity.get("tool_checked") or 0)
+        tool_valid_n = int(sanity.get("tool_valid_count") or 0)
+        tool_trunc_n = int(sanity.get("tool_truncated_count") or 0)
+        tool_leak_n = int(sanity.get("tool_leak_count") or 0)
+        tool_invalid_n = max(0, tool_checked - tool_valid_n)
+        tool_corrupt = tool_leak_n > 0 or (tool_pct is not None and float(tool_pct) < 95.0)
+        base_corrupt = checked_n >= 5 and (
+            clean_pct < 98.0 or (json_pct is not None and float(json_pct) < 95.0)
+        )
+        if base_corrupt or tool_corrupt:
             sev = (
                 "high"
-                if (clean_pct < 90.0 or (json_pct is not None and float(json_pct) < 85.0))
+                if (
+                    clean_pct < 90.0
+                    or (json_pct is not None and float(json_pct) < 85.0)
+                    or tool_leak_n > 0
+                    or (tool_pct is not None and float(tool_pct) < 85.0)
+                )
                 else "medium"
             )
             detail_parts: list[str] = []
@@ -342,14 +359,22 @@ def build_client_diagnostics(
                 detail_parts.append(f"{garb_n} garbled UTF-8")
             if json_invalid_n:
                 detail_parts.append(f"{json_invalid_n}/{json_checked} invalid JSON/schema")
+            if tool_invalid_n:
+                detail_parts.append(f"{tool_invalid_n}/{tool_checked} invalid tool call(s)")
+            if tool_leak_n:
+                detail_parts.append(f"{tool_leak_n} raw tool-tag leak(s)")
             breakdown = ", ".join(detail_parts) if detail_parts else "output anomalies detected"
-            json_note = f"; JSON valid {float(json_pct):.1f}%" if json_pct is not None else ""
+            extra_notes = ""
+            if json_pct is not None:
+                extra_notes += f"; JSON valid {float(json_pct):.1f}%"
+            if tool_pct is not None:
+                extra_notes += f"; Tool valid {float(tool_pct):.1f}%"
             findings.append({
                 "severity": sev,
                 "area": "output_corruption",
                 "message": (
                     f"Output sanity degraded: {clean_pct:.1f}% clean across {checked_n} completed responses"
-                    f"{json_note} ({breakdown}). Inspect sample issues or run with --canary."
+                    f"{extra_notes} ({breakdown}). Inspect sample issues or run with --canary."
                 ),
             })
         json_total = json_checked + json_trunc_n
@@ -359,6 +384,17 @@ def build_client_diagnostics(
                 "area": "json_truncated",
                 "message": (
                     f"{json_trunc_n}/{json_total} structured-JSON responses hit max_tokens before finishing "
+                    "(often thinking/reasoning preamble exhausting output budget — not output corruption). "
+                    "Raise --output-scale (e.g. 2.0) or disable thinking via --extra-body."
+                ),
+            })
+        tool_total = tool_checked + tool_trunc_n
+        if tool_trunc_n > 0 and (tool_checked == 0 or (tool_trunc_n / max(1, tool_total)) >= 0.15):
+            findings.append({
+                "severity": "info",
+                "area": "tool_truncated",
+                "message": (
+                    f"{tool_trunc_n}/{tool_total} tool-calling responses hit max_tokens before finishing "
                     "(often thinking/reasoning preamble exhausting output budget — not output corruption). "
                     "Raise --output-scale (e.g. 2.0) or disable thinking via --extra-body."
                 ),
@@ -781,6 +817,11 @@ def compute_workload_fingerprint(
     }
     if scenario.get("rps_stages") is not None:
         canonical["rps_stages"] = scenario.get("rps_stages")
+    if scenario.get("mode") in ("find-max", "find-knee"):
+        canonical["knee_start_rps"] = scenario.get("knee_start_rps", scenario.get("rps"))
+        canonical["knee_max_rps"] = scenario.get("knee_max_rps")
+        canonical["knee_target_slo_pct"] = scenario.get("knee_target_slo_pct")
+        canonical["knee_max_steps"] = scenario.get("knee_max_steps")
     if prompts_file_hash is not None:
         canonical["prompts_file_hash"] = prompts_file_hash
     if replay_timing:
@@ -820,6 +861,7 @@ def aggregate_stage(
     stopped_early: bool = False,
     planned_measure_seconds: float | None = None,
     expected_schemas: dict[str, dict[str, Any]] | None = None,
+    expected_tools: dict[str, list[dict[str, Any]]] | None = None,
 ) -> dict[str, Any]:
     """Compute unbiased steady-state metrics, per-class stats, stalls, and 1s time-series."""
     measure_s = max(0.001, window_end_perf - window_start_perf)
@@ -1180,7 +1222,18 @@ def aggregate_stage(
         "sample_errors": [r.error_message for r in errors[:5] if r.error_message],
         "half_window_drift": half_window_drift,
     }
-    sanity = summarize_sanity(completed_ok, expected_schemas)
+    sanity = summarize_sanity(completed_ok, expected_schemas, expected_tools=expected_tools)
+    reasoning_recs = [r for r in completed_ok if getattr(r, "has_reasoning", False)]
+    reasoning_summary: dict[str, Any] | None = None
+    if reasoning_recs:
+        ttfa_vals = [r.ttfa_ms for r in reasoning_recs if r.ttfa_ms is not None]
+        think_vals = [r.think_pct for r in reasoning_recs if r.think_pct is not None]
+        reasoning_summary = {
+            "reasoning_request_count": len(reasoning_recs),
+            "reasoning_request_pct": round(len(reasoning_recs) / max(1, len(completed_ok)) * 100.0, 1),
+            "ttfa_ms": summarize_dist(ttfa_vals),
+            "think_pct": summarize_dist(think_vals),
+        }
     client_diags = build_client_diagnostics(
         by_class=by_class,
         stalls=stalls_dict,
@@ -1225,6 +1278,7 @@ def aggregate_stage(
             "itl_histogram": itl_hist,
             "burst_gap_histogram": burst_gap_hist,
         },
+        "reasoning": reasoning_summary,
         "comparability": comparability_dict,
         "sanity": sanity,
         "client_diagnostics": client_diags,
@@ -1363,6 +1417,24 @@ class _LiveCheckpointTracker:
             self._emit_one(measure_s, time.perf_counter(), telemetry)
 
 
+class _ToolTrackingFactoryProxy:
+    """Thin proxy around a prompt factory to capture req.expected_tools on async paths."""
+
+    def __init__(self, inner: Any, expected_tools: dict[str, list[dict[str, Any]]]) -> None:
+        self._inner = inner
+        self._expected_tools = expected_tools
+
+    def next_request(self, lane_id: int, cls_spec: dict[str, Any]) -> GeneratedRequest:
+        req = self._inner.next_request(lane_id, cls_spec)
+        exp_tools = getattr(req, "expected_tools", None)
+        if exp_tools:
+            self._expected_tools[req.request_id] = exp_tools
+        return req
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+
 def _run_closed_loop_stage(
     client: OpenAISSEClient,
     model: str,
@@ -1432,6 +1504,7 @@ def _run_closed_loop_stage(
     )
 
     telemetry.start(window_start_perf)
+    expected_tools: dict[str, list[dict[str, Any]]] = {}
 
     if transport == "async":
         from .async_client import run_async_closed_loop_records
@@ -1455,7 +1528,7 @@ def _run_closed_loop_stage(
                 extra_body=client.extra_body,
                 model=model,
                 lane_classes=lane_classes,
-                factory=factory,
+                factory=_ToolTrackingFactoryProxy(factory, expected_tools),
                 telemetry=telemetry,
                 cp_tracker=cp_tracker,
                 concurrency=concurrency,
@@ -1510,9 +1583,13 @@ def _run_closed_loop_stage(
                 with factory_lock:
                     req = factory.next_request(lane_id, cls_spec)
                 exp_schema = getattr(req, "expected_schema", None)
-                if exp_schema is not None:
+                exp_tools = getattr(req, "expected_tools", None)
+                if exp_schema is not None or exp_tools:
                     with records_lock:
-                        expected_schemas[req.request_id] = exp_schema
+                        if exp_schema is not None:
+                            expected_schemas[req.request_id] = exp_schema
+                        if exp_tools:
+                            expected_tools[req.request_id] = exp_tools
 
                 is_in_win = (not is_cooldown) and (window_start_perf <= now_dispatch < window_end_perf)
                 with inflight_lock:
@@ -1663,6 +1740,7 @@ def _run_closed_loop_stage(
         stopped_early=stopped_early,
         planned_measure_seconds=duration_seconds if stopped_early else None,
         expected_schemas=expected_schemas,
+        expected_tools=expected_tools,
     )
 
 
@@ -1764,6 +1842,7 @@ def _run_open_loop_stage(
         checkpoint_cb=checkpoint_cb,
     )
     telemetry.start(window_start_perf)
+    expected_tools: dict[str, list[dict[str, Any]]] = {}
 
     if transport == "async":
         from .async_client import run_async_open_loop_records
@@ -1789,7 +1868,7 @@ def _run_open_loop_stage(
                 model=model,
                 schedule=schedule,
                 class_to_lanes=class_to_lanes,
-                factory=factory,
+                factory=_ToolTrackingFactoryProxy(factory, expected_tools),
                 telemetry=telemetry,
                 cp_tracker=cp_tracker,
                 max_inflight=max_inflight,
@@ -1955,9 +2034,13 @@ def _run_open_loop_stage(
                 with factory_lock:
                     req = factory.next_request(virt_lane, cls_spec)
                 exp_schema = getattr(req, "expected_schema", None)
-                if exp_schema is not None:
+                exp_tools = getattr(req, "expected_tools", None)
+                if exp_schema is not None or exp_tools:
                     with records_lock:
-                        expected_schemas[req.request_id] = exp_schema
+                        if exp_schema is not None:
+                            expected_schemas[req.request_id] = exp_schema
+                        if exp_tools:
+                            expected_tools[req.request_id] = exp_tools
                 futures.append(pool.submit(run_one, req, vis_slot, virt_lane, need_echo, target_t))
 
             while not stopped_early and time.perf_counter() < window_end_perf:
@@ -2021,7 +2104,11 @@ def _run_open_loop_stage(
         "queue_wait_ms": summarize_dist(q_waits),
     }
 
-    tel_summary = telemetry.summarize(window_seconds=actual_window_s, target_concurrency=max_inflight)
+    tel_summary = telemetry.summarize(
+        window_seconds=actual_window_s,
+        target_concurrency=max_inflight,
+        open_loop=True,
+    )
     stage = aggregate_stage(
         records,
         window_start_perf=effective_start_perf,
@@ -2035,6 +2122,7 @@ def _run_open_loop_stage(
         stopped_early=stopped_early,
         planned_measure_seconds=duration_seconds if stopped_early else None,
         expected_schemas=expected_schemas,
+        expected_tools=expected_tools,
     )
     stage["target_rps"] = effective_rps
     return stage
@@ -2076,6 +2164,24 @@ def _summarize_trial(artifact: dict[str, Any], *, trial_index: int | None = None
     return row
 
 
+def _knee_stage_passes(stage_res: dict[str, Any], target_slo: float) -> bool:
+    """Return True if an open-loop knee probe stage satisfies error, SLO, and cap gates."""
+    cmp_d = stage_res.get("comparability") or {}
+    if float(cmp_d.get("error_rate_pct") or 0.0) > 2.0:
+        return False
+    tp = stage_res.get("throughput") or {}
+    slo_pct = tp.get("slo_goodput_pct")
+    if slo_pct is None or float(slo_pct) < target_slo:
+        return False
+    ol = stage_res.get("open_loop") or {}
+    cap_blk = int(ol.get("cap_blocked_count") or 0)
+    ach_rps = ol.get("achieved_rps")
+    tgt_rps = ol.get("target_rps")
+    if cap_blk > 0 and ach_rps is not None and tgt_rps and float(ach_rps) < float(tgt_rps) * 0.85:
+        return False
+    return True
+
+
 def _run_benchmark_once(
     *,
     base_url: str,
@@ -2114,8 +2220,11 @@ def _run_benchmark_once(
     prompt_template: str | None = None,
     transport: str = "auto",
     run_canary: bool = False,
+    target_slo_pct: float | None = None,
+    knee_max_rps: float | None = None,
+    knee_max_steps: int | None = None,
 ) -> dict[str, Any]:
-    """Execute a single benchmark trial (closed-loop, open-loop, sweep, or suite)."""
+    """Execute a single benchmark trial (closed-loop, open-loop, sweep, find-max, or suite)."""
     if transport not in ("auto", "async", "threads"):
         raise ValueError(f"transport must be 'auto', 'async', or 'threads', got {transport!r}")
     if corpus_dir and prompts_file:
@@ -2124,6 +2233,8 @@ def _run_benchmark_once(
         raise ValueError("replay_timing=True requires prompts_file")
 
     mode = mode_override or scenario["mode"]
+    if mode == "find-knee":
+        mode = "find-max"
     warmup_s = scenario.get("warmup_seconds", 12.0) if warmup_override is None else warmup_override
     duration_s = scenario.get("duration_seconds", 75.0) if duration_override is None else duration_override
     drain_s = scenario.get("drain_seconds", 15.0) if drain_override is None else drain_override
@@ -2163,7 +2274,7 @@ def _run_benchmark_once(
         )
 
     if checkpoint_seconds is None:
-        resolved_cp_s = 60.0 if (mode not in ("sweep", "suite") and duration_s >= 90.0) else 0.0
+        resolved_cp_s = 60.0 if (mode not in ("sweep", "suite", "find-max") and duration_s >= 90.0) else 0.0
     else:
         resolved_cp_s = max(0.0, float(checkpoint_seconds))
 
@@ -2192,6 +2303,45 @@ def _run_benchmark_once(
         effective_scenario["concurrency"] = concurrency_override
     if rps_override is not None:
         effective_scenario["rps"] = rps_override
+
+    resolved_knee_start_rps: float | None = None
+    resolved_knee_max_rps: float | None = None
+    resolved_knee_target_slo: float | None = None
+    resolved_knee_max_steps: int | None = None
+    if mode == "find-max":
+        resolved_knee_start_rps = float(
+            rps_override
+            if rps_override is not None
+            else effective_scenario.get("knee_start_rps", effective_scenario.get("rps", 1.0))
+        )
+        resolved_knee_max_rps = float(
+            knee_max_rps
+            if knee_max_rps is not None
+            else effective_scenario.get("knee_max_rps", 64.0)
+        )
+        resolved_knee_target_slo = float(
+            target_slo_pct
+            if target_slo_pct is not None
+            else effective_scenario.get("knee_target_slo_pct", 90.0)
+        )
+        resolved_knee_max_steps = max(
+            2,
+            int(
+                knee_max_steps
+                if knee_max_steps is not None
+                else effective_scenario.get("knee_max_steps", 7)
+            ),
+        )
+        if resolved_knee_start_rps <= 0.0:
+            raise ValueError(f"find-max start RPS must be > 0, got {resolved_knee_start_rps!r}")
+        if resolved_knee_max_rps < resolved_knee_start_rps:
+            resolved_knee_max_rps = resolved_knee_start_rps
+        if not (0.0 < resolved_knee_target_slo <= 100.0):
+            raise ValueError(f"target_slo_pct must be in (0, 100], got {resolved_knee_target_slo!r}")
+        effective_scenario["knee_start_rps"] = resolved_knee_start_rps
+        effective_scenario["knee_max_rps"] = resolved_knee_max_rps
+        effective_scenario["knee_target_slo_pct"] = resolved_knee_target_slo
+        effective_scenario["knee_max_steps"] = resolved_knee_max_steps
 
     raw_rps_stages = (
         rps_stages_override
@@ -2249,8 +2399,9 @@ def _run_benchmark_once(
             stage_cs = effective_scenario.get("stages") or [1]
             init_c = int(stage_cs[0])
             eff_max_c = max((int(c) for c in stage_cs), default=init_c)
-    elif mode == "open-loop":
-        init_c = int(concurrency_override or effective_scenario.get("concurrency", 64))
+    elif mode in ("open-loop", "find-max"):
+        default_c = 96 if mode == "find-max" else 64
+        init_c = int(concurrency_override or effective_scenario.get("concurrency", default_c))
         eff_max_c = init_c
     else:
         init_c = int(concurrency_override or effective_scenario.get("concurrency", 32))
@@ -2282,12 +2433,15 @@ def _run_benchmark_once(
             model=resolved_model,
             concurrency=init_c,
             mode=mode,
+            endpoint=base_url,
             enable_render=True,
             stop_event=stop_event,
         )
         monitor.start()
 
     stages: list[dict[str, Any]] = []
+    knee_summary: dict[str, Any] | None = None
+    knee_primary_stage: dict[str, Any] | None = None
     pre_canary: list[dict[str, Any]] | None = None
     post_canary: list[dict[str, Any]] | None = None
     try:
@@ -2440,6 +2594,140 @@ def _run_benchmark_once(
             eff_stage_rps = float(res.get("target_rps", rps))
             res["stage_name"] = f"replay@{eff_stage_rps:.2f}rps" if replay_timing else f"open-loop@{rps:.2f}rps"
             stages.append(res)
+        elif mode == "find-max":
+            start_rps = float(resolved_knee_start_rps or 1.0)
+            min_rps = max(0.05, float(effective_scenario.get("knee_min_rps", 0.1)))
+            max_rps = float(resolved_knee_max_rps or 64.0)
+            target_slo = float(resolved_knee_target_slo or 90.0)
+            max_steps = int(resolved_knee_max_steps or 7)
+            max_c = int(concurrency_override or effective_scenario.get("concurrency", 96))
+
+            tested_rps: list[float] = []
+            last_pass_rps: float | None = None
+            last_pass_stage: dict[str, Any] | None = None
+            first_fail_rps: float | None = None
+
+            def _already_tested(val: float) -> bool:
+                return any(abs(val - prev) <= max(1e-6, prev * 0.01) for prev in tested_rps)
+
+            def _run_knee_probe(rps_val: float, step_idx: int) -> dict[str, Any]:
+                stage_label = f"{rps_val:g}rps"
+                stage_nonce = f"{resolved_nonce}-knee-{step_idx}-{stage_label}"
+                probe_res = _run_open_loop_stage(
+                    client,
+                    resolved_model,
+                    effective_scenario,
+                    max_inflight=max_c,
+                    rps=rps_val,
+                    warmup_seconds=warmup_s,
+                    duration_seconds=duration_s,
+                    drain_seconds=drain_s,
+                    seed=seed + step_idx * 1009,
+                    run_nonce=stage_nonce,
+                    prompt_scale=prompt_scale,
+                    output_scale=output_scale,
+                    echo_assistant=echo_assistant,
+                    progress_cb=None if use_tui else eff_progress_cb,
+                    monitor=monitor,
+                    stage_prefix=f"knee[{step_idx + 1}/{max_steps}:{stage_label}] ",
+                    checkpoint_seconds=resolved_cp_s,
+                    checkpoint_cb=None if use_tui else checkpoint_cb,
+                    stop_early=stop_event,
+                    transport=effective_transport,
+                    insecure_tls=insecure_tls,
+                    trace_entries=trace_entries,
+                )
+                probe_res["stage_name"] = stage_label
+                return probe_res
+
+            # Phase 1: Bidirectional exponential ramp (ramps UP if start passes,
+            # or steps DOWN toward min_rps on smaller/slower GPUs if start fails).
+            cur_rps = start_rps
+            while len(stages) < max_steps and not stop_event.is_set():
+                if _already_tested(cur_rps):
+                    break
+                if len(stages) > 0 and stop_event.wait(1.5):
+                    break
+                res = _run_knee_probe(cur_rps, len(stages))
+                tested_rps.append(cur_rps)
+                stages.append(res)
+                if _knee_stage_passes(res, target_slo):
+                    last_pass_rps = cur_rps
+                    last_pass_stage = res
+                    if first_fail_rps is not None:
+                        # Stepped down from a failing start and found passing lower bound!
+                        break
+                    if cur_rps >= max_rps - 1e-6:
+                        break
+                    cur_rps = round(min(max_rps, cur_rps * 2.0), 2)
+                else:
+                    first_fail_rps = cur_rps
+                    if last_pass_rps is not None:
+                        # Ramped up from a passing start and crossed the knee!
+                        break
+                    if cur_rps <= min_rps + 1e-6:
+                        break
+                    cur_rps = round(max(min_rps, cur_rps / 2.0), 2)
+
+            # Phase 2: Bisection refinement (up to 2 steps within max_steps)
+            bisect_steps = 0
+            while (
+                bisect_steps < 2
+                and len(stages) < max_steps
+                and not stop_event.is_set()
+                and last_pass_rps is not None
+                and first_fail_rps is not None
+                and (first_fail_rps - last_pass_rps) / max(0.01, last_pass_rps) >= 0.15
+            ):
+                mid = round((last_pass_rps + first_fail_rps) / 2.0, 2)
+                if _already_tested(mid):
+                    break
+                if stop_event.wait(1.5):
+                    break
+                res = _run_knee_probe(mid, len(stages))
+                tested_rps.append(mid)
+                stages.append(res)
+                bisect_steps += 1
+                if _knee_stage_passes(res, target_slo):
+                    last_pass_rps = mid
+                    last_pass_stage = res
+                else:
+                    first_fail_rps = mid
+
+            stages.sort(key=lambda s: float(s.get("target_rps", 0.0)))
+            if last_pass_stage is not None and last_pass_rps is not None:
+                kp_tp = last_pass_stage["throughput"]
+                kp_lat = last_pass_stage["latency"]
+                knee_summary = {
+                    "max_goodput_rps": round(float(last_pass_rps), 2),
+                    "max_goodput_tok_s": kp_tp.get("in_window_output_tok_s"),
+                    "user_p50_tok_s": (kp_tp.get("user_decode_tok_s") or {}).get("p50"),
+                    "ttft_p50_ms": (kp_lat.get("ttft_ms") or {}).get("p50"),
+                    "ttft_p99_ms": (kp_lat.get("ttft_ms") or {}).get("p99"),
+                    "slo_goodput_pct": kp_tp.get("slo_goodput_pct"),
+                    "target_slo_pct": round(target_slo, 1),
+                    "failed_at_rps": round(float(first_fail_rps), 2) if first_fail_rps is not None else None,
+                    "ceiling_hit": bool(first_fail_rps is None and last_pass_rps >= max_rps - 1e-6),
+                    "stages_tested": len(stages),
+                }
+                knee_primary_stage = last_pass_stage
+            else:
+                ref_stage = stages[0] if stages else None
+                kp_tp = (ref_stage.get("throughput") or {}) if ref_stage else {}
+                kp_lat = (ref_stage.get("latency") or {}) if ref_stage else {}
+                knee_summary = {
+                    "max_goodput_rps": None,
+                    "max_goodput_tok_s": None,
+                    "user_p50_tok_s": (kp_tp.get("user_decode_tok_s") or {}).get("p50"),
+                    "ttft_p50_ms": (kp_lat.get("ttft_ms") or {}).get("p50"),
+                    "ttft_p99_ms": (kp_lat.get("ttft_ms") or {}).get("p99"),
+                    "slo_goodput_pct": kp_tp.get("slo_goodput_pct"),
+                    "target_slo_pct": round(target_slo, 1),
+                    "failed_at_rps": round(float(first_fail_rps if first_fail_rps is not None else start_rps), 2),
+                    "ceiling_hit": False,
+                    "stages_tested": len(stages),
+                }
+                knee_primary_stage = ref_stage
         else:
             c = int(concurrency_override or effective_scenario.get("concurrency", 32))
             res = _run_closed_loop_stage(
@@ -2481,6 +2769,51 @@ def _run_benchmark_once(
     scorecard = build_suite_scorecard(stages) if mode == "suite" else None
     was_stopped_early = stop_event.is_set() or any(bool(s.get("stopped_early")) for s in stages)
 
+    primary_stage = (
+        knee_primary_stage
+        if (mode == "find-max" and knee_primary_stage is not None)
+        else stages[-1]
+    )
+    art_config: dict[str, Any] = {
+        "scenario_name": effective_scenario.get("name", "custom"),
+        "scenario_description": effective_scenario.get("description", ""),
+        "mode": mode,
+        "concurrency": effective_scenario.get("concurrency"),
+        "rps": effective_scenario.get("rps"),
+        "stages": effective_scenario.get("stages"),
+        "rps_stages": rps_list,
+        "warmup_seconds": warmup_s,
+        "duration_seconds": duration_s,
+        "drain_seconds": drain_s,
+        "checkpoint_seconds": resolved_cp_s,
+        "seed": seed,
+        "run_nonce_mode": nonce_mode,
+        "run_nonce": resolved_nonce,
+        "prompt_scale": prompt_scale,
+        "output_scale": output_scale,
+        "temperature": temperature,
+        "echo_assistant": echo_assistant,
+        "extra_body": extra_body or {},
+        "workload_fingerprint": workload_fp,
+        "slo_policy": slo_policy,
+        "classes": effective_scenario.get("classes"),
+        "transport": effective_transport,
+        "prompts_file": prompts_file,
+        "replay_timing": bool(replay_timing),
+        "corpus_dir": corpus_dir,
+        "prompt_template": prompt_template,
+        "canary_enabled": bool(run_canary),
+    }
+    if mode == "find-max" or target_slo_pct is not None:
+        art_config["target_slo_pct"] = round(
+            float(
+                resolved_knee_target_slo
+                if resolved_knee_target_slo is not None
+                else (target_slo_pct if target_slo_pct is not None else 90.0)
+            ),
+            1,
+        )
+
     art: dict[str, Any] = {
         "schema": SCHEMA_VERSION,
         "tool_version": __version__,
@@ -2500,40 +2833,13 @@ def _run_benchmark_once(
             "python_version": sys.version.split()[0],
             "pid": os.getpid(),
         },
-        "config": {
-            "scenario_name": effective_scenario.get("name", "custom"),
-            "scenario_description": effective_scenario.get("description", ""),
-            "mode": mode,
-            "concurrency": effective_scenario.get("concurrency"),
-            "rps": effective_scenario.get("rps"),
-            "stages": effective_scenario.get("stages"),
-            "rps_stages": rps_list,
-            "warmup_seconds": warmup_s,
-            "duration_seconds": duration_s,
-            "drain_seconds": drain_s,
-            "checkpoint_seconds": resolved_cp_s,
-            "seed": seed,
-            "run_nonce_mode": nonce_mode,
-            "run_nonce": resolved_nonce,
-            "prompt_scale": prompt_scale,
-            "output_scale": output_scale,
-            "temperature": temperature,
-            "echo_assistant": echo_assistant,
-            "extra_body": extra_body or {},
-            "workload_fingerprint": workload_fp,
-            "slo_policy": slo_policy,
-            "classes": effective_scenario.get("classes"),
-            "transport": effective_transport,
-            "prompts_file": prompts_file,
-            "replay_timing": bool(replay_timing),
-            "corpus_dir": corpus_dir,
-            "prompt_template": prompt_template,
-            "canary_enabled": bool(run_canary),
-        },
+        "config": art_config,
         "stages": stages,
         "suite_scorecard": scorecard,
-        "primary": stages[-1],
+        "primary": primary_stage,
     }
+    if knee_summary is not None:
+        art["knee_summary"] = knee_summary
     if run_canary and pre_canary is not None:
         if post_canary is not None:
             art["canary"] = evaluate_canary_pair(pre_canary, post_canary)
@@ -2585,8 +2891,11 @@ def run_benchmark(
     prompt_template: str | None = None,
     transport: str = "auto",
     run_canary: bool = False,
+    target_slo_pct: float | None = None,
+    knee_max_rps: float | None = None,
+    knee_max_steps: int | None = None,
 ) -> dict[str, Any]:
-    """Run a single-stage, sweep, open-loop, or full-diagnostic suite benchmark."""
+    """Run a single-stage, sweep, open-loop, find-knee, or full-diagnostic suite benchmark."""
     if repeats < 1:
         raise ValueError(f"repeats must be >= 1, got {repeats!r}")
 
@@ -2627,6 +2936,9 @@ def run_benchmark(
         "prompt_template": prompt_template,
         "transport": transport,
         "run_canary": run_canary,
+        "target_slo_pct": target_slo_pct,
+        "knee_max_rps": knee_max_rps,
+        "knee_max_steps": knee_max_steps,
     }
 
     if repeats == 1 and not discard_first:

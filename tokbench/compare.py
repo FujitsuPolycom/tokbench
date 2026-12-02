@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from . import SUPPORTED_SCHEMAS
-from .tui import ansi_truncate, ansi_visible_len, enable_windows_vt100
+from .tui import ansi_truncate, ansi_visible_len, enable_windows_vt100, format_endpoint_host
 
 # ANSI color palette
 _RESET = "\x1b[0m"
@@ -35,6 +35,7 @@ _CLASS_COLOR = {
     "heavy_prefill": _YELLOW,
     "long_decode": _BLUE,
     "structured_json": _GREEN,
+    "tool_calling": _GREEN,
     "vision": _CYAN,
     "doc_small": _BRIGHT_CYAN,
     "doc_medium": _YELLOW,
@@ -54,6 +55,7 @@ _SLO_CLASS_LABELS = {
     "long_decode": "Long",
     "heavy_prefill": "Docs",
     "structured_json": "JSON",
+    "tool_calling": "Tool",
     "vision": "Vis",
     "doc_small": "DocS",
     "doc_medium": "DocM",
@@ -66,6 +68,7 @@ _SLO_DEFAULT_TTFT_MS_BY_CLASS: dict[str, float] = {
     "long_decode": 3000.0,
     "heavy_prefill": 10000.0,
     "structured_json": 3000.0,
+    "tool_calling": 3000.0,
     "vision": 6000.0,
     "doc_small": 3000.0,
     "doc_medium": 8000.0,
@@ -515,6 +518,17 @@ def _sanity_json_valid_pct(sanity: dict[str, Any] | None) -> float | None:
     return int(sanity.get("json_valid_count") or 0) / j_chk * 100.0
 
 
+def _sanity_tool_valid_pct(sanity: dict[str, Any] | None) -> float | None:
+    if not isinstance(sanity, dict):
+        return None
+    t_chk = int(sanity.get("tool_checked") or 0)
+    if t_chk <= 0:
+        return None
+    if sanity.get("tool_valid_pct") is not None:
+        return float(sanity["tool_valid_pct"])
+    return int(sanity.get("tool_valid_count") or 0) / t_chk * 100.0
+
+
 def _format_canary_label(canary: dict[str, Any]) -> tuple[str, bool]:
     passed = bool(canary.get("passed"))
     total = int(canary.get("total_probes") or 0)
@@ -587,11 +601,15 @@ def format_single_summary(
         else f"{st['measure_seconds']}s"
     )
     partial_hdr_badge = f"  {st_c.wrap('[PARTIAL]', _BOLD, _YELLOW)}" if stopped_early else ""
-    meta_line_parts = [
+    ep_host = format_endpoint_host(meta.get("base_url"))
+    meta_line_parts: list[str] = []
+    if ep_host:
+        meta_line_parts.append(ep_host)
+    meta_line_parts.extend([
         f"Window {win_lbl} (wall {artifact['wall_elapsed_seconds']}s)",
         f"Seed {cfg['seed']}",
         f"fp {cfg['workload_fingerprint']}",
-    ]
+    ])
     if cfg.get("transport") == "async":
         meta_line_parts.append("transport async")
     prompts_base = _path_basename(cfg.get("prompts_file"))
@@ -619,10 +637,54 @@ def format_single_summary(
             axis_s = st_c.bold(f"{sc['axis']:<24}")
             lines.append(f"  {g_badge} {axis_s} {sc['note']}")
 
-    # Sweep / Suite Stages Table
+    # Goodput Knee Summary (when mode == "find-max" / "find-knee")
+    knee = artifact.get("knee_summary") if isinstance(artifact.get("knee_summary"), dict) and artifact.get("knee_summary") else None
+    if knee:
+        lines.append("")
+        lines.append(st_c.section("Goodput Knee Summary"))
+        k_rps = knee.get("max_goodput_rps")
+        k_tok = knee.get("max_goodput_tok_s")
+        k_usr = knee.get("user_p50_tok_s")
+        k_t99 = knee.get("ttft_p99_ms")
+        k_slo = knee.get("slo_goodput_pct")
+        k_tgt = float(knee.get("target_slo_pct") if knee.get("target_slo_pct") is not None else 90.0)
+        k_fail = knee.get("failed_at_rps")
+        k_ceil = bool(knee.get("ceiling_hit"))
+        k_n = int(knee.get("stages_tested") or len(artifact.get("stages") or []))
+        if k_rps is not None:
+            rps_s = st_c.wrap(f"{float(k_rps):.2f} req/s", _BOLD, _GREEN)
+            tok_s = f"{float(k_tok):,.1f} tok/s" if k_tok is not None else "-"
+            usr_s = f"{float(k_usr):.1f} tok/s" if k_usr is not None else "-"
+            t99_s = f"{float(k_t99):,.0f}ms" if k_t99 is not None else "-"
+            slo_s = st_c.grade_pct_high_good(k_slo, good=k_tgt, warn=max(0.0, k_tgt - 15.0))
+            lines.append(
+                f"  {st_c.dim('Max Sustainable Goodput:')} {rps_s} "
+                f"({st_c.bold(tok_s)} · User p50 {st_c.wrap(usr_s, _BRIGHT_CYAN)} · "
+                f"TTFT p99 {t99_s} · SLO {slo_s} >= {k_tgt:.0f}%)"
+            )
+        else:
+            slo_s = st_c.grade_pct_high_good(k_slo, good=k_tgt, warn=max(0.0, k_tgt - 15.0))
+            lines.append(
+                f"  {st_c.dim('Max Sustainable Goodput:')} {st_c.wrap('None', _BOLD, _RED)} "
+                f"(starting RPS missed target SLO >= {k_tgt:.0f}%; observed SLO {slo_s})"
+            )
+        if k_fail is not None:
+            lines.append(
+                f"  {st_c.dim('Boundary:')} Breached at {st_c.wrap(f'{float(k_fail):.2f} req/s', _YELLOW)} "
+                f"({k_n} stages tested)"
+            )
+        elif k_ceil and k_rps is not None:
+            lines.append(
+                f"  {st_c.dim('Boundary:')} Ceiling hit at {st_c.wrap(f'{float(k_rps):.2f} req/s', _GREEN)} "
+                f"({k_n} stages tested without SLO breach)"
+            )
+        else:
+            lines.append(f"  {st_c.dim('Boundary:')} {k_n} stages tested")
+
+    # Sweep / Suite / Knee Stages Table
     if len(artifact["stages"]) > 1:
         lines.append("")
-        st_title = "Diagnostic Stages" if scorecard else "Sweep Stages"
+        st_title = "Diagnostic Stages" if scorecard else ("Goodput Knee Search Stages" if knee else "Sweep Stages")
         lines.append(st_c.section(st_title))
         if narrow:
             for stage in artifact["stages"]:
@@ -718,6 +780,30 @@ def format_single_summary(
         f"{st_c.dim('p99')} {st_c.grade_ms(lat['ttft_ms']['p99'], warn=2500, bad=6000, width=9)}  "
         f"{st_c.dim('max')} {_fmt_num(lat['ttft_ms']['max'], suffix='ms'):>9}"
     )
+    reas = st.get("reasoning") if isinstance(st.get("reasoning"), dict) else None
+    if reas and int(reas.get("reasoning_request_count") or 0) > 0:
+        r_ttfa = reas.get("ttfa_ms") or {}
+        r_think = reas.get("think_pct") or {}
+        r_cnt = int(reas.get("reasoning_request_count") or 0)
+        r_tot = int(cmp_d.get("completed_ok") or r_cnt)
+        ans_cnt = int(r_ttfa.get("count") or 0)
+        t_p50_s = _fmt_num(r_think.get("p50"), suffix="%")
+        if ans_cnt <= 0:
+            lines.append(
+                f"  {st_c.dim('TTFA      ')} "
+                f"{st_c.wrap(f'n/a (0/{r_cnt} answered; hit max_tokens thinking)', _YELLOW)}  "
+                f"{st_c.dim('·')}  Think {st_c.wrap(t_p50_s, _BOLD, _MAGENTA)} "
+                f"{st_c.dim(f'(p50) across {r_cnt}/{r_tot} reqs')}"
+            )
+        else:
+            ans_note = f"  {st_c.dim(f'({ans_cnt}/{r_cnt} answered)')}" if ans_cnt < r_cnt else ""
+            lines.append(
+                f"  {st_c.dim('TTFA      ')} "
+                f"{st_c.dim('p50')} {st_c.grade_ms(r_ttfa.get('p50'), warn=2500, bad=8000, width=9)}  "
+                f"{st_c.dim('p99')} {st_c.grade_ms(r_ttfa.get('p99'), warn=5000, bad=15000, width=9)}{ans_note}  "
+                f"{st_c.dim('·')}  Think {st_c.wrap(t_p50_s, _BOLD, _MAGENTA)} "
+                f"{st_c.dim(f'(p50) across {r_cnt}/{r_tot} reqs')}"
+            )
     lines.append(
         f"  {st_c.dim(f'{step_label:<10}')} "
         f"{st_c.dim('p50')} {st_c.grade_ms(step_lat['p50'], warn=45, bad=90, width=9)}  "
@@ -784,6 +870,18 @@ def format_single_summary(
             san_line += f" · JSON {json_s}{trunc_s}"
         elif json_trunc > 0:
             san_line += f" · JSON {st_c.wrap(f'n/a ({json_trunc} trunc)', _YELLOW)}"
+        tool_pct = _sanity_tool_valid_pct(sanity)
+        tool_trunc = int(sanity.get("tool_truncated_count") or 0)
+        tool_leak = int(sanity.get("tool_leak_count") or 0)
+        if tool_pct is not None:
+            tool_s = st_c.grade_pct_high_good(tool_pct, good=99.0, warn=95.0)
+            t_trunc_s = st_c.dim(f" ({tool_trunc} trunc)") if tool_trunc else ""
+            san_line += f" · Tools {tool_s}{t_trunc_s}"
+        elif tool_trunc > 0:
+            san_line += f" · Tools {st_c.wrap(f'n/a ({tool_trunc} trunc)', _YELLOW)}"
+        if tool_leak > 0:
+            leak_word = "tag leak" if tool_leak == 1 else "tag leaks"
+            san_line += f" · {st_c.wrap(f'{tool_leak} {leak_word}', _BOLD, _RED)}"
         if canary is not None:
             can_lbl, can_ok = _format_canary_label(canary)
             can_s = st_c.wrap(can_lbl, _BOLD, _GREEN if can_ok else _RED)
@@ -1372,14 +1470,43 @@ def _format_share_card(
             )
         )
 
+    knee_card = artifact.get("knee_summary") if isinstance(artifact.get("knee_summary"), dict) and artifact.get("knee_summary") else None
+    if knee_card is not None:
+        kr = knee_card.get("max_goodput_rps")
+        kt = knee_card.get("max_goodput_tok_s")
+        ks = knee_card.get("slo_goodput_pct")
+        k_tgt = float(knee_card.get("target_slo_pct") if knee_card.get("target_slo_pct") is not None else 90.0)
+        if kr is not None:
+            kr_s = st_c.wrap(f"{float(kr):.2f} req/s", _BOLD, _GREEN)
+            kt_s = f" ({float(kt):,.1f} tok/s)" if kt is not None else ""
+            ks_s = st_c.grade_pct_high_good(ks, good=k_tgt, warn=max(0.0, k_tgt - 15.0))
+            out.append(_box_row(f"{st_c.dim('Knee    ')} {kr_s}{kt_s} {st_c.dim('· SLO')} {ks_s}"))
+        else:
+            kf = knee_card.get("failed_at_rps")
+            kf_s = f"breached at {float(kf):.2f} req/s" if kf is not None else "no passing stage"
+            out.append(_box_row(f"{st_c.dim('Knee    ')} {st_c.wrap('None', _BOLD, _RED)} {st_c.dim('(' + kf_s + ')')}"))
+
     sanity_card = st.get("sanity") if isinstance(st.get("sanity"), dict) else None
     canary_card = artifact.get("canary") if isinstance(artifact.get("canary"), dict) and artifact.get("canary") else None
     has_san_card = bool(sanity_card and int(sanity_card.get("checked_count") or 0) > 0)
     clean_card_pct = float(sanity_card.get("clean_pct", 100.0)) if has_san_card else 100.0
     json_card_pct = _sanity_json_valid_pct(sanity_card) if has_san_card else None
     json_card_trunc = int(sanity_card.get("json_truncated_count") or 0) if has_san_card else 0
+    tool_card_pct = _sanity_tool_valid_pct(sanity_card) if has_san_card else None
+    tool_card_trunc = int(sanity_card.get("tool_truncated_count") or 0) if has_san_card else 0
+    tool_card_leak = int(sanity_card.get("tool_leak_count") or 0) if has_san_card else 0
     if (
-        (has_san_card and (clean_card_pct < 100.0 or json_card_pct is not None or json_card_trunc > 0))
+        (
+            has_san_card
+            and (
+                clean_card_pct < 100.0
+                or json_card_pct is not None
+                or json_card_trunc > 0
+                or tool_card_pct is not None
+                or tool_card_trunc > 0
+                or tool_card_leak > 0
+            )
+        )
         or (canary_card is not None)
     ):
         int_parts: list[str] = []
@@ -1392,6 +1519,15 @@ def _format_share_card(
                 int_parts.append(f"{st_c.dim('JSON')} {j_s}{t_s}")
             elif json_card_trunc > 0:
                 int_parts.append(f"{st_c.dim('JSON')} {st_c.wrap(f'n/a ({json_card_trunc} trunc)', _YELLOW)}")
+            if tool_card_pct is not None:
+                tl_s = st_c.grade_pct_high_good(tool_card_pct, good=99.0, warn=95.0)
+                tt_s = st_c.dim(f" ({tool_card_trunc} trunc)") if tool_card_trunc else ""
+                int_parts.append(f"{st_c.dim('Tools')} {tl_s}{tt_s}")
+            elif tool_card_trunc > 0:
+                int_parts.append(f"{st_c.dim('Tools')} {st_c.wrap(f'n/a ({tool_card_trunc} trunc)', _YELLOW)}")
+            if tool_card_leak > 0:
+                leak_w = "tag leak" if tool_card_leak == 1 else "tag leaks"
+                int_parts.append(st_c.wrap(f"{tool_card_leak} {leak_w}", _BOLD, _RED))
         if canary_card is not None:
             can_lbl, can_ok = _format_canary_label(canary_card)
             can_styled = st_c.wrap(can_lbl, _BOLD, _GREEN if can_ok else _RED)
@@ -1482,6 +1618,30 @@ def format_comparison(
     add_metric("TTFT p50 (ms)", lambda p: p["latency"]["ttft_ms"]["p50"], lower_is_better=True)
     add_metric("TTFT p90 (ms)", lambda p: p["latency"]["ttft_ms"]["p90"], lower_is_better=True)
     add_metric("TTFT p99 (ms)", lambda p: p["latency"]["ttft_ms"]["p99"], lower_is_better=True)
+    has_reasoning = any(
+        isinstance(p.get("reasoning"), dict) and int(p["reasoning"].get("reasoning_request_count") or 0) > 0
+        for p in primaries
+    )
+    if has_reasoning:
+        add_metric(
+            "TTFA p50 (ms)",
+            lambda p: (
+                (p["reasoning"].get("ttfa_ms") or {}).get("p50")
+                if isinstance(p.get("reasoning"), dict) and int(p["reasoning"].get("reasoning_request_count") or 0) > 0
+                else None
+            ),
+            lower_is_better=True,
+        )
+        add_metric(
+            "Think% (p50)",
+            lambda p: (
+                (p["reasoning"].get("think_pct") or {}).get("p50")
+                if isinstance(p.get("reasoning"), dict) and int(p["reasoning"].get("reasoning_request_count") or 0) > 0
+                else None
+            ),
+            suffix="%",
+            neutral=True,
+        )
     add_metric("Step/Burst cadence p50 (ms)", lambda p: _step_lat(p, "p50"), lower_is_better=True, neutral=True)
     add_metric("Step/Burst cadence p99 (ms)", lambda p: _step_lat(p, "p99"), lower_is_better=True)
     add_metric("Stalls > 250ms (count)", lambda p: p["latency"]["stalls"]["gt_250ms"], digits=0, lower_is_better=True)
@@ -1516,6 +1676,18 @@ def format_comparison(
         add_metric(
             "JSON valid %",
             lambda p: _sanity_json_valid_pct(p.get("sanity")),
+            suffix="%",
+            lower_is_better=False,
+        )
+
+    has_tool_sanity = any(
+        isinstance(p.get("sanity"), dict) and int(p["sanity"].get("tool_checked") or 0) > 0
+        for p in primaries
+    )
+    if has_tool_sanity:
+        add_metric(
+            "Tool Valid %",
+            lambda p: _sanity_tool_valid_pct(p.get("sanity")),
             suffix="%",
             lower_is_better=False,
         )
@@ -1571,6 +1743,10 @@ def format_comparison(
             else:
                 stab_cells.append("-")
         rows.append(("Stability (1st→last, CV)", stab_cells, "-", "neutral"))
+
+    ep_hosts = [format_endpoint_host((a.get("meta") or {}).get("base_url")) for a in artifacts]
+    if any(ep_hosts):
+        rows.append(("Endpoint", [h or "-" for h in ep_hosts], "-", "neutral"))
 
     all_classes = sorted({c for p in primaries for c in p.get("by_class", {})})
     class_rows: list[tuple[str, list[str], str, str]] = []
@@ -1895,6 +2071,41 @@ def evaluate_regression(
             failures.append(
                 f"Sanity clean % regressed {s_sign}{san_diff:.1f}pp "
                 f"({b_clean:.1f}% -> {c_clean:.1f}%; limit -2.0pp, floor 95.0%)"
+            )
+
+    b_tool_leaks = int(b_san.get("tool_leak_count") or 0) if b_san else 0
+    c_tool_leaks = int(c_san.get("tool_leak_count") or 0) if c_san else 0
+    if c_tool_leaks > b_tool_leaks:
+        checks.append({
+            "metric": "Tool tag leaks",
+            "baseline": float(b_tool_leaks),
+            "candidate": float(c_tool_leaks),
+            "delta_pct": float(c_tool_leaks - b_tool_leaks),
+            "regressed": True,
+            "unit": "",
+        })
+        failures.append(
+            f"Tool tag leaks increased ({b_tool_leaks} -> {c_tool_leaks} raw tool-tag leak(s))"
+        )
+
+    b_tool_pct = _sanity_tool_valid_pct(b_san)
+    c_tool_pct = _sanity_tool_valid_pct(c_san)
+    if b_tool_pct is not None and c_tool_pct is not None:
+        t_diff = round(c_tool_pct - b_tool_pct, 2)
+        t_reg = ((b_tool_pct - c_tool_pct) > 2.0) or (b_tool_pct >= 98.0 and c_tool_pct < 95.0)
+        checks.append({
+            "metric": "Tool Valid %",
+            "baseline": b_tool_pct,
+            "candidate": c_tool_pct,
+            "delta_pct": t_diff,
+            "regressed": t_reg,
+            "unit": "%",
+        })
+        if t_reg:
+            t_sign = "+" if t_diff >= 0 else ""
+            failures.append(
+                f"Tool Valid % regressed {t_sign}{t_diff:.1f}pp "
+                f"({b_tool_pct:.1f}% -> {c_tool_pct:.1f}%; limit -2.0pp, floor 95.0%)"
             )
 
     b_can = baseline.get("canary") if isinstance(baseline.get("canary"), dict) and baseline.get("canary") else None

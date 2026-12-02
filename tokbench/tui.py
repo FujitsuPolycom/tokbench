@@ -19,6 +19,16 @@ import threading
 import time
 from dataclasses import dataclass
 from typing import Any
+from urllib.parse import urlsplit
+
+
+def format_endpoint_host(raw: str | None) -> str:
+    """Extract clean host:port from a base URL (e.g. 'http://192.168.0.158:8021/v1' -> '192.168.0.158:8021')."""
+    text = str(raw or "").strip()
+    if not text:
+        return ""
+    parsed = urlsplit(text if "://" in text else f"http://{text}")
+    return parsed.netloc or text
 
 from .telemetry import flare_kv_stats
 
@@ -46,6 +56,7 @@ _CLASS_TAG = {
     "heavy_prefill": ("Docs", _YELLOW),
     "long_decode": ("Long", _BLUE),
     "structured_json": ("JSON", _GREEN),
+    "tool_calling": ("Tool", _GREEN),
     "vision": ("Vis", _CYAN),
     "doc_small": ("DocS", _BRIGHT_CYAN),
     "doc_medium": ("DocM", _YELLOW),
@@ -157,6 +168,7 @@ class LiveMonitor:
         model: str,
         concurrency: int,
         mode: str,
+        endpoint: str = "",
         enable_render: bool = True,
         refresh_hz: float = 5.0,
         stop_event: threading.Event | None = None,
@@ -166,6 +178,7 @@ class LiveMonitor:
         self.model = model
         self.concurrency = max(1, concurrency)
         self.mode = mode
+        self.endpoint = format_endpoint_host(endpoint)
         self.enable_render = enable_render
         self.refresh_interval = 1.0 / max(1.0, refresh_hz)
         self.stop_event = stop_event
@@ -626,7 +639,8 @@ class LiveMonitor:
             if stopping_early:
                 push(f" {_BOLD}{_YELLOW}STOPPING — collecting partial summary...{_RESET}")
             else:
-                push(f" {_DIM}model:{_RESET} {self.model} {_DIM}(Q stop){_RESET}")
+                ep_short = f" {_DIM}@{_RESET} {self.endpoint}" if self.endpoint else ""
+                push(f" {_DIM}model:{_RESET} {self.model}{ep_short} {_DIM}(Q stop){_RESET}")
         else:
             push(
                 f"{_BOLD}{_WHITE} TOKBENCH {_RESET}"
@@ -634,14 +648,15 @@ class LiveMonitor:
                 f"{_DIM}│{_RESET} {_CYAN}{self.scenario_name}{_RESET} ({stage_lbl}) "
                 f"{_DIM}│{_RESET} {eng_color}{engine.upper()}{_RESET}"
             )
+            ep_part = f"  {_DIM}host:{_RESET} {self.endpoint}" if self.endpoint else ""
             if stopping_early:
                 push(
-                    f" {_DIM}model:{_RESET} {self.model}  "
+                    f" {_DIM}model:{_RESET} {self.model}{ep_part}  "
                     f"{_BOLD}{_YELLOW}STOPPING EARLY — collecting partial summary...{_RESET}"
                 )
             else:
                 push(
-                    f" {_DIM}model:{_RESET} {self.model}  {_DIM}mode:{_RESET} {self.mode}  "
+                    f" {_DIM}model:{_RESET} {self.model}{ep_part}  {_DIM}mode:{_RESET} {self.mode}  "
                     f"{_DIM}Q stop & summarize · Ctrl+C abort{_RESET}"
                 )
 
@@ -891,7 +906,7 @@ class LiveMonitor:
         type_pills: list[str] = []
         for tc_key in (
             "interactive", "agentic_multiturn", "heavy_prefill", "long_decode",
-            "structured_json", "vision", "doc_small", "doc_medium", "doc_large", "replay",
+            "structured_json", "tool_calling", "vision", "doc_small", "doc_medium", "doc_large", "replay",
         ):
             tot_tc = type_total.get(tc_key, 0)
             if tot_tc > 0:

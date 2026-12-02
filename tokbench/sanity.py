@@ -22,6 +22,19 @@ _WORD_REPEAT_RE = re.compile(r"(?i)(?:^|\s)([^\s]+)(?:\s+\1){11,}(?=\s|$)")
 _ALPHA_WORD_REPEAT_RE = re.compile(r"(?i)\b([a-z][a-z0-9_']*)\b(?:\s*[,;:]?\s+\1\b){11,}")
 # Optional markdown code fence wrapper around JSON output.
 _CODE_FENCE_RE = re.compile(r"^\s*```(?:[a-zA-Z0-9_-]+)?\s*\n?(.*?)\n?\s*```\s*$", re.DOTALL)
+# Raw leaked tool-calling markup in assistant_content that should have been parsed into tool_calls.
+_TOOL_TAG_LEAK_RE = re.compile(
+    r"(?i)(?:"
+    r"</?tool_call>"
+    r"|<\|tool_call\|>"
+    r"|<\|tool_calls_section_begin\|>"
+    r"|<｜tool▁calls▁begin｜>"
+    r"|<function_call>"
+    r"|\[TOOL_CALLS\]"
+    r"|<invoke\s+name="
+    r"|<\|python_tag\|>"
+    r")"
+)
 
 
 def _strip_code_fences(text: str) -> str:
@@ -181,13 +194,15 @@ def check_response_sanity(
     *,
     finish_reason: str | None = None,
     expected_schema: dict[str, Any] | None = None,
+    tool_calls: list[dict[str, Any]] | None = None,
+    expected_tools: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Run fast deterministic sanity checks on a single model response."""
     c_str = content or ""
     r_str = reasoning or ""
     issues: list[str] = []
 
-    if c_str.strip() == "" and r_str.strip() == "":
+    if c_str.strip() == "" and r_str.strip() == "" and not tool_calls:
         issues.append("empty")
 
     combined = c_str + r_str
@@ -229,20 +244,94 @@ def check_response_sanity(
                 json_valid = False
                 issues.append("schema_mismatch")
 
+    tool_valid: bool | None = None
+    tool_truncated = False
+    tool_leak = False
+    if expected_tools is not None:
+        allowed: dict[str, dict[str, Any]] = {}
+        for t in expected_tools:
+            if not isinstance(t, dict):
+                continue
+            fn_def = t.get("function")
+            if not isinstance(fn_def, dict):
+                continue
+            tname = str(fn_def.get("name") or "").strip()
+            if tname:
+                params = fn_def.get("parameters")
+                allowed[tname] = params if isinstance(params, dict) else {}
+
+        tool_leak = bool(_TOOL_TAG_LEAK_RE.search(c_str))
+        if tool_leak:
+            issues.append("tool_tag_leak")
+
+        is_len_trunc = str(finish_reason or "").lower() == "length"
+        if tool_calls:
+            any_invalid = False
+            any_trunc = False
+            for call in tool_calls:
+                fn = call.get("function") if isinstance(call, dict) else None
+                fname = str(fn.get("name") or "").strip() if isinstance(fn, dict) else ""
+                raw_args = fn.get("arguments") if isinstance(fn, dict) else ""
+                if fname not in allowed:
+                    any_invalid = True
+                    continue
+                if isinstance(raw_args, dict):
+                    parsed_args: Any = raw_args
+                else:
+                    raw_str = str(raw_args or "")
+                    try:
+                        parsed_args = json.loads(raw_str.strip())
+                    except (json.JSONDecodeError, TypeError):
+                        if is_len_trunc and raw_str.lstrip().startswith("{"):
+                            any_trunc = True
+                        else:
+                            any_invalid = True
+                        continue
+                if not isinstance(parsed_args, dict):
+                    any_invalid = True
+                    continue
+                schema = allowed[fname]
+                if schema and not _validate_json_schema(parsed_args, schema):
+                    any_invalid = True
+
+            if any_invalid:
+                tool_valid = False
+                issues.append("invalid_tool_call")
+            elif any_trunc:
+                tool_truncated = True
+                tool_valid = None
+            elif tool_leak:
+                tool_valid = False
+            else:
+                tool_valid = True
+        else:
+            if is_len_trunc and c_str.strip() == "" and r_str.strip() != "":
+                tool_truncated = True
+                tool_valid = None
+            else:
+                tool_valid = False
+                if not tool_leak:
+                    issues.append("missing_tool_call")
+
     return {
         "clean": len(issues) == 0,
         "issues": issues,
         "json_valid": json_valid,
         "json_truncated": json_truncated,
+        "tool_valid": tool_valid,
+        "tool_truncated": tool_truncated,
+        "tool_leak": tool_leak,
     }
 
 
 def summarize_sanity(
     records: list[RequestRecord],
     expected_schemas: dict[str, dict[str, Any]] | None = None,
+    expected_tools: dict[str, list[dict[str, Any]]] | None = None,
 ) -> dict[str, Any]:
     """Summarize output sanity across all completed ok requests in a stage."""
     schemas = expected_schemas or {}
+    tools_map = expected_tools or {}
     checked_count = 0
     clean_count = 0
     empty_count = 0
@@ -251,6 +340,10 @@ def summarize_sanity(
     json_checked = 0
     json_valid_count = 0
     json_truncated_count = 0
+    tool_checked = 0
+    tool_valid_count = 0
+    tool_truncated_count = 0
+    tool_leak_count = 0
     sample_issues: list[dict[str, Any]] = []
 
     for rec in records:
@@ -258,11 +351,14 @@ def summarize_sanity(
             continue
         checked_count += 1
         schema = schemas.get(rec.request_id)
+        rec_tool_calls = getattr(rec, "tool_calls", None)
         res = check_response_sanity(
             rec.assistant_content,
             rec.assistant_reasoning,
             finish_reason=rec.finish_reason,
             expected_schema=schema,
+            tool_calls=rec_tool_calls,
+            expected_tools=tools_map.get(rec.request_id),
         )
         if res["clean"]:
             clean_count += 1
@@ -276,6 +372,8 @@ def summarize_sanity(
                 garbled_count += 1
             if len(sample_issues) < 5:
                 raw_text = (rec.assistant_content or rec.assistant_reasoning or "").strip()
+                if not raw_text and rec_tool_calls:
+                    raw_text = json.dumps(rec_tool_calls)
                 excerpt = re.sub(r"\s+", " ", raw_text)[:160]
                 sample_issues.append({
                     "request_id": rec.request_id,
@@ -289,9 +387,18 @@ def summarize_sanity(
             json_checked += 1
             if res["json_valid"]:
                 json_valid_count += 1
+        if res.get("tool_leak"):
+            tool_leak_count += 1
+        if res.get("tool_truncated"):
+            tool_truncated_count += 1
+        elif res.get("tool_valid") is not None:
+            tool_checked += 1
+            if res["tool_valid"]:
+                tool_valid_count += 1
 
     clean_pct = round(clean_count / checked_count * 100.0, 1) if checked_count > 0 else 100.0
     json_valid_pct = round(json_valid_count / json_checked * 100.0, 1) if json_checked > 0 else None
+    tool_valid_pct = round(tool_valid_count / tool_checked * 100.0, 1) if tool_checked > 0 else None
 
     return {
         "checked_count": checked_count,
@@ -304,6 +411,11 @@ def summarize_sanity(
         "json_valid_count": json_valid_count,
         "json_valid_pct": json_valid_pct,
         "json_truncated_count": json_truncated_count,
+        "tool_checked": tool_checked,
+        "tool_valid_count": tool_valid_count,
+        "tool_valid_pct": tool_valid_pct,
+        "tool_truncated_count": tool_truncated_count,
+        "tool_leak_count": tool_leak_count,
         "sample_issues": sample_issues,
     }
 

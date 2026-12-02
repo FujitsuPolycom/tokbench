@@ -1752,6 +1752,783 @@ class TestTokbench(unittest.TestCase):
                 srv.shutdown()
                 srv.server_close()
 
+    def test_tb2_ttfa_thinking_metrics(self) -> None:
+        think_mode = [True]
+
+        class ThinkingHandler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, _fmt: str, *_args: Any) -> None:
+                return
+
+            def do_GET(self) -> None:
+                if self.path == "/v1/models":
+                    body = json.dumps({"object": "list", "data": [{"id": "mock-reasoner"}]}).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                self.send_response(404)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length", "0"))
+                _ = self.rfile.read(length)
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                try:
+                    time.sleep(0.015)
+                    if think_mode[0]:
+                        # 4 reasoning chunks (40 chars total) with ~25ms gaps -> TTFA > TTFT by ~90ms
+                        for i in range(4):
+                            c = {
+                                "id": "cmpl-r",
+                                "choices": [{"index": 0, "delta": {"reasoning_content": f"step{i:02d}...."}, "finish_reason": None}],
+                            }
+                            self.wfile.write(f"data: {json.dumps(c)}\n\n".encode("utf-8"))
+                            self.wfile.flush()
+                            time.sleep(0.025)
+                        # 2 answer chunks (20 chars total) -> think_pct = 40 / 60 = 66.7%
+                        for i in range(2):
+                            c = {
+                                "id": "cmpl-r",
+                                "choices": [{"index": 0, "delta": {"content": f"ans{i:02d}....."}, "finish_reason": None}],
+                            }
+                            self.wfile.write(f"data: {json.dumps(c)}\n\n".encode("utf-8"))
+                            self.wfile.flush()
+                            time.sleep(0.005)
+                        comp_toks = 6
+                    else:
+                        for i in range(4):
+                            c = {
+                                "id": "cmpl-p",
+                                "choices": [{"index": 0, "delta": {"content": f"plain{i:02d}.. "}, "finish_reason": None}],
+                            }
+                            self.wfile.write(f"data: {json.dumps(c)}\n\n".encode("utf-8"))
+                            self.wfile.flush()
+                            time.sleep(0.005)
+                        comp_toks = 4
+                    final = {
+                        "id": "cmpl-end",
+                        "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                        "usage": {"prompt_tokens": 64, "completion_tokens": comp_toks, "total_tokens": 64 + comp_toks},
+                    }
+                    self.wfile.write(f"data: {json.dumps(final)}\n\n".encode("utf-8"))
+                    self.wfile.write(b"data: [DONE]\n\n")
+                    self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    pass
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), ThinkingHandler)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        url = f"http://127.0.0.1:{srv.server_port}"
+        try:
+            # 1. Thinking model run
+            think_mode[0] = True
+            art_think = run_benchmark(
+                base_url=url,
+                scenario=load_scenario("mixed-c4"),
+                label="reasoner-model",
+                concurrency_override=2,
+                warmup_override=0.1,
+                duration_override=0.6,
+                drain_override=1.0,
+                prompt_scale=0.05,
+                output_scale=0.1,
+            )
+            reas = art_think["primary"].get("reasoning")
+            self.assertIsInstance(reas, dict)
+            self.assertGreater(reas["reasoning_request_count"], 0)
+            self.assertEqual(reas["reasoning_request_pct"], 100.0)
+            ttft_p50 = art_think["primary"]["latency"]["ttft_ms"]["p50"]
+            ttfa_p50 = reas["ttfa_ms"]["p50"]
+            self.assertIsNotNone(ttfa_p50)
+            self.assertGreater(ttfa_p50, ttft_p50 + 50.0)
+            think_p50 = reas["think_pct"]["p50"]
+            self.assertIsNotNone(think_p50)
+            self.assertAlmostEqual(think_p50, 66.7, delta=1.5)
+
+            txt_think = format_single_summary(art_think, color=False, width=100)
+            self.assertIn("TTFA", txt_think)
+            self.assertIn("Think", txt_think)
+            html_think = render_html_report([art_think])
+            self.assertIn("TTFA p50", html_think)
+            self.assertIn("Think Share", html_think)
+
+            # 2. Non-thinking model run
+            think_mode[0] = False
+            art_plain = run_benchmark(
+                base_url=url,
+                scenario=load_scenario("mixed-c4"),
+                label="plain-model",
+                concurrency_override=2,
+                warmup_override=0.1,
+                duration_override=0.5,
+                drain_override=1.0,
+                prompt_scale=0.05,
+                output_scale=0.1,
+            )
+            self.assertIsNone(art_plain["primary"].get("reasoning"))
+            txt_plain = format_single_summary(art_plain, color=False, width=100)
+            self.assertNotIn("TTFA", txt_plain)
+            self.assertNotIn("Think ", txt_plain)
+            html_plain = render_html_report([art_plain])
+            self.assertNotIn("TTFA p50", html_plain)
+            self.assertNotIn("Think Share", html_plain)
+
+            # 3. Comparison includes TTFA/Think% when at least one run has reasoning
+            cmp_txt = format_comparison([art_think, art_plain], color=False, width=100)
+            self.assertIn("TTFA p50 (ms)", cmp_txt)
+            self.assertIn("Think% (p50)", cmp_txt)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_tb2_tool_calling_validation_and_leaks(self) -> None:
+        from tokbench.compare import evaluate_regression
+
+        mode_box = ["valid"]  # "valid" | "leak" | "truncated"
+        seen_tool_choices: list[Any] = []
+        seen_lock = threading.Lock()
+
+        def _synth_valid_args(params_schema: dict[str, Any]) -> dict[str, Any]:
+            props = params_schema.get("properties") or {}
+            out: dict[str, Any] = {}
+            for k, spec in props.items():
+                t = spec.get("type") if isinstance(spec, dict) else "string"
+                if t == "integer":
+                    out[k] = 15
+                elif t == "number":
+                    out[k] = 1.5
+                elif t == "boolean":
+                    out[k] = True
+                elif t == "array":
+                    out[k] = ["item1"]
+                elif t == "object":
+                    out[k] = {"k": "v"}
+                else:
+                    enum_vals = spec.get("enum") if isinstance(spec, dict) else None
+                    out[k] = enum_vals[0] if isinstance(enum_vals, list) and enum_vals else f"val_{k}"
+            return out
+
+        class ToolHandler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, _fmt: str, *_args: Any) -> None:
+                return
+
+            def do_GET(self) -> None:
+                if self.path == "/v1/models":
+                    body = json.dumps({"object": "list", "data": [{"id": "mock-tool-model"}]}).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                self.send_response(404)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length", "0"))
+                req = json.loads(self.rfile.read(length).decode("utf-8"))
+                tools = req.get("tools")
+                if tools:
+                    with seen_lock:
+                        seen_tool_choices.append(req.get("tool_choice"))
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                try:
+                    chunks: list[dict[str, Any]] = []
+                    finish_r = "stop"
+                    if tools:
+                        m = mode_box[0]
+                        if m == "valid":
+                            fn_def = tools[0]["function"]
+                            fname = fn_def["name"]
+                            args_json = json.dumps(_synth_valid_args(fn_def.get("parameters") or {}))
+                            mid = max(1, len(args_json) // 2)
+                            chunks = [
+                                {
+                                    "id": "cmpl-tc",
+                                    "choices": [{
+                                        "index": 0,
+                                        "delta": {
+                                            "tool_calls": [{
+                                                "index": 0,
+                                                "id": "call_001",
+                                                "type": "function",
+                                                "function": {"name": fname, "arguments": ""},
+                                            }]
+                                        },
+                                        "finish_reason": None,
+                                    }],
+                                },
+                                {
+                                    "id": "cmpl-tc",
+                                    "choices": [{
+                                        "index": 0,
+                                        "delta": {
+                                            "tool_calls": [{
+                                                "index": 0,
+                                                "function": {"arguments": args_json[:mid]},
+                                            }]
+                                        },
+                                        "finish_reason": None,
+                                    }],
+                                },
+                                {
+                                    "id": "cmpl-tc",
+                                    "choices": [{
+                                        "index": 0,
+                                        "delta": {
+                                            "tool_calls": [{
+                                                "index": 0,
+                                                "function": {"arguments": args_json[mid:]},
+                                            }]
+                                        },
+                                        "finish_reason": None,
+                                    }],
+                                },
+                            ]
+                            finish_r = "tool_calls"
+                        elif m == "leak":
+                            chunks = [{
+                                "id": "cmpl-leak",
+                                "choices": [{
+                                    "index": 0,
+                                    "delta": {"content": '<tool_call>{"name":"query_metrics","arguments":{}}</tool_call>'},
+                                    "finish_reason": None,
+                                }],
+                            }]
+                            finish_r = "stop"
+                        else:
+                            chunks = [
+                                {
+                                    "id": "cmpl-trunc",
+                                    "choices": [{
+                                        "index": 0,
+                                        "delta": {"reasoning_content": "Analyzing the incident parameters step by step... "},
+                                        "finish_reason": None,
+                                    }],
+                                },
+                                {
+                                    "id": "cmpl-trunc",
+                                    "choices": [{
+                                        "index": 0,
+                                        "delta": {"reasoning_content": "Still verifying fields before emitting call."},
+                                        "finish_reason": None,
+                                    }],
+                                },
+                            ]
+                            finish_r = "length"
+                    else:
+                        chunks = [
+                            {"id": "cmpl-i", "choices": [{"index": 0, "delta": {"content": "Normal "}, "finish_reason": None}]},
+                            {"id": "cmpl-i", "choices": [{"index": 0, "delta": {"content": "interactive reply."}, "finish_reason": None}]},
+                        ]
+                        finish_r = "stop"
+
+                    for ch in chunks:
+                        self.wfile.write(f"data: {json.dumps(ch)}\n\n".encode("utf-8"))
+                        self.wfile.flush()
+                        time.sleep(0.005)
+                    final = {
+                        "id": "cmpl-end",
+                        "choices": [{"index": 0, "delta": {}, "finish_reason": finish_r}],
+                        "usage": {"prompt_tokens": 96, "completion_tokens": max(4, len(chunks) * 4), "total_tokens": 112},
+                    }
+                    self.wfile.write(f"data: {json.dumps(final)}\n\n".encode("utf-8"))
+                    self.wfile.write(b"data: [DONE]\n\n")
+                    self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    pass
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), ToolHandler)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        url = f"http://127.0.0.1:{srv.server_port}"
+        try:
+            # (a) 100% valid streamed delta.tool_calls (content == "", NOT empty!)
+            mode_box[0] = "valid"
+            art_valid = run_benchmark(
+                base_url=url,
+                scenario=load_scenario("tool-calling"),
+                label="tools-valid",
+                concurrency_override=6,
+                warmup_override=0.1,
+                duration_override=0.6,
+                drain_override=1.0,
+                prompt_scale=0.05,
+                output_scale=0.1,
+                transport="threads",
+            )
+            san_v = art_valid["primary"]["sanity"]
+            self.assertGreater(san_v["tool_checked"], 0)
+            self.assertEqual(san_v["tool_valid_pct"], 100.0)
+            self.assertEqual(san_v["empty_count"], 0)
+            self.assertEqual(san_v["tool_leak_count"], 0)
+            self.assertEqual(san_v["clean_pct"], 100.0)
+            self.assertIn("required", seen_tool_choices)
+            txt_v = format_single_summary(art_valid, color=False, width=100)
+            self.assertIn("Tools 100.0%", txt_v)
+            html_v = render_html_report([art_valid])
+            self.assertIn("Tool Calls Valid %", html_v)
+
+            # Also verify async transport tracks expected_tools identically
+            art_async = run_benchmark(
+                base_url=url,
+                scenario=load_scenario("tool-calling"),
+                label="tools-valid-async",
+                concurrency_override=6,
+                warmup_override=0.1,
+                duration_override=0.5,
+                drain_override=1.0,
+                prompt_scale=0.05,
+                output_scale=0.1,
+                transport="async",
+            )
+            self.assertGreater(art_async["primary"]["sanity"]["tool_checked"], 0)
+            self.assertEqual(art_async["primary"]["sanity"]["tool_valid_pct"], 100.0)
+
+            # (b) Raw <tool_call> tag leak -> output_corruption + regression gate failure
+            mode_box[0] = "leak"
+            art_leak = run_benchmark(
+                base_url=url,
+                scenario=load_scenario("tool-calling"),
+                label="tools-leak",
+                concurrency_override=6,
+                warmup_override=0.1,
+                duration_override=0.6,
+                drain_override=1.0,
+                prompt_scale=0.05,
+                output_scale=0.1,
+                transport="threads",
+            )
+            san_l = art_leak["primary"]["sanity"]
+            self.assertGreater(san_l["tool_leak_count"], 0)
+            diag_areas_l = {d["area"] for d in art_leak["primary"]["client_diagnostics"]}
+            self.assertIn("output_corruption", diag_areas_l)
+            txt_l = format_single_summary(art_leak, color=False, width=100)
+            self.assertIn("tag leak", txt_l)
+            reg = evaluate_regression(art_valid, art_leak, max_regression_pct=50.0)
+            self.assertFalse(reg["passed"])
+
+            # (c) Reasoning-only finish_reason="length" truncation -> tool_truncated INFO, NOT corruption
+            mode_box[0] = "truncated"
+            art_trunc = run_benchmark(
+                base_url=url,
+                scenario=load_scenario("tool-calling"),
+                label="tools-trunc",
+                concurrency_override=6,
+                warmup_override=0.1,
+                duration_override=0.6,
+                drain_override=1.0,
+                prompt_scale=0.05,
+                output_scale=0.1,
+                transport="threads",
+            )
+            san_t = art_trunc["primary"]["sanity"]
+            self.assertGreater(san_t["tool_truncated_count"], 0)
+            self.assertEqual(san_t["tool_leak_count"], 0)
+            diags_t = art_trunc["primary"]["client_diagnostics"]
+            diag_areas_t = {d["area"] for d in diags_t}
+            self.assertNotIn("output_corruption", diag_areas_t)
+            self.assertIn("tool_truncated", diag_areas_t)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_tb2_find_knee_goodput_search(self) -> None:
+        from tokbench.cli import main as cli_main
+
+        load_state: dict[str, Any] = {"stage_start": 0.0, "last_arrival": 0.0, "count": 0}
+        arr_lock = threading.Lock()
+
+        class KneeLoadHandler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, _fmt: str, *_args: Any) -> None:
+                return
+
+            def do_GET(self) -> None:
+                if self.path == "/v1/models":
+                    body = json.dumps({"object": "list", "data": [{"id": "mock-knee-model"}]}).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                self.send_response(404)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length", "0"))
+                _ = self.rfile.read(length)
+                now = time.perf_counter()
+                with arr_lock:
+                    if load_state["last_arrival"] == 0.0 or (now - load_state["last_arrival"]) > 1.0:
+                        load_state["stage_start"] = now
+                        load_state["count"] = 0
+                    load_state["last_arrival"] = now
+                    load_state["count"] += 1
+                    elapsed = max(1.6, now - load_state["stage_start"])
+                    est_rps = load_state["count"] / elapsed
+
+                # Below ~3.5 RPS: fast TTFT (15ms << 250ms SLO). Above ~3.5 RPS: overloaded TTFT (350ms > 250ms SLO).
+                ttft_s = 0.35 if est_rps > 3.5 else 0.015
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                try:
+                    time.sleep(ttft_s)
+                    for i in range(6):
+                        if i > 0:
+                            time.sleep(0.004)
+                        ch = {"id": "cmpl-k", "choices": [{"index": 0, "delta": {"content": f"k{i} "}, "finish_reason": None}]}
+                        self.wfile.write(f"data: {json.dumps(ch)}\n\n".encode("utf-8"))
+                        self.wfile.flush()
+                    final = {
+                        "id": "cmpl-k",
+                        "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                        "usage": {"prompt_tokens": 64, "completion_tokens": 6, "total_tokens": 70},
+                    }
+                    self.wfile.write(f"data: {json.dumps(final)}\n\n".encode("utf-8"))
+                    self.wfile.write(b"data: [DONE]\n\n")
+                    self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    pass
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), KneeLoadHandler)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        url = f"http://127.0.0.1:{srv.server_port}"
+        try:
+            # Verify backwards-compatible alias `find-knee` resolves to `find-max`
+            self.assertEqual(load_scenario("find-knee")["name"], "find-max")
+            scen = load_scenario("find-max")
+            for cspec in scen["classes"]:
+                cspec["slo_ttft_ms"] = 250.0
+            art = run_benchmark(
+                base_url=url,
+                scenario=scen,
+                label="knee-test",
+                concurrency_override=24,
+                rps_override=1.0,
+                knee_max_rps=16.0,
+                target_slo_pct=90.0,
+                knee_max_steps=6,
+                seed=7,
+                warmup_override=0.2,
+                duration_override=2.0,
+                drain_override=1.5,
+                prompt_scale=0.05,
+                output_scale=0.1,
+                transport="threads",
+            )
+            ks = art.get("knee_summary")
+            self.assertIsInstance(ks, dict)
+            self.assertIsNotNone(ks["max_goodput_rps"])
+            self.assertGreaterEqual(ks["max_goodput_rps"], 2.0)
+            self.assertLessEqual(ks["max_goodput_rps"], 4.0)
+            self.assertIsNotNone(ks["failed_at_rps"])
+            self.assertGreater(ks["failed_at_rps"], ks["max_goodput_rps"])
+            self.assertEqual(ks["stages_tested"], len(art["stages"]))
+            # Stages must be sorted ascending by target_rps
+            rps_order = [s["target_rps"] for s in art["stages"]]
+            self.assertEqual(rps_order, sorted(rps_order))
+            # Primary must point to the winning knee stage
+            self.assertAlmostEqual(art["primary"]["target_rps"], ks["max_goodput_rps"], delta=0.02)
+
+            txt = format_single_summary(art, color=False, width=100)
+            self.assertIn(f"127.0.0.1:{srv.server_port}", txt)
+            self.assertIn("Goodput Knee Summary", txt)
+            self.assertIn("Goodput Knee Search Stages", txt)
+            self.assertIn("Max Sustainable Goodput:", txt)
+            self.assertIn("Knee    ", txt)
+            html_out = render_html_report([art])
+            self.assertIn(f"Endpoint: 127.0.0.1:{srv.server_port}", html_out)
+            self.assertIn("Goodput Knee Summary", html_out)
+            self.assertIn("<svg", html_out)
+            mon = LiveMonitor(
+                title="DeepSeek",
+                scenario_name="find-max",
+                model="DeepSeek",
+                concurrency=16,
+                mode="find-max",
+                endpoint=f"http://192.168.0.158:8021/v1",
+                enable_render=False,
+            )
+            self.assertIn("192.168.0.158:8021", mon.render_frame(width=108, height=30))
+            self.assertIn("192.168.0.158:8021", mon.render_frame(width=64, height=24))
+
+            # Verify CLI `find-max` subcommand routes cleanly end-to-end
+            with tempfile.TemporaryDirectory() as td:
+                out_json = Path(td) / "find_max.json"
+                with arr_lock:
+                    load_state["stage_start"] = 0.0
+                    load_state["last_arrival"] = 0.0
+                    load_state["count"] = 0
+                rc = cli_main([
+                    "find-max", url,
+                    "--target-slo", "90",
+                    "--rps", "1.5",
+                    "--max-rps", "3.0",
+                    "--max-steps", "2",
+                    "--seed", "7",
+                    "-c", "16",
+                    "--warmup", "0.1",
+                    "-d", "1.5",
+                    "--drain", "1.0",
+                    "--prompt-scale", "0.05",
+                    "--output-scale", "0.1",
+                    "--transport", "threads",
+                    "-o", str(out_json),
+                    "--no-tui", "--no-color", "-q",
+                ])
+                self.assertEqual(rc, 0)
+                cli_art = json.loads(out_json.read_text(encoding="utf-8"))
+                self.assertEqual(cli_art["config"]["mode"], "find-max")
+                self.assertEqual(cli_art["config"]["scenario_name"], "find-max")
+                self.assertIn("knee_summary", cli_art)
+                self.assertTrue(cli_art["knee_summary"]["ceiling_hit"])
+
+            # Verify downward step-down when starting RPS already exceeds server capacity
+            with arr_lock:
+                load_state["stage_start"] = 0.0
+                load_state["last_arrival"] = 0.0
+                load_state["count"] = 0
+            art_down = run_benchmark(
+                base_url=url,
+                scenario=scen,
+                label="knee-step-down",
+                concurrency_override=24,
+                rps_override=8.0,
+                knee_max_rps=16.0,
+                target_slo_pct=90.0,
+                knee_max_steps=5,
+                seed=7,
+                warmup_override=0.2,
+                duration_override=1.8,
+                drain_override=1.5,
+                prompt_scale=0.05,
+                output_scale=0.1,
+                transport="threads",
+            )
+            ks_down = art_down["knee_summary"]
+            self.assertIsNotNone(ks_down["max_goodput_rps"])
+            self.assertLess(ks_down["max_goodput_rps"], 8.0)
+            self.assertGreaterEqual(ks_down["stages_tested"], 3)
+            self.assertIsNotNone(ks_down["failed_at_rps"])
+            self.assertGreater(ks_down["failed_at_rps"], ks_down["max_goodput_rps"])
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_tb2_pareto_svg_report(self) -> None:
+        def _make_stage(name: str, c: int, out_s: float, usr_p50: float, slo_pct: float) -> dict[str, Any]:
+            return {
+                "stage_name": name,
+                "concurrency": c,
+                "warmup_seconds": 5.0,
+                "measure_seconds": 30.0,
+                "throughput": {
+                    "in_window_output_tok_s": out_s,
+                    "in_window_prefill_tok_s": out_s * 3.0,
+                    "in_window_uncached_prefill_tok_s": out_s * 2.0,
+                    "completed_requests_per_min": c * 6.0,
+                    "user_decode_tok_s": {"p10": usr_p50 * 0.85, "p50": usr_p50, "mean": usr_p50},
+                    "slo_goodput_pct": slo_pct,
+                },
+                "latency": {
+                    "ttft_ms": {"p50": 180.0, "p90": 420.0, "p99": 780.0, "max": 1200.0},
+                    "median_tpot_ms": round(1000.0 / usr_p50, 2),
+                    "avg_tpot_ms": round(1000.0 / usr_p50, 2),
+                    "itl_ms": {"p50": 12.0, "p90": 24.0, "p99": 60.0, "max": 140.0, "count": 50},
+                    "burst_gap_ms": {"p50": 18.0, "p90": 32.0, "p99": 75.0, "max": 150.0, "count": 50},
+                    "stalls": {"gt_100ms": 2, "gt_250ms": 0, "gt_500ms": 0, "gt_1000ms": 0, "pct_decode_time_stalled_gt_250ms": 0.0},
+                    "itl_histogram": {"lt_20ms": 40, "20_50ms": 8, "50_100ms": 2, "100_250ms": 0, "250_500ms": 0, "500_1000ms": 0, "gt_1000ms": 0},
+                    "burst_gap_histogram": {"lt_20ms": 30, "20_50ms": 15, "50_100ms": 5, "100_250ms": 0, "250_500ms": 0, "500_1000ms": 0, "gt_1000ms": 0},
+                },
+                "comparability": {
+                    "dispatched_in_window": 40,
+                    "completed_ok": 40,
+                    "errors": 0,
+                    "cancelled_at_shutdown": 0,
+                    "error_rate_pct": 0.0,
+                    "avg_prompt_tokens": 1200.0,
+                    "avg_completion_tokens": 256.0,
+                    "reported_cache_hit_pct": 35.0,
+                    "early_eos_pct": 5.0,
+                },
+                "by_class": {
+                    "interactive": {
+                        "completed": 40,
+                        "ttft_ms": {"p50": 180.0, "p99": 780.0},
+                        "user_tok_s": {"p50": usr_p50},
+                        "itl_ms": {"p50": 12.0, "p99": 60.0},
+                        "burst_gap_ms": {"p50": 18.0, "p99": 75.0, "count": 50},
+                    }
+                },
+                "timeline": [
+                    {"t_s": 0, "output_tok_s": out_s * 0.95, "active_requests": float(c)},
+                    {"t_s": 1, "output_tok_s": out_s * 1.05, "active_requests": float(c)},
+                ],
+                "telemetry": {"engine_detected": "generic"},
+                "client_diagnostics": [],
+            }
+
+        stages_a = [
+            _make_stage("C=1", 1, 95.0, 95.0, 100.0),
+            _make_stage("C=4", 4, 340.0, 85.0, 98.0),
+            _make_stage("C=16", 16, 1120.0, 70.0, 94.0),
+            _make_stage("C=32", 32, 1480.0, 46.0, 72.0),
+        ]
+        stages_b = [
+            _make_stage("C=1", 1, 110.0, 110.0, 100.0),
+            _make_stage("C=4", 4, 410.0, 102.0, 99.0),
+            _make_stage("C=16", 16, 1380.0, 86.0, 96.0),
+            _make_stage("C=32", 32, 1850.0, 58.0, 91.0),
+        ]
+        art_a = {
+            "schema": "tokbench.v1",
+            "meta": {"label": "Baseline-A", "engine_detected": "vllm", "model": "mock-70b"},
+            "config": {"scenario_name": "sweep-quick", "mode": "sweep", "seed": 42, "workload_fingerprint": "fp_a"},
+            "stages": stages_a,
+            "primary": stages_a[-1],
+        }
+        art_b = {
+            "schema": "tokbench.v1",
+            "meta": {"label": 'Engine <B> & "Fast"', "engine_detected": "flare", "model": "mock-70b"},
+            "config": {"scenario_name": "sweep-quick", "mode": "sweep", "seed": 42, "workload_fingerprint": "fp_a"},
+            "stages": stages_b,
+            "primary": stages_b[-1],
+        }
+
+        html_single = render_html_report([art_a])
+        self.assertIn("<svg", html_single)
+        self.assertIn("Interactivity vs. Throughput Pareto Curve", html_single)
+        self.assertIn("Per-User Decode Speed (tok/s, Interactivity)", html_single)
+        self.assertIn("Total Output Throughput (tok/s)", html_single)
+        self.assertIn('stroke="#facc15"', html_single)
+
+        html_cmp = render_html_report([art_a, art_b])
+        self.assertIn("Interactivity vs. Throughput Pareto Curve", html_cmp)
+        self.assertIn('stroke="#facc15"', html_cmp)
+        self.assertIn("Engine &lt;B&gt; &amp; &quot;Fast&quot;", html_cmp)
+        self.assertNotIn('Engine <B> & "Fast"', html_cmp)
+        self.assertNotRegex(html_cmp, r"""(?:src|href)\s*=\s*["']https?://""")
+        self.assertNotIn("cdn.", html_cmp.lower())
+
+    def test_tb2_interactive_graphs_and_open_cli(self) -> None:
+        from tokbench.cli import _osc8_link, main as cli_main
+
+        def _make_art(label: str, host: str, out_s: float) -> dict[str, Any]:
+            st = {
+                "stage_name": "C=16",
+                "concurrency": 16,
+                "warmup_seconds": 5.0,
+                "measure_seconds": 20.0,
+                "throughput": {
+                    "in_window_output_tok_s": out_s,
+                    "in_window_prefill_tok_s": out_s * 5.0,
+                    "in_window_uncached_prefill_tok_s": out_s * 4.0,
+                    "completed_requests_per_min": 60.0,
+                    "user_decode_tok_s": {
+                        "count": 20, "min": 40.0, "p10": 48.0, "p50": 65.0, "p90": 80.0, "p95": 84.0, "p99": 88.0, "max": 92.0,
+                    },
+                    "slo_goodput_pct": 96.0,
+                },
+                "latency": {
+                    "ttft_ms": {"count": 20, "min": 60.0, "p10": 90.0, "p50": 160.0, "p90": 420.0, "p95": 540.0, "p99": 720.0, "max": 900.0},
+                    "tpot_ms": {"count": 20, "mean": 15.0, "p50": 15.0, "p90": 18.0, "p99": 21.0},
+                    "itl_ms": {"count": 200, "p10": 8.0, "p50": 14.0, "p90": 26.0, "p95": 35.0, "p99": 55.0, "max": 120.0},
+                    "burst_gap_ms": {"count": 150, "p10": 10.0, "p50": 16.0, "p90": 32.0, "p95": 45.0, "p99": 70.0, "max": 280.0},
+                    "stalls": {"gt_100ms": 6, "gt_250ms": 2, "gt_500ms": 0, "gt_1000ms": 0, "pct_decode_time_stalled_gt_250ms": 1.2},
+                    "itl_histogram": {"lt_20ms": 140, "20_50ms": 40, "50_100ms": 14, "100_250ms": 4, "250_500ms": 2, "500_1000ms": 0, "gt_1000ms": 0},
+                    "burst_gap_histogram": {"lt_20ms": 100, "20_50ms": 34, "50_100ms": 10, "100_250ms": 4, "250_500ms": 2, "500_1000ms": 0, "gt_1000ms": 0},
+                },
+                "comparability": {
+                    "completed_ok": 20, "errors": 0, "cancelled_at_shutdown": 0, "error_rate_pct": 0.0,
+                    "avg_prompt_tokens": 2048.0, "avg_completion_tokens": 256.0,
+                    "reported_cache_hit_pct": 22.5, "early_eos_pct": 10.0,
+                },
+                "reasoning": {
+                    "reasoning_request_count": 20,
+                    "reasoning_request_pct": 100.0,
+                    "ttfa_ms": {"count": 20, "min": 400.0, "p10": 600.0, "p50": 1200.0, "p90": 2200.0, "p95": 2600.0, "p99": 3100.0, "max": 3500.0},
+                    "think_pct": {"count": 20, "p50": 48.0, "mean": 47.5},
+                },
+                "by_class": {
+                    "interactive": {"completed": 20, "ttft_ms": {"p50": 160.0, "p99": 720.0}, "user_tok_s": {"p50": 65.0}, "burst_gap_ms": {"p50": 16.0, "p99": 70.0, "count": 150}},
+                },
+                "timeline": [
+                    {"t_s": 0, "output_tok_s": out_s * 0.9, "prefill_tok_s": 4200, "active_requests": 14.0, "ttft_p50_ms": 140.0, "stalls_gt_250ms": 0},
+                    {"t_s": 1, "output_tok_s": out_s * 1.1, "prefill_tok_s": 11500, "active_requests": 16.0, "ttft_p50_ms": 380.0, "stalls_gt_250ms": 2},
+                    {"t_s": 2, "output_tok_s": out_s * 1.0, "prefill_tok_s": 3100, "active_requests": 15.0, "ttft_p50_ms": 150.0, "stalls_gt_250ms": 0},
+                ],
+                "telemetry": {"engine_detected": "flare"},
+                "client_diagnostics": [],
+            }
+            return {
+                "schema": "tokbench-v1",
+                "tool_version": "0.3.0",
+                "wall_elapsed_seconds": 25.0,
+                "meta": {"label": label, "engine_detected": "flare", "model": "DeepSeek-V4.1-Flash", "base_url": f"http://{host}/v1"},
+                "config": {"scenario_name": "mixed-c16", "mode": "closed-loop", "seed": 42, "workload_fingerprint": "fp_graph_1"},
+                "stages": [st],
+                "primary": st,
+            }
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            p1 = td_path / "run_a.json"
+            p2 = td_path / "run_b.json"
+            p1.write_text(json.dumps(_make_art("Run-A", "192.168.0.158:8021", 900.0)), encoding="utf-8")
+            p2.write_text(json.dumps(_make_art("Run-B", "192.168.0.213:8002", 1600.0)), encoding="utf-8")
+
+            # 1. OSC-8 link toggles cleanly
+            link_on = _osc8_link(p1, "run_a.html", enabled=True)
+            self.assertIn("\x1b]8;;file://", link_on)
+            self.assertIn("run_a.html", link_on)
+            self.assertEqual(_osc8_link(p1, "run_a.html", enabled=False), "run_a.html")
+
+            # 2. `tokbench open <single.json> --no-browser -o <out.html>` produces interactive dashboard
+            out_single = td_path / "single_graphs.html"
+            rc1 = cli_main(["open", str(p1), "--no-browser", "-o", str(out_single)])
+            self.assertEqual(rc1, 0)
+            html_s = out_single.read_text(encoding="utf-8")
+            self.assertIn('id="tb-tip"', html_s)
+            self.assertIn("data-tip=", html_s)
+            self.assertIn("Copy Markdown", html_s)
+            self.assertIn("window.print()", html_s)
+            self.assertIn("Prefill", html_s)
+            self.assertIn("192.168.0.158:8021", html_s)
+            self.assertIn("TTFA", html_s)
+            self.assertNotRegex(html_s, r"""(?:src|href)\s*=\s*["']https?://""")
+
+            # 3. `tokbench open <a.json> <b.json> --no-browser -o <cmp.html>` builds comparison + Pareto SVG
+            out_cmp = td_path / "cmp_graphs.html"
+            rc2 = cli_main(["open", str(p1), str(p2), "--no-browser", "-o", str(out_cmp)])
+            self.assertEqual(rc2, 0)
+            html_c = out_cmp.read_text(encoding="utf-8")
+            self.assertIn("Interactivity vs. Throughput Pareto Curve", html_c)
+            self.assertIn("Run-A", html_c)
+            self.assertIn("Run-B", html_c)
+            self.assertNotRegex(html_c, r"""(?:src|href)\s*=\s*["']https?://""")
+
 
 if __name__ == "__main__":
     unittest.main()

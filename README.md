@@ -2,7 +2,7 @@
 
 Zero-dependency mixed-load benchmark, trace replayer, and live TUI monitor for OpenAI-compatible LLM servers (`vLLM`, `SGLang`, `llama.cpp`, `TensorRT-LLM`, `Flare`, `Ollama`, etc.). Requires Python 3.10+ (stdlib only).
 
-Includes real prompt-trace replay, multimodal vision + strict JSON Schema workloads, a high-concurrency `asyncio` HTTP/1.1 keep-alive transport (`C=128+`), live output sanity & pre/post canary integrity checks, 5-minute soak stability grading, and side-by-side regression gating.
+Includes real prompt-trace replay, multimodal vision + strict JSON Schema + streaming tool-calling validation, reasoning `TTFA` / `Think%` tracking, adaptive `find-max` goodput search, zero-CDN HTML Interactivity-vs-Throughput Pareto curves, a high-concurrency `asyncio` HTTP/1.1 keep-alive transport (`C=128+`), live output sanity & pre/post canary integrity checks, 5-minute soak stability grading, and side-by-side regression gating.
 
 ## Usage
 
@@ -13,12 +13,16 @@ python3 tokbench.pyz
 # Auto-sized mixed-load run (probes server max_concurrency, fallback mixed-c32)
 python3 tokbench.pyz http://127.0.0.1:8000
 
+# Adaptively find max sustainable goodput under SLO (exponential ramp + bisection)
+python3 tokbench.pyz find-max host:8000 --target-slo 90 --max-rps 64
+
 # 5-minute all-in-one proving ground with 1m stability checkpoints
 python3 tokbench.pyz host:8000 --scenario soak-5m --canary --label "endpoint-A"
 
-# Multimodal vision, strict JSON schema grammar, or high-concurrency asyncio stress
+# Multimodal vision, strict JSON schema grammar, streaming tool calling, or high-concurrency asyncio stress
 python3 tokbench.pyz host:8000 --scenario vision-mixed
 python3 tokbench.pyz host:8000 --scenario structured-json
+python3 tokbench.pyz host:8000 --scenario tool-calling
 python3 tokbench.pyz host:8000 --scenario high-c128 --transport async
 
 # Replay real OpenAI / ShareGPT / prompt JSONL traces (with optional original arrival timing)
@@ -31,13 +35,15 @@ python3 tokbench.pyz host:8000 --corpus-dir ./reports --template "analyze and gi
 # Warm-state A/B with baseline regression gate
 python3 tokbench.pyz host:8000 --scenario agentic-coding --discard-first --repeats 2 --baseline tokbench-runs/main.json --fail-on-regression 5%
 
-# List all 22 built-in scenarios / compare / inspect
+# List all 24 built-in scenarios / compare (with HTML Pareto curve) / inspect / open graphs
 python3 tokbench.pyz scenarios
 python3 tokbench.pyz compare tokbench-runs/a.json tokbench-runs/b.json --html diff.html --fail-on-regression 5%
 python3 tokbench.pyz inspect tokbench-runs/a.json
+python3 tokbench.pyz open                   # Open latest run's interactive HTML graphs in browser (or pass --open on run/compare/inspect)
+python3 tokbench.pyz open --latest 2        # Side-by-side comparison graphs of the 2 newest runs
 ```
 
-Common flags: `--menu`, `-c N`, `-d 90s|5m`, `--repeats N`, `--discard-first`, `--prompts FILE`, `--replay-timing`, `--corpus-dir DIR`, `--template STR`, `--transport auto|async|threads`, `--canary`, `--checkpoint 1m`, `--mode open-loop --rps 5.0`, `--rps-stages 2,4,6,8`, `--hardware TEXT`, `--notes TEXT`, `--extra-body '{...}'`, `--no-tui`, `--no-save`.
+Common flags: `--menu`, `-c N`, `-d 90s|5m`, `--repeats N`, `--discard-first`, `--prompts FILE`, `--replay-timing`, `--corpus-dir DIR`, `--template STR`, `--transport auto|async|threads`, `--canary`, `--checkpoint 1m`, `--mode open-loop --rps 5.0`, `--rps-stages 2,4,6,8`, `--mode find-max --target-slo 90 --max-rps 64 --max-steps 7`, `--hardware TEXT`, `--notes TEXT`, `--extra-body '{...}'`, `--open`, `--no-tui`, `--no-save`.
 
 ## Build & Test
 

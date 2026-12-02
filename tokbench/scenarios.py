@@ -859,6 +859,67 @@ SCENARIOS: dict[str, dict[str, Any]] = {
         "temperature": 0.0,
         "classes": _mixed_classes(40, 48, 12, 28),
     },
+    "tool-calling": {
+        "name": "tool-calling",
+        "description": (
+            "C=24 tool-calling & parser-integrity workload (16 OpenAI function-calling lanes + "
+            "8 interactive canary lanes) to expose streaming delta.tool_calls parser bugs, "
+            "argument JSON corruption, and raw tool-tag leaks."
+        ),
+        "mode": "closed-loop",
+        "concurrency": 24,
+        "warmup_seconds": 12.0,
+        "duration_seconds": 75.0,
+        "drain_seconds": 20.0,
+        "stagger_seconds": 3.0,
+        "temperature": 0.0,
+        "classes": [
+            {
+                "name": "tool_calling",
+                "weight": 16,
+                "kind": "tool_calling",
+                "tool_choice": "required",
+                "prompt_tokens": [800, 3200],
+                "output_tokens": [512, 1024],
+                "think_time_ms": [50, 200],
+                "slo_ttft_ms": 3000.0,
+            },
+            {
+                "name": "interactive",
+                "weight": 8,
+                "kind": "cold",
+                "prompt_tokens": [400, 1200],
+                "output_tokens": [128, 256],
+                "think_time_ms": [50, 250],
+            },
+        ],
+    },
+    "find-max": {
+        "name": "find-max",
+        "description": (
+            "Adaptive max-goodput finder: ramps open-loop RPS up (or steps down on smaller/slower GPUs) "
+            "to bracket target SLO (default 90%), then bisects to pinpoint max sustainable goodput."
+        ),
+        "mode": "find-max",
+        "concurrency": 96,
+        "rps": 1.0,
+        "knee_start_rps": 1.0,
+        "knee_min_rps": 0.1,
+        "knee_max_rps": 64.0,
+        "knee_target_slo_pct": 90.0,
+        "knee_max_steps": 7,
+        "warmup_seconds": 6.0,
+        "duration_seconds": 20.0,
+        "drain_seconds": 20.0,
+        "stagger_seconds": 0.0,
+        "temperature": 0.0,
+        "classes": _mixed_classes(10, 12, 4, 6),
+    },
+}
+
+
+SCENARIO_ALIASES: dict[str, str] = {
+    "find-knee": "find-max",
 }
 
 
@@ -867,14 +928,16 @@ VALID_CLASS_KINDS: tuple[str, ...] = (
     "agentic_multiturn",
     "vision",
     "structured_json",
+    "tool_calling",
     "replay",
 )
 
 
 def load_scenario(name_or_path: str) -> dict[str, Any]:
     """Load a built-in scenario by name or a custom scenario JSON file."""
-    if name_or_path in SCENARIOS:
-        return copy.deepcopy(SCENARIOS[name_or_path])
+    resolved = SCENARIO_ALIASES.get(name_or_path, name_or_path)
+    if resolved in SCENARIOS:
+        return copy.deepcopy(SCENARIOS[resolved])
     path = Path(name_or_path)
     if path.is_file():
         data = json.loads(path.read_text(encoding="utf-8"))
@@ -927,8 +990,8 @@ def validate_scenario(spec: dict[str, Any]) -> None:
     if not isinstance(spec, dict):
         raise ValueError("Scenario must be a JSON object")
     mode = spec.get("mode")
-    if mode not in ("closed-loop", "open-loop", "sweep", "suite"):
-        raise ValueError("Scenario 'mode' must be 'closed-loop', 'open-loop', 'sweep', or 'suite'")
+    if mode not in ("closed-loop", "open-loop", "sweep", "suite", "find-max", "find-knee"):
+        raise ValueError("Scenario 'mode' must be 'closed-loop', 'open-loop', 'sweep', 'suite', or 'find-max'")
     if mode == "suite":
         sstages = spec.get("suite_stages")
         if not isinstance(sstages, list) or not sstages:
@@ -951,10 +1014,23 @@ def validate_scenario(spec: dict[str, Any]) -> None:
                 raise ValueError("Open-loop sweep scenario 'concurrency' must be > 0")
         elif not isinstance(stages, list) or not stages or any(int(c) <= 0 for c in stages):
             raise ValueError("Sweep scenario must define non-empty positive integer 'stages' or positive 'rps_stages'")
-    if mode in ("closed-loop", "open-loop") and int(spec.get("concurrency", 0)) <= 0:
+    if mode in ("closed-loop", "open-loop", "find-max", "find-knee") and int(spec.get("concurrency", 0)) <= 0:
         raise ValueError("Scenario 'concurrency' must be > 0")
     if mode == "open-loop" and float(spec.get("rps", 0)) <= 0:
         raise ValueError("Open-loop scenario 'rps' must be > 0")
+    if mode in ("find-max", "find-knee"):
+        start_rps = float(spec.get("knee_start_rps", spec.get("rps", 1.0)))
+        max_rps = float(spec.get("knee_max_rps", 64.0))
+        target_slo = float(spec.get("knee_target_slo_pct", 90.0))
+        max_steps = int(spec.get("knee_max_steps", 7))
+        if start_rps <= 0:
+            raise ValueError("find-max scenario 'knee_start_rps'/'rps' must be > 0")
+        if max_rps < start_rps:
+            raise ValueError("find-max scenario 'knee_max_rps' must be >= 'knee_start_rps'")
+        if not (0.0 < target_slo <= 100.0):
+            raise ValueError("find-max scenario 'knee_target_slo_pct' must be in (0, 100]")
+        if max_steps <= 0:
+            raise ValueError("find-max scenario 'knee_max_steps' must be > 0")
 
 
 def list_scenarios_summary() -> str:
@@ -966,6 +1042,12 @@ def list_scenarios_summary() -> str:
             n_st = len(spec["suite_stages"])
             shape = f"{n_st}-stage diagnostic gauntlet (~{spec['duration_seconds']:.0f}s/stage)"
             classes = " → ".join(f"{s['name']}(C={s['concurrency']})" for s in spec["suite_stages"])
+        elif mode in ("find-max", "find-knee"):
+            lo_r = f"{float(spec.get('knee_start_rps', spec.get('rps', 1.0))):g}"
+            hi_r = f"{float(spec.get('knee_max_rps', 64.0)):g}"
+            slo_t = f"{float(spec.get('knee_target_slo_pct', 90.0)):g}"
+            shape = f"find-max {lo_r}-{hi_r}rps, target>={slo_t}% SLO, cap={spec['concurrency']}, {spec['duration_seconds']:.0f}s/step"
+            classes = ", ".join(f"{c['name']}(w={c['weight']})" for c in spec["classes"])
         elif mode == "sweep":
             if spec.get("rps_stages"):
                 cap = spec.get("concurrency", 96)

@@ -289,7 +289,13 @@ class TelemetrySidecar:
         if self._thread is not None:
             self._thread.join(timeout=3.0)
 
-    def summarize(self, *, window_seconds: float, target_concurrency: int) -> dict[str, Any]:
+    def summarize(
+        self,
+        *,
+        window_seconds: float,
+        target_concurrency: int,
+        open_loop: bool = False,
+    ) -> dict[str, Any]:
         with self._lock:
             samples = list(self.samples)
 
@@ -459,7 +465,11 @@ class TelemetrySidecar:
             "graph_launches": graph_launches,
         }
         result["summary"] = summary
-        result["diagnostics"] = build_flare_diagnostics(summary, target_concurrency=target_concurrency)
+        result["diagnostics"] = build_flare_diagnostics(
+            summary,
+            target_concurrency=target_concurrency,
+            open_loop=open_loop,
+        )
         return result
 
 
@@ -490,7 +500,12 @@ def _diff_prom_by_label(
     return out
 
 
-def build_flare_diagnostics(summary: dict[str, Any], *, target_concurrency: int) -> list[dict[str, str]]:
+def build_flare_diagnostics(
+    summary: dict[str, Any],
+    *,
+    target_concurrency: int,
+    open_loop: bool = False,
+) -> list[dict[str, str]]:
     """Generate actionable plain-English bottleneck findings from Flare telemetry."""
     findings: list[dict[str, str]] = []
     avg_active = summary.get("avg_active_slots", 0.0)
@@ -502,7 +517,18 @@ def build_flare_diagnostics(summary: dict[str, Any], *, target_concurrency: int)
     acc = summary.get("draft_acceptance_rate")
     learned = summary.get("learned_drafter", False)
 
-    if target_concurrency >= 4 and avg_active < target_concurrency * 0.75 and avg_pending >= 1.0:
+    if open_loop and avg_pending >= 1.0:
+        findings.append({
+            "severity": "high",
+            "area": "admission_cap",
+            "message": (
+                f"Helios queued pending requests under open-loop load "
+                f"(active avg {avg_active:.1f}, max {summary.get('max_active_slots', 0)}; "
+                f"pending avg {avg_pending:.1f}, max {summary.get('max_pending_queue', 0)}). "
+                "Arrivals exceeded server KV pool or prepared max batch capacity."
+            ),
+        })
+    elif not open_loop and target_concurrency >= 4 and avg_active < target_concurrency * 0.75 and avg_pending >= 1.0:
         findings.append({
             "severity": "high",
             "area": "admission_cap",

@@ -36,6 +36,65 @@ def _append_capped_text(parts: list[str], current_len: int, text: str, limit: in
     return current_len + len(chunk)
 
 
+def _accumulate_tool_calls(
+    tool_calls_acc: dict[int, dict[str, Any]],
+    tool_calls_delta: list[Any],
+) -> tuple[bool, int]:
+    """Merge OpenAI streaming delta.tool_calls items into tool_calls_acc.
+
+    Returns (has_any_valid_item, added_answer_chars).
+    """
+    has_any = False
+    added_chars = 0
+    for tc in tool_calls_delta:
+        if not isinstance(tc, dict):
+            continue
+        has_any = True
+        raw_idx = tc.get("index", 0)
+        if isinstance(raw_idx, bool) or raw_idx is None:
+            idx = 0
+        else:
+            try:
+                idx = int(raw_idx)
+            except (TypeError, ValueError):
+                idx = 0
+
+        entry = tool_calls_acc.get(idx)
+        if entry is None:
+            entry = {
+                "id": "",
+                "type": "function",
+                "function": {"name": "", "arguments": ""},
+            }
+            tool_calls_acc[idx] = entry
+
+        tc_id = tc.get("id")
+        if tc_id:
+            entry["id"] = str(tc_id)
+        tc_type = tc.get("type")
+        if tc_type:
+            entry["type"] = str(tc_type)
+
+        fn = tc.get("function")
+        if isinstance(fn, dict):
+            fn_name = fn.get("name")
+            if fn_name:
+                name_str = str(fn_name)
+                if name_str and entry["function"]["name"] != name_str:
+                    entry["function"]["name"] += name_str
+                    added_chars += len(name_str)
+            fn_args = fn.get("arguments")
+            if fn_args is not None:
+                args_str = str(fn_args)
+                if args_str:
+                    added_chars += len(args_str)
+                    rem = MAX_CAPTURE_TEXT_CHARS - len(entry["function"]["arguments"])
+                    if rem > 0:
+                        chunk = args_str if len(args_str) <= rem else args_str[:rem]
+                        entry["function"]["arguments"] += chunk
+    return has_any, added_chars
+
+
 @dataclass
 class StreamEvent:
     """Single non-empty output SSE arrival recorded on the client monotonic clock."""
@@ -80,6 +139,13 @@ class RequestRecord:
     scheduled_perf: float | None = None
     is_cooldown: bool = False
 
+    first_answer_perf: float | None = None
+    reasoning_chunks: int = 0
+    answer_chunks: int = 0
+    reasoning_chars: int = 0
+    answer_chars: int = 0
+    tool_calls: list[dict[str, Any]] = field(default_factory=list)
+
     @property
     def queue_wait_ms(self) -> float | None:
         if self.scheduled_perf is None:
@@ -91,6 +157,23 @@ class RequestRecord:
         if self.first_token_perf is None:
             return None
         return (self.first_token_perf - self.sent_perf) * 1000.0
+
+    @property
+    def ttfa_ms(self) -> float | None:
+        if self.first_answer_perf is None:
+            return None
+        return (self.first_answer_perf - self.sent_perf) * 1000.0
+
+    @property
+    def has_reasoning(self) -> bool:
+        return self.reasoning_chars > 0 or self.reasoning_chunks > 0
+
+    @property
+    def think_pct(self) -> float | None:
+        total = self.reasoning_chars + self.answer_chars
+        if self.reasoning_chars > 0 and total > 0:
+            return round(self.reasoning_chars / total * 100.0, 1)
+        return None
 
     @property
     def e2e_ms(self) -> float:
@@ -409,6 +492,9 @@ class OpenAISSEClient:
             body["stream_options"] = {"include_usage": True}
         if req.tools:
             body["tools"] = req.tools
+            tool_choice = getattr(req, "tool_choice", None)
+            if tool_choice is not None:
+                body["tool_choice"] = tool_choice
         response_format = getattr(req, "response_format", None)
         if response_format:
             body["response_format"] = response_format
@@ -514,6 +600,7 @@ class OpenAISSEClient:
         reasoning_parts: list[str] = []
         content_len = 0
         reasoning_len = 0
+        tool_calls_acc: dict[int, dict[str, Any]] = {}
         try:
             resp: http.client.HTTPResponse | None = None
             for _attempt in range(2):
@@ -628,34 +715,50 @@ class OpenAISSEClient:
                         is_reasoning = False
                         raw_count = 0
 
+                        has_text_content = False
+                        has_reasoning_text = False
+                        has_tool_calls = False
+
+                        if isinstance(delta, dict):
+                            content = delta.get("content")
+                            if isinstance(content, str) and len(content) > 0:
+                                has_text_content = True
+                                record.answer_chars += len(content)
+                                if capture_text:
+                                    content_len = _append_capped_text(content_parts, content_len, content)
+
+                            reasoning = delta.get("reasoning_content")
+                            if not isinstance(reasoning, str) or not reasoning:
+                                reasoning = delta.get("reasoning")
+                            if isinstance(reasoning, str) and len(reasoning) > 0:
+                                has_reasoning_text = True
+                                record.reasoning_chunks += 1
+                                record.reasoning_chars += len(reasoning)
+                                if capture_text:
+                                    reasoning_len = _append_capped_text(reasoning_parts, reasoning_len, reasoning)
+
+                            tc_delta = delta.get("tool_calls")
+                            if isinstance(tc_delta, list) and len(tc_delta) > 0:
+                                tc_valid, tc_chars = _accumulate_tool_calls(tool_calls_acc, tc_delta)
+                                if tc_valid:
+                                    has_tool_calls = True
+                                    record.answer_chars += tc_chars
+
+                        has_answer = has_text_content or has_tool_calls
+                        if has_answer:
+                            record.answer_chunks += 1
+                            if record.first_answer_perf is None:
+                                record.first_answer_perf = now
+
                         if isinstance(token_ids, list) and token_ids:
                             saw_token_ids = True
                             has_content = True
+                            is_reasoning = has_reasoning_text and not has_answer
                             raw_count = len(token_ids)
-                            if capture_text and isinstance(delta, dict):
-                                if isinstance(delta.get("content"), str) and delta["content"]:
-                                    content_len = _append_capped_text(content_parts, content_len, delta["content"])
-                                r_txt = delta.get("reasoning_content") or delta.get("reasoning")
-                                if isinstance(r_txt, str) and r_txt:
-                                    reasoning_len = _append_capped_text(reasoning_parts, reasoning_len, r_txt)
-                        elif isinstance(delta, dict):
-                            content = delta.get("content")
-                            reasoning = delta.get("reasoning_content") or delta.get("reasoning")
-                            tool_calls = delta.get("tool_calls")
-                            if isinstance(content, str) and len(content) > 0:
-                                has_content = True
-                                raw_count = 1
-                                if capture_text:
-                                    content_len = _append_capped_text(content_parts, content_len, content)
-                            elif isinstance(reasoning, str) and len(reasoning) > 0:
-                                has_content = True
-                                is_reasoning = True
-                                raw_count = 1
-                                if capture_text:
-                                    reasoning_len = _append_capped_text(reasoning_parts, reasoning_len, reasoning)
-                            elif isinstance(tool_calls, list) and len(tool_calls) > 0:
-                                has_content = True
-                                raw_count = 1
+                        elif has_answer or has_reasoning_text:
+                            has_content = True
+                            is_reasoning = has_reasoning_text and not has_answer
+                            raw_count = 1
 
                         if has_content:
                             if record.first_token_perf is None:
@@ -668,6 +771,8 @@ class OpenAISSEClient:
             if capture_text:
                 record.assistant_content = "".join(content_parts)
                 record.assistant_reasoning = "".join(reasoning_parts)
+            if tool_calls_acc:
+                record.tool_calls = [tool_calls_acc[k] for k in sorted(tool_calls_acc)]
 
             if record.completion_tokens is not None:
                 record.token_count_source = "usage"
@@ -699,4 +804,6 @@ class OpenAISSEClient:
                 record.error_message = f"{type(exc).__name__}: {exc}"[:300]
             return record
         finally:
+            if tool_calls_acc and not record.tool_calls:
+                record.tool_calls = [tool_calls_acc[k] for k in sorted(tool_calls_acc)]
             self._release_connection(conn, keep=keep_conn)
