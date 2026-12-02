@@ -2,7 +2,9 @@
 
 Zero-dependency mixed-load benchmark, trace replayer, and live TUI monitor for OpenAI-compatible LLM servers (`vLLM`, `SGLang`, `llama.cpp`, `TensorRT-LLM`, `Flare`, `Ollama`, etc.). Requires Python 3.10+ (stdlib only).
 
-Includes real prompt-trace replay, multimodal vision + strict JSON Schema + streaming tool-calling validation, reasoning `TTFA` / `Think%` tracking, adaptive `find-max` goodput search, zero-CDN HTML Interactivity-vs-Throughput Pareto curves, a high-concurrency `asyncio` HTTP/1.1 keep-alive transport (`C=128+`), live output sanity & pre/post canary integrity checks, 5-minute soak stability grading, and side-by-side regression gating.
+Includes real prompt-trace replay, multimodal vision + strict JSON Schema + streaming tool-calling validation, reasoning `TTFA` / `Think%` tracking, adaptive `find-max` goodput search, zero-CDN interactive HTML graphs & Interactivity-vs-Throughput Pareto curves, a high-concurrency `asyncio` HTTP/1.1 keep-alive transport (`C=128+`), live output sanity & pre/post canary integrity checks, 5-minute soak stability grading, and side-by-side regression gating.
+
+![tokbench live TUI monitor](assets/live-tui.png)
 
 ## Usage
 
@@ -44,6 +46,26 @@ python3 tokbench.pyz open --latest 2        # Side-by-side comparison graphs of 
 ```
 
 Common flags: `--menu`, `-c N`, `-d 90s|5m`, `--repeats N`, `--discard-first`, `--prompts FILE`, `--replay-timing`, `--corpus-dir DIR`, `--template STR`, `--transport auto|async|threads`, `--canary`, `--checkpoint 1m`, `--mode open-loop --rps 5.0`, `--rps-stages 2,4,6,8`, `--mode find-max --target-slo 90 --max-rps 64 --max-steps 7`, `--hardware TEXT`, `--notes TEXT`, `--extra-body '{...}'`, `--open`, `--no-tui`, `--no-save`.
+
+## Results & Interactive Graphs
+
+### Terminal Summary & Shareable Card
+![tokbench terminal results summary and share card](assets/results-summary.png)
+
+### Interactive HTML Graphs (`tokbench open`)
+<details open>
+<summary>Throughput Timeline, Prefill Waves vs. Decode Stalls &amp; Percentile Ranges</summary>
+
+![tokbench interactive HTML graphs dashboard](assets/graphs-dashboard.png)
+
+</details>
+
+<details>
+<summary>Adaptive Goodput Finder (<code>tokbench find-max</code>) — Interactivity vs. Throughput Pareto Curve &amp; Reasoning TTFA</summary>
+
+![tokbench find-max Pareto curve and reasoning TTFA](assets/graphs-pareto.png)
+
+</details>
 
 ## Build & Test
 
