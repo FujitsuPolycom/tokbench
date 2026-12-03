@@ -29,6 +29,7 @@ from .corpus import (
     make_calibration_request,
     measure_request_prompt_chars,
 )
+from .flare_diag import build_flare_suite_synthesis
 from .sanity import evaluate_canary_pair, run_canary_suite, summarize_sanity
 from .scenarios import assign_lanes, format_context_label
 from .telemetry import (
@@ -3754,6 +3755,11 @@ def _run_benchmark_once(
     )
     resolved_label = label or f"{engine_detected}:{resolved_model}"
     scorecard = build_suite_scorecard(stages) if mode == "suite" else None
+    flare_synthesis = (
+        build_flare_suite_synthesis(stages)
+        if (engine_detected == "flare" and len(stages) > 1)
+        else None
+    )
     was_stopped_early = stop_event.is_set() or any(bool(s.get("stopped_early")) for s in stages)
 
     if mode == "find-max" and knee_primary_stage is not None:
@@ -3863,6 +3869,8 @@ def _run_benchmark_once(
     }
     if knee_summary is not None:
         art["knee_summary"] = knee_summary
+    if flare_synthesis is not None:
+        art["flare_synthesis"] = flare_synthesis
     if matrix_dict is not None:
         art["matrix"] = matrix_dict
     if run_canary and pre_canary is not None:

@@ -14,6 +14,7 @@ import time
 from typing import Any
 
 from .client import OpenAISSEClient
+from .flare_diag import build_flare_triage, extract_flare_prometheus_profile
 
 _FLARE_SENTINEL_KEYS = ("prefill_tokens", "generated_tokens", "replay_gpu_ns", "total_pages")
 _PROM_LINE_RE = re.compile(
@@ -562,6 +563,15 @@ class TelemetrySidecar:
         )
 
         graph_launches = _diff_prom_by_label(self.prom_start, self.prom_end, "flare_graph_launches_total")
+        prom_profile = extract_flare_prometheus_profile(
+            self.prom_start,
+            self.prom_end,
+            window_seconds=actual_snap_s,
+            replay_gpu_ns=d_gpu_ns,
+            replay_readiness_wait_ns=d_ple_wait_ns,
+            total_kv_pages=total_pages,
+            page_tokens=page_tokens,
+        )
 
         summary = {
             "learned_drafter": bool(end.get("learned_drafter", False)),
@@ -604,10 +614,13 @@ class TelemetrySidecar:
             "graph_launches": graph_launches,
         }
         result["summary"] = summary
+        if prom_profile:
+            result["prom_profile"] = prom_profile
         result["diagnostics"] = build_flare_diagnostics(
             summary,
             target_concurrency=target_concurrency,
             open_loop=open_loop,
+            prom_profile=prom_profile,
         )
         return result
 
@@ -644,91 +657,12 @@ def build_flare_diagnostics(
     *,
     target_concurrency: int,
     open_loop: bool = False,
-) -> list[dict[str, str]]:
-    """Generate actionable plain-English bottleneck findings from Flare telemetry."""
-    findings: list[dict[str, str]] = []
-    avg_active = summary.get("avg_active_slots", 0.0)
-    avg_pending = summary.get("avg_pending_queue", 0.0)
-    gpu_busy = summary.get("gpu_busy_pct", 0.0)
-    ple_pct = summary.get("ple_readiness_wait_pct_of_gpu", 0.0)
-    peak_alloc = summary.get("peak_kv_allocated_pct")
-    avg_cached_tail = summary.get("avg_kv_cached_tail_pct") or 0.0
-    acc = summary.get("draft_acceptance_rate")
-    learned = summary.get("learned_drafter", False)
-
-    if open_loop and avg_pending >= 1.0:
-        findings.append({
-            "severity": "high",
-            "area": "admission_cap",
-            "message": (
-                f"Helios queued pending requests under open-loop load "
-                f"(active avg {avg_active:.1f}, max {summary.get('max_active_slots', 0)}; "
-                f"pending avg {avg_pending:.1f}, max {summary.get('max_pending_queue', 0)}). "
-                "Arrivals exceeded server KV pool or prepared max batch capacity."
-            ),
-        })
-    elif not open_loop and target_concurrency >= 4 and avg_active < target_concurrency * 0.75 and avg_pending >= 1.0:
-        findings.append({
-            "severity": "high",
-            "area": "admission_cap",
-            "message": (
-                f"Helios averaged only {avg_active:.1f} active slots vs C={target_concurrency} "
-                f"(avg pending={avg_pending:.1f}, max pending={summary.get('max_pending_queue', 0)}). "
-                "Concurrency is being throttled by KV pool size or prepared max batch capacity."
-            ),
-        })
-
-    if ple_pct >= 5.0:
-        findings.append({
-            "severity": "high" if ple_pct >= 12.0 else "medium",
-            "area": "ram_ple_readiness",
-            "message": (
-                f"Exposed embedding readiness wait consumed {ple_pct:.1f}% of GPU replay time "
-                f"({summary.get('ple_readiness_wait_pct_of_wall', 0):.1f}% of wall time). "
-                "RAM PLE delivery is directly stalling CUDA graph execution."
-            ),
-        })
-
-    if gpu_busy > 0 and gpu_busy < 75.0:
-        findings.append({
-            "severity": "high" if gpu_busy < 60.0 else "medium",
-            "area": "host_bubble",
-            "message": (
-                f"GPU replay busy time was only {gpu_busy:.1f}% of the measurement window "
-                f"({100.0 - gpu_busy:.1f}% host scheduling, submission, HTTP, or stall bubbles)."
-            ),
-        })
-
-    # Only flag KV pressure when there is actual queueing OR allocated KV is near 100% with low evictable cache
-    if peak_alloc is not None and peak_alloc >= 96.0 and (avg_pending >= 0.5 or avg_cached_tail < 15.0):
-        findings.append({
-            "severity": "high" if avg_pending >= 1.0 else "medium",
-            "area": "kv_pressure",
-            "message": (
-                f"Allocated KV pool peaked at {peak_alloc:.1f}% with only {avg_cached_tail:.1f}% evictable "
-                f"cache tails (avg pending={avg_pending:.1f}, cap={summary.get('total_kv_token_capacity', 0):,} tok)."
-            ),
-        })
-
-    if learned and acc is not None and acc < 0.45:
-        findings.append({
-            "severity": "medium",
-            "area": "speculative_acceptance",
-            "message": (
-                f"Draft acceptance rate averaged {acc * 100.0:.1f}% "
-                f"({summary.get('tokens_per_verify_round', 0):.2f} tok/verify round). "
-                "Verify whether speculative draft width is net-positive at this concurrency."
-            ),
-        })
-
-    if not findings:
-        findings.append({
-            "severity": "info",
-            "area": "healthy",
-            "message": (
-                f"No Helios internal bottleneck flagged: GPU busy={gpu_busy:.1f}%, "
-                f"PLE wait={ple_pct:.1f}% of GPU, active={avg_active:.1f}/{target_concurrency}, pending={avg_pending:.1f}."
-            ),
-        })
-
-    return findings
+    prom_profile: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    """Generate ranked actionable bottleneck findings from Flare telemetry + Prometheus profile."""
+    return build_flare_triage(
+        summary,
+        prom_profile,
+        target_concurrency=target_concurrency,
+        open_loop=open_loop,
+    )

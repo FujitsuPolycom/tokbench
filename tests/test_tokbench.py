@@ -4062,6 +4062,402 @@ class TestTokbench(unittest.TestCase):
         self.assertIn("state-cold", html_trend)
         self.assertIn("state-warm", html_trend)
 
+    def test_tb2_hyperflare_deep_diagnostics_spec_matrix_and_rca(self) -> None:
+        from tokbench.flare_diag import (
+            build_flare_suite_synthesis,
+            build_flare_triage,
+            explain_flare_comparison,
+            extract_flare_prometheus_profile,
+            format_maintainer_triage_markdown,
+        )
+        from tokbench.telemetry import parse_prometheus_text
+
+        prom_start_txt = """
+flare_speculative_rounds_total{batch="8",width="4"} 10
+flare_speculative_gpu_nanoseconds_total{batch="8",width="4"} 150000000
+flare_speculative_emitted_tokens_total{batch="8",width="4"} 120
+flare_speculative_offered_drafts_total{batch="8",width="4"} 240
+flare_speculative_accepted_drafts_total{batch="8",width="4"} 160
+flare_speculative_rounds_total{batch="8",width="8"} 10
+flare_speculative_gpu_nanoseconds_total{batch="8",width="8"} 300000000
+flare_speculative_emitted_tokens_total{batch="8",width="8"} 130
+flare_speculative_offered_drafts_total{batch="8",width="8"} 560
+flare_speculative_accepted_drafts_total{batch="8",width="8"} 140
+flare_speculative_drafts_total{depth="1",source="mtp",outcome="offered"} 100
+flare_speculative_drafts_total{depth="1",source="mtp",outcome="accepted"} 80
+flare_speculative_drafts_total{depth="1",source="copy",outcome="offered"} 50
+flare_speculative_drafts_total{depth="1",source="copy",outcome="accepted"} 45
+flare_speculative_drafts_total{depth="2",source="mtp",outcome="offered"} 100
+flare_speculative_drafts_total{depth="2",source="mtp",outcome="accepted"} 40
+flare_speculative_drafts_total{depth="2",source="copy",outcome="offered"} 50
+flare_speculative_drafts_total{depth="2",source="copy",outcome="accepted"} 25
+flare_history_drafts_enabled 1
+flare_scheduler_execution_nanoseconds_total{reason="ordinary"} 1000000000
+flare_scheduler_execution_nanoseconds_total{reason="timing_refresh"} 100000000
+flare_scheduler_executions_total{reason="ordinary"} 50
+flare_scheduler_executions_total{reason="timing_refresh"} 5
+flare_engram_disk_reads_total 10
+flare_engram_disk_bytes_total 1048576
+flare_engram_disk_plan_nanoseconds_total 10000000
+flare_engram_disk_submit_nanoseconds_total 5000000
+flare_engram_disk_wait_nanoseconds_total 80000000
+flare_engram_disk_complete_nanoseconds_total 5000000
+flare_preemptions_total 0
+flare_cache_lookups_total 20
+flare_cache_hits_total 10
+flare_cache_misses_total 10
+flare_snapshot_publications_total 10
+flare_snapshot_evictions_total 2
+flare_snapshot_capacity 64
+flare_free_snapshots 20
+flare_snapshot_backing_pages 100
+flare_checkpoint_captures_total{role="message"} 5
+flare_checkpoint_skips_total{reason="storage"} 1
+flare_checkpoint_extra_work_nanoseconds_total 10000000
+flare_host_cache_lookups_total 10
+flare_host_cache_restores_total{tier="dram"} 2
+flare_host_cache_restores_total{tier="nvme"} 1
+flare_host_cache_lookup_outcomes_total{reason="cost_rejected"} 2
+flare_host_cache_lookup_outcomes_total{reason="admitted"} 8
+flare_host_cache_estimated_transfer_ns_sum 200000000
+flare_host_cache_estimated_transfer_ns_count 2
+flare_host_cache_estimated_prefill_ns_sum 100000000
+flare_host_cache_estimated_prefill_ns_count 2
+flare_host_cache_store_reasons_total{reason="slabs"} 2
+flare_host_cache_copyout_headroom_deferrals_total 1
+flare_host_cache_abandoned_stores_total 0
+flare_host_cache_outbound_bytes_per_second 12000000000
+flare_host_cache_inbound_bytes_per_second 9500000000
+flare_kv_codec_active{placement="cpu"} 1
+flare_kv_codec_original_bytes_total 100000000
+flare_kv_codec_stored_bytes_total 50000000
+flare_kv_codec_transform_nanoseconds_total 25000000
+flare_kv_codec_failed_windows_total 0
+flare_kv_codec_verification_failures_total{stage="stored"} 0
+flare_constrained_max_inflight 1
+flare_mixed_grammar_decode_steps_total 10
+"""
+        prom_end_txt = """
+flare_speculative_rounds_total{batch="8",width="4"} 60
+flare_speculative_gpu_nanoseconds_total{batch="8",width="4"} 1150000000
+flare_speculative_emitted_tokens_total{batch="8",width="4"} 760
+flare_speculative_offered_drafts_total{batch="8",width="4"} 1440
+flare_speculative_accepted_drafts_total{batch="8",width="4"} 940
+flare_speculative_rounds_total{batch="8",width="8"} 60
+flare_speculative_gpu_nanoseconds_total{batch="8",width="8"} 1800000000
+flare_speculative_emitted_tokens_total{batch="8",width="8"} 830
+flare_speculative_offered_drafts_total{batch="8",width="8"} 3360
+flare_speculative_accepted_drafts_total{batch="8",width="8"} 640
+flare_speculative_drafts_total{depth="1",source="mtp",outcome="offered"} 300
+flare_speculative_drafts_total{depth="1",source="mtp",outcome="accepted"} 250
+flare_speculative_drafts_total{depth="1",source="copy",outcome="offered"} 150
+flare_speculative_drafts_total{depth="1",source="copy",outcome="accepted"} 135
+flare_speculative_drafts_total{depth="2",source="mtp",outcome="offered"} 300
+flare_speculative_drafts_total{depth="2",source="mtp",outcome="accepted"} 120
+flare_speculative_drafts_total{depth="2",source="copy",outcome="offered"} 150
+flare_speculative_drafts_total{depth="2",source="copy",outcome="accepted"} 85
+flare_history_drafts_enabled 1
+flare_scheduler_execution_nanoseconds_total{reason="ordinary"} 5000000000
+flare_scheduler_execution_nanoseconds_total{reason="timing_refresh"} 600000000
+flare_scheduler_executions_total{reason="ordinary"} 250
+flare_scheduler_executions_total{reason="timing_refresh"} 25
+flare_engram_disk_reads_total 110
+flare_engram_disk_bytes_total 68157440
+flare_engram_disk_plan_nanoseconds_total 40000000
+flare_engram_disk_submit_nanoseconds_total 25000000
+flare_engram_disk_wait_nanoseconds_total 580000000
+flare_engram_disk_complete_nanoseconds_total 45000000
+flare_preemptions_total 4
+flare_cache_lookups_total 70
+flare_cache_hits_total 45
+flare_cache_misses_total 25
+flare_snapshot_publications_total 30
+flare_snapshot_evictions_total 28
+flare_snapshot_capacity 64
+flare_free_snapshots 4
+flare_snapshot_backing_pages 420
+flare_checkpoint_captures_total{role="message"} 10
+flare_checkpoint_skips_total{reason="storage"} 15
+flare_checkpoint_extra_work_nanoseconds_total 45000000
+flare_host_cache_lookups_total 30
+flare_host_cache_restores_total{tier="dram"} 12
+flare_host_cache_restores_total{tier="nvme"} 4
+flare_host_cache_lookup_outcomes_total{reason="cost_rejected"} 10
+flare_host_cache_lookup_outcomes_total{reason="admitted"} 20
+flare_host_cache_estimated_transfer_ns_sum 1400000000
+flare_host_cache_estimated_transfer_ns_count 10
+flare_host_cache_estimated_prefill_ns_sum 600000000
+flare_host_cache_estimated_prefill_ns_count 10
+flare_host_cache_store_reasons_total{reason="slabs"} 24
+flare_host_cache_copyout_headroom_deferrals_total 11
+flare_host_cache_abandoned_stores_total 2
+flare_host_cache_outbound_bytes_per_second 14500000000
+flare_host_cache_inbound_bytes_per_second 11200000000
+flare_kv_codec_active{placement="cpu"} 1
+flare_kv_codec_original_bytes_total 500000000
+flare_kv_codec_stored_bytes_total 200000000
+flare_kv_codec_transform_nanoseconds_total 125000000
+flare_kv_codec_failed_windows_total 0
+flare_kv_codec_verification_failures_total{stage="stored"} 1
+flare_constrained_max_inflight 1
+flare_mixed_grammar_decode_steps_total 40
+"""
+        p_start = parse_prometheus_text(prom_start_txt)
+        p_end = parse_prometheus_text(prom_end_txt)
+        prof = extract_flare_prometheus_profile(
+            p_start,
+            p_end,
+            window_seconds=5.0,
+            replay_gpu_ns=3_900_000_000,
+            replay_readiness_wait_ns=500_000_000,
+            total_kv_pages=1000,
+            page_tokens=64,
+        )
+
+        # 1. Wall budget sums cleanly to ~100%
+        wb = prof["wall_budget"]
+        self.assertTrue(wb["has_spec_gpu_split"])
+        tot_wb = (
+            wb["decode_spec_gpu_pct"]
+            + wb["prefill_other_gpu_pct"]
+            + wb["ple_readiness_wait_pct"]
+            + wb["host_bubble_pct"]
+        )
+        self.assertAlmostEqual(tot_wb, 100.0, delta=0.5)
+        self.assertGreater(wb["scheduler_probe_pct_of_sched"], 10.0)
+
+        # 2. Speculative matrix detects width=8 over-drafting vs width=4 at batch=8
+        spec = prof["speculative"]
+        self.assertTrue(spec["history_drafts_enabled"])
+        self.assertEqual(len(spec["cells"]), 2)
+        self.assertEqual(len(spec["overdraft_warnings"]), 1)
+        self.assertEqual(spec["overdraft_warnings"][0]["batch"], 8)
+        self.assertEqual(spec["overdraft_warnings"][0]["wide_width"], 8)
+        self.assertEqual(len(spec["by_depth"]), 2)
+        self.assertAlmostEqual(spec["by_depth"][0]["copy_accept_pct"], 90.0, delta=0.5)
+
+        # 3. Deep KV / Selene / Engram / Codec / Grammar extraction
+        self.assertEqual(prof["kv_cache"]["preemptions"], 4)
+        self.assertAlmostEqual(prof["kv_cache"]["snapshot_backing_pct"], 42.0, delta=0.1)
+        self.assertAlmostEqual(prof["host_cache"]["est_transfer_avg_ms"], 150.0, delta=0.5)
+        self.assertAlmostEqual(prof["host_cache"]["est_prefill_avg_ms"], 62.5, delta=0.5)
+        self.assertEqual(prof["host_cache"]["codec"]["crc_failures"], 1)
+        self.assertAlmostEqual(prof["host_cache"]["codec"]["compression_ratio"], 2.67, delta=0.05)
+        self.assertGreater(prof["engram"]["wait_share_pct"], 80.0)
+        self.assertEqual(prof["grammar"]["constrained_max_inflight"], 1)
+
+        # 4. Ranked triage prioritizes P0 findings first and covers all subsystems
+        summary_b = {
+            "learned_drafter": True,
+            "server_generated_tok_s": 280.0,
+            "server_prefill_tok_s": 5000.0,
+            "prefix_reuse_pct": 22.0,
+            "avg_active_slots": 7.5,
+            "max_active_slots": 8,
+            "avg_pending_queue": 1.2,
+            "max_pending_queue": 3,
+            "gpu_busy_pct": 78.0,
+            "ple_readiness_wait_pct_of_gpu": 12.8,
+            "ple_readiness_wait_pct_of_wall": 10.0,
+            "avg_batch_per_verify_step": 6.4,
+            "draft_acceptance_rate": 0.34,
+            "tokens_per_verify_round": 2.1,
+            "total_kv_token_capacity": 64000,
+            "avg_kv_allocated_pct": 92.0,
+            "peak_kv_allocated_pct": 97.5,
+            "avg_kv_cached_tail_pct": 12.0,
+            "avg_kv_occupancy_pct": 92.0,
+            "peak_kv_occupancy_pct": 97.5,
+            "host_hits": 16,
+            "effective_weight_bw_gbs": 920.0,
+        }
+        triage = build_flare_triage(summary_b, prof, target_concurrency=8, open_loop=False)
+        areas = {f["area"] for f in triage}
+        for expected_area in (
+            "kv_codec_integrity",
+            "kv_preemptions",
+            "ram_ple_readiness",
+            "spec_overdrafting",
+            "snapshot_alias_starvation",
+            "scheduler_probe_tax",
+            "checkpoint_skips",
+            "host_cache_cost_rejected",
+            "host_cache_backpressure",
+            "host_cache_rank_divergence",
+            "grammar_serialized",
+        ):
+            self.assertIn(expected_area, areas)
+        self.assertEqual(triage[0]["priority"], "P0")
+
+        # 5. Build baseline & regressed artifacts, test cross-stage synthesis + RCA + Markdown + HTML + widths
+        def _mk_stage(name: str, conc: int, out_s: float, usr_p50: float, gap99: float, stall_pct: float, tel_sum: dict[str, Any], pp: dict[str, Any], diags: list[dict[str, Any]]) -> dict[str, Any]:
+            return {
+                "stage_name": name,
+                "concurrency": conc,
+                "measure_seconds": 30.0,
+                "throughput": {
+                    "in_window_output_tok_s": out_s,
+                    "in_window_prefill_tok_s": 8000.0,
+                    "in_window_uncached_prefill_tok_s": 5000.0,
+                    "completed_requests_per_min": 60.0,
+                    "user_decode_tok_s": {"p10": usr_p50 * 0.85, "p50": usr_p50, "p90": usr_p50 * 1.1},
+                    "slo_goodput_pct": 92.0,
+                },
+                "latency": {
+                    "avg_tpot_ms": round(1000.0 / max(1.0, usr_p50), 1),
+                    "median_tpot_ms": round(1000.0 / max(1.0, usr_p50), 1),
+                    "ttft_ms": {"p10": 60.0, "p50": 140.0, "p90": 320.0, "p95": 440.0, "p99": 550.0, "max": 720.0},
+                    "itl_ms": {"p50": 18.0, "p90": 35.0, "p95": gap99 * 0.9, "p99": gap99, "max": gap99 * 1.2},
+                    "burst_gap_ms": {"count": 100, "p50": 24.0, "p90": 50.0, "p95": gap99 * 0.9, "p99": gap99, "max": gap99 * 1.2},
+                    "stalls": {"gt_100ms": 8, "gt_250ms": 4, "gt_500ms": 1, "gt_1000ms": 0, "max_gap_ms": gap99, "pct_decode_time_stalled_gt_250ms": stall_pct},
+                },
+                "comparability": {
+                    "completed_ok": 40,
+                    "errors": 0,
+                    "error_rate_pct": 0.0,
+                    "cancelled_at_shutdown": 0,
+                    "dispatched_in_window": 40,
+                    "avg_prompt_tokens": 1200.0,
+                    "avg_completion_tokens": 180.0,
+                    "reported_cache_hit_pct": 30.0,
+                    "early_eos_pct": 5.0,
+                },
+                "by_class": {},
+                "telemetry": {
+                    "engine_detected": "flare",
+                    "sample_count": 2,
+                    "samples": [],
+                    "summary": tel_sum,
+                    "prom_profile": pp,
+                    "diagnostics": diags,
+                },
+                "client_diagnostics": [],
+            }
+
+        summary_a = dict(summary_b)
+        summary_a.update({
+            "gpu_busy_pct": 91.5,
+            "ple_readiness_wait_pct_of_gpu": 2.1,
+            "draft_acceptance_rate": 0.58,
+            "tokens_per_verify_round": 3.1,
+            "avg_pending_queue": 0.0,
+            "effective_weight_bw_gbs": 1350.0,
+            "prefix_reuse_pct": 48.0,
+        })
+        prof_a = {
+            "wall_budget": {
+                "window_seconds": 30.0,
+                "decode_spec_gpu_pct": 76.0,
+                "prefill_other_gpu_pct": 13.5,
+                "ple_readiness_wait_pct": 2.0,
+                "host_bubble_pct": 8.5,
+                "has_spec_gpu_split": True,
+                "scheduler_probe_pct_of_sched": 0.8,
+                "scheduler_probe_pct_of_wall": 0.7,
+                "checkpoint_extra_ms": 2.0,
+                "checkpoint_pct_of_wall": 0.01,
+            },
+            "kv_cache": {"preemptions": 0, "snapshot_backing_pct": 12.0},
+        }
+        st_c4 = _mk_stage("interactive-c4", 4, 220.0, 58.0, 38.0, 0.5, summary_a, prof_a, build_flare_triage(summary_a, prof_a, target_concurrency=4))
+        st_c32 = _mk_stage("decode-c32", 32, 1100.0, 36.0, 62.0, 1.8, summary_b, prof, triage)
+        st_storm = _mk_stage("prefill-storm", 16, 480.0, 29.0, 210.0, 14.5, summary_b, prof, triage)
+
+        synth = build_flare_suite_synthesis([st_c4, st_c32, st_storm])
+        self.assertIsNotNone(synth)
+        assert synth is not None
+        self.assertAlmostEqual(synth["roofline"]["effective_weight_bw_gbs"], 1350.0, delta=0.1)
+        self.assertAlmostEqual(synth["scaling"]["throughput_gain_x"], 5.0, delta=0.05)
+        self.assertAlmostEqual(synth["scaling"]["scaling_efficiency_pct"], 62.5, delta=0.5)
+        self.assertGreater(synth["interference"]["gap_p99_multiplier"], 3.0)
+        self.assertGreater(len(synth["top_findings"]), 0)
+
+        def _mk_art(lbl: str, primary_st: dict[str, Any], stages_list: list[dict[str, Any]], rs_state: str, synth_obj: dict[str, Any] | None = None) -> dict[str, Any]:
+            art_d: dict[str, Any] = {
+                "schema": "tokbench-v1",
+                "tool_version": "0.5.0",
+                "created_utc": "2026-12-03T05:00:00+00:00",
+                "wall_elapsed_seconds": 40.0,
+                "meta": {
+                    "label": lbl,
+                    "base_url": "http://127.0.0.1:8000/v1",
+                    "model": "DeepSeek-Test",
+                    "engine_detected": "flare",
+                    "run_state": {"state": rs_state, "source": "flare_metrics", "detail": "test"},
+                },
+                "config": {
+                    "scenario_name": "full-diagnostic",
+                    "mode": "suite" if len(stages_list) > 1 else "closed-loop",
+                    "concurrency": primary_st["concurrency"],
+                    "duration_seconds": 30.0,
+                    "seed": 42,
+                    "workload_fingerprint": "abcd1234",
+                },
+                "stages": stages_list,
+                "primary": primary_st,
+            }
+            if synth_obj is not None:
+                art_d["flare_synthesis"] = synth_obj
+            return art_d
+
+        art_a = _mk_art("base-main", st_c4, [st_c4], "warm")
+        art_b = _mk_art("pr-branch", st_c32, [st_c4, st_c32, st_storm], "warm", synth)
+
+        # RCA between A and B must pinpoint GPU busy, PLE wait, acceptance, preemptions, BW, and probe tax
+        rca = explain_flare_comparison(art_a, art_b)
+        self.assertIsNotNone(rca)
+        assert rca is not None
+        drv_areas = {d["area"] for d in rca["drivers"]}
+        self.assertTrue(drv_areas & {"gpu_busy", "ram_ple_readiness", "speculative_acceptance", "kv_preemptions"})
+
+        # Terminal single summary width check across phone & desktop
+        for w in (48, 60, 76, 140):
+            txt = format_single_summary(art_b, color=False, width=w)
+            self.assertIn("Budget", txt)
+            self.assertIn("Speculative Decode", txt)
+            self.assertIn("Hyperflare Cross-Stage Synthesis", txt)
+            for ln in txt.splitlines():
+                self.assertLessEqual(ansi_visible_len(ln), min(w, 76), f"flare diag w={w} overflow: {ln!r}")
+
+        # Comparison terminal + markdown + HTML
+        cmp_md = format_comparison([art_a, art_b], markdown=True)
+        self.assertIn("Hyperflare Root-Cause Attribution (B vs A)", cmp_md)
+        for w in (48, 60, 76, 100, 140):
+            cmp_txt = format_comparison([art_a, art_b], color=False, width=w)
+            self.assertIn("Hyperflare Root-Cause Attribution", cmp_txt)
+            for ln in cmp_txt.splitlines():
+                self.assertLessEqual(ansi_visible_len(ln), w, f"flare rca compare w={w} overflow: {ln!r}")
+
+        html_out = render_html_report([art_a, art_b])
+        self.assertIn("Hyperflare Root-Cause Attribution", html_out)
+        self.assertIn("Wall-Time Budget Breakdown", html_out)
+        self.assertIn("Speculative Decode (Batch", html_out)
+        self.assertIn("Draft Acceptance by Depth", html_out)
+        self.assertIn("Copy Triage MD", html_out)
+
+        # Maintainer Triage Markdown + CLI `inspect --triage`
+        triage_md = format_maintainer_triage_markdown(art_b)
+        self.assertIn("### Hyperflare Maintainer Triage", triage_md)
+        self.assertIn("#### Cross-Stage Synthesis", triage_md)
+        self.assertIn("#### Ranked Bottleneck Triage", triage_md)
+        self.assertIn("#### Wall-Time Budget", triage_md)
+        self.assertIn("#### Speculative Decode", triage_md)
+        self.assertIn("#### Draft Acceptance by Depth", triage_md)
+        self.assertNotIn("||", triage_md)
+
+        with tempfile.TemporaryDirectory() as td:
+            jp = Path(td) / "diag.json"
+            jp.write_text(json.dumps(art_b), encoding="utf-8")
+            proc = subprocess.run(
+                [sys.executable, str(ROOT / "tokbench.py"), "inspect", str(jp), "--triage"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertIn("### Hyperflare Maintainer Triage", proc.stdout)
+            self.assertIn("[P0]", proc.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

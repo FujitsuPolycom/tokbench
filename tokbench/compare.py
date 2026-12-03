@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from . import SUPPORTED_SCHEMAS
+from .flare_diag import build_flare_suite_synthesis, explain_flare_comparison
 from .scenarios import format_context_label
 from .tui import ansi_truncate, ansi_visible_len, enable_windows_vt100, format_endpoint_host
 
@@ -810,6 +811,54 @@ def format_single_summary(
             axis_s = st_c.bold(sc["axis"])
             lines.extend(_wrap_finding(g_badge, sc["axis"], str(sc["note"]), width=bar_w, st_c=st_c))
 
+    # Cross-Stage Hyperflare Maintainer Synthesis (for multi-stage Flare suites/sweeps)
+    flare_synth = artifact.get("flare_synthesis") if isinstance(artifact.get("flare_synthesis"), dict) else None
+    if flare_synth is None and eng == "flare" and len(artifact.get("stages") or []) > 1:
+        flare_synth = build_flare_suite_synthesis(artifact["stages"])
+    if flare_synth and flare_synth.get("stage_count", 0) > 1:
+        rf = flare_synth.get("roofline") or {}
+        sc_syn = flare_synth.get("scaling")
+        interf = flare_synth.get("interference")
+        syn_rows: list[tuple[str, list[str]]] = []
+        if rf.get("effective_weight_bw_gbs") is not None:
+            bw_txt = f"{float(rf['effective_weight_bw_gbs']):,.0f} GB/s"
+            syn_rows.append((
+                "Roofline",
+                [
+                    f"{st_c.wrap(bw_txt, _BOLD, _BRIGHT_CYAN)} weight BW",
+                    f"{rf.get('base_stage')} (C={rf.get('base_concurrency')})",
+                    f"user {_fmt_num(rf.get('base_user_p50_tok_s'), suffix='/s')}",
+                ],
+            ))
+        if isinstance(sc_syn, dict) and sc_syn.get("throughput_gain_x") is not None:
+            eff_v = sc_syn.get("scaling_efficiency_pct")
+            gx_txt = f"{float(sc_syn['throughput_gain_x']):.2f}x"
+            syn_rows.append((
+                "Scaling",
+                [
+                    f"{sc_syn.get('from_stage')}→{sc_syn.get('to_stage')}",
+                    f"{st_c.wrap(gx_txt, _BOLD, _GREEN)} (ideal {float(sc_syn['ideal_gain_x']):.1f}x)",
+                    f"eff {st_c.grade_pct_high_good(eff_v, good=65, warn=40)}",
+                ],
+            ))
+        if isinstance(interf, dict) and interf.get("gap_p99_multiplier") is not None:
+            mult_v = float(interf["gap_p99_multiplier"])
+            m_col = _RED if mult_v >= 3.0 else (_YELLOW if mult_v >= 1.8 else _GREEN)
+            st_d = float(interf.get("stall_pct_delta") or 0.0)
+            st_sign = "+" if st_d >= 0 else ""
+            syn_rows.append((
+                "Prefill Jtr",
+                [
+                    f"gap p99 {st_c.wrap(f'{mult_v:.2f}x', _BOLD, m_col)} ({_fmt_num(interf.get('clean_gap_p99_ms'), suffix='ms')}→{_fmt_num(interf.get('storm_gap_p99_ms'), suffix='ms')})",
+                    f"stalls {st_sign}{st_d:.1f}pp",
+                ],
+            ))
+        if syn_rows:
+            lines.append("")
+            lines.append(st_c.section("Hyperflare Cross-Stage Synthesis"))
+            for r_lbl, r_parts in syn_rows:
+                lines.extend(_kv_row(r_lbl, r_parts))
+
     # Goodput Knee Summary (when mode == "find-max" / "find-knee")
     knee = artifact.get("knee_summary") if isinstance(artifact.get("knee_summary"), dict) and artifact.get("knee_summary") else None
     if knee:
@@ -1334,6 +1383,112 @@ def format_single_summary(
             f"host hits {fs['host_hits']}",
         ])
         lines.extend(_kv_row("KV Pool", kv_f_parts))
+
+        # Deep Helios Prometheus diff profile: Wall-Time Budget, Speculative Matrix, KV/Selene Forensics
+        prom_prof = tel.get("prom_profile") if isinstance(tel.get("prom_profile"), dict) else {}
+        wb = prom_prof.get("wall_budget") if isinstance(prom_prof.get("wall_budget"), dict) else None
+        if wb:
+            wb_parts: list[str] = []
+            dec_pct_s = f"{float(wb.get('decode_spec_gpu_pct') or 0.0):.1f}%"
+            pf_pct_s = f"{float(wb.get('prefill_other_gpu_pct') or 0.0):.1f}%"
+            if wb.get("has_spec_gpu_split"):
+                wb_parts.append(f"Decode {st_c.wrap(dec_pct_s, _GREEN)}")
+                wb_parts.append(f"Prefill/Oth {st_c.wrap(pf_pct_s, _CYAN)}")
+            else:
+                wb_parts.append(f"GPU {st_c.wrap(pf_pct_s, _GREEN)}")
+            if float(wb.get("ple_readiness_wait_pct") or 0.0) > 0.0:
+                wb_parts.append(f"PLE {st_c.grade_pct_low_good(wb.get('ple_readiness_wait_pct'), warn=5, bad=12)}")
+            wb_parts.append(f"Host {st_c.grade_pct_low_good(wb.get('host_bubble_pct'), warn=20, bad=35)}")
+            sp_pct = wb.get("scheduler_probe_pct_of_sched")
+            if sp_pct is not None and float(sp_pct) >= 1.0:
+                wb_parts.append(f"Probe {st_c.grade_pct_low_good(sp_pct, warn=5, bad=10)}")
+            lines.extend(_kv_row("Budget", wb_parts))
+
+        eng_d = prom_prof.get("engram") if isinstance(prom_prof.get("engram"), dict) else None
+        if eng_d and int(eng_d.get("disk_reads") or 0) > 0:
+            ws_txt = f" ({eng_d['wait_share_pct']:.0f}%)" if eng_d.get("wait_share_pct") is not None else ""
+            lines.extend(_kv_row("Engram", [
+                f"{eng_d['disk_reads']:,} reads ({eng_d['disk_mb']:.1f}MB)",
+                f"plan {eng_d['plan_ms']:.0f}ms",
+                f"wait {eng_d['wait_ms']:.0f}ms{ws_txt}",
+                f"copy {eng_d['complete_ms']:.0f}ms",
+            ]))
+
+        kv_p = prom_prof.get("kv_cache") if isinstance(prom_prof.get("kv_cache"), dict) else None
+        if kv_p:
+            kv_deep: list[str] = []
+            pre_n = int(kv_p.get("preemptions") or 0)
+            if pre_n > 0:
+                kv_deep.append(f"preempts {st_c.wrap(str(pre_n), _BOLD, _RED)}")
+            if kv_p.get("snapshot_backing_pct") is not None and float(kv_p["snapshot_backing_pct"]) >= 1.0:
+                kv_deep.append(f"snap-back {st_c.grade_pct_low_good(kv_p['snapshot_backing_pct'], warn=35, bad=55)}")
+            if kv_p.get("gpu_hit_rate_pct") is not None and int(kv_p.get("cache_lookups") or 0) > 0:
+                kv_deep.append(f"GPU hits {kv_p['cache_hits']:,}/{kv_p['cache_lookups']:,} ({kv_p['gpu_hit_rate_pct']:.0f}%)")
+            if kv_p.get("checkpoint_skips"):
+                sk_str = ",".join(f"{k}={v}" for k, v in sorted(kv_p["checkpoint_skips"].items()))
+                kv_deep.append(f"skips {st_c.wrap(sk_str, _YELLOW)}")
+            if kv_p.get("eviction_churn_ratio") is not None and int(kv_p.get("snapshot_evictions") or 0) > 0:
+                kv_deep.append(f"evict/pub {kv_p['eviction_churn_ratio']:.2f}x")
+            if kv_deep:
+                lines.extend(_kv_row("KV Deep", kv_deep))
+
+        hc_p = prom_prof.get("host_cache") if isinstance(prom_prof.get("host_cache"), dict) else None
+        if hc_p:
+            hc_parts: list[str] = []
+            r_tiers = hc_p.get("restores_by_tier") or {}
+            if r_tiers:
+                hc_parts.append("restores " + "/".join(f"{k}:{v}" for k, v in sorted(r_tiers.items())))
+            lo_p = hc_p.get("lookup_outcomes") or {}
+            if lo_p.get("cost_rejected"):
+                hc_parts.append(f"cost-rej {st_c.wrap(str(lo_p['cost_rejected']), _YELLOW)}")
+            if hc_p.get("outbound_gbs") or hc_p.get("inbound_gbs"):
+                ob = f"{hc_p['outbound_gbs']:.1f}" if hc_p.get("outbound_gbs") else "-"
+                ib = f"{hc_p['inbound_gbs']:.1f}" if hc_p.get("inbound_gbs") else "-"
+                hc_parts.append(f"DMA out {ob} / in {ib} GB/s")
+            cd_p = hc_p.get("codec") if isinstance(hc_p.get("codec"), dict) else None
+            if cd_p and cd_p.get("compression_ratio"):
+                hc_parts.append(f"codec {cd_p['compression_ratio']:.2f}x ({cd_p.get('placement')})")
+            if hc_parts:
+                lines.extend(_kv_row("Selene", hc_parts))
+
+        spec_cells = (
+            flare_synth.get("merged_spec_cells")
+            if (flare_synth and flare_synth.get("merged_spec_cells"))
+            else ((prom_prof.get("speculative") or {}).get("cells") or [])
+        )
+        spec_depths = (
+            flare_synth.get("merged_spec_depths")
+            if (flare_synth and flare_synth.get("merged_spec_depths"))
+            else ((prom_prof.get("speculative") or {}).get("by_depth") or [])
+        )
+        if spec_cells or spec_depths:
+            lines.append("")
+            lines.append(st_c.section("Speculative Decode (Batch × Width & Depth)"))
+            for cell in spec_cells[:8]:
+                b_tag = f"B={cell['batch']:<2} w={cell['width']:<2}"
+                c_parts = [
+                    f"{_fmt_num(cell.get('ms_per_step'), digits=1, suffix='ms')}/st",
+                    f"{_fmt_num(cell.get('tok_per_step'), digits=1)} tok/st",
+                    f"{st_c.wrap(_fmt_num(cell.get('tok_per_s'), digits=0, suffix='/s'), _GREEN)}",
+                ]
+                if cell.get("accept_pct") is not None:
+                    acc_c_s = f"{float(cell['accept_pct']):.0f}%"
+                    c_parts.append(f"acc {st_c.wrap(acc_c_s, _BRIGHT_CYAN)}")
+                c_parts.append(st_c.dim(f"({cell['rounds']:,}x)"))
+                lines.extend(_wrap_parts(f"  {st_c.bold(b_tag)} ", c_parts, width=bar_w, sep=dot_sep, cont_indent="    "))
+            if spec_depths:
+                d_parts: list[str] = []
+                for dp in spec_depths[:8]:
+                    tot_a = dp.get("total_accept_pct")
+                    if tot_a is None:
+                        continue
+                    sub_b: list[str] = []
+                    if dp.get("mtp_accept_pct") is not None and dp.get("copy_accept_pct") is not None:
+                        sub_b.append(f"m{dp['mtp_accept_pct']:.0f}/c{dp['copy_accept_pct']:.0f}")
+                    sub_s = f"({sub_b[0]})" if sub_b else ""
+                    d_parts.append(f"d{dp['depth']}={st_c.wrap(f'{tot_a:.0f}%', _CYAN)}{st_c.dim(sub_s)}")
+                if d_parts:
+                    lines.extend(_kv_row("Depths", d_parts))
     elif (
         tel.get("engine_detected") in _NON_FLARE_INTERNALS_TITLES
         and isinstance(tel.get("summary"), dict)
@@ -1396,7 +1551,16 @@ def format_single_summary(
         lines.append("")
         lines.append(st_c.section("Workload Diagnostics"))
         for d in all_diags:
-            lines.extend(_wrap_finding(st_c.badge(d["severity"]), d["area"], d["message"], width=bar_w, st_c=st_c))
+            prio_d = str(d.get("priority") or "").upper()
+            if prio_d in ("P0", "P1", "P2", "OK"):
+                p_col = _RED if prio_d == "P0" else (_YELLOW if prio_d == "P1" else (_CYAN if prio_d == "P2" else _GREEN))
+                b_tok = st_c.wrap(f"[{prio_d:<2}]", _BOLD, p_col)
+            else:
+                b_tok = st_c.badge(d["severity"])
+            msg_txt = str(d["message"])
+            if d.get("hint"):
+                msg_txt = f"{msg_txt} Next: {d['hint']}"
+            lines.extend(_wrap_finding(b_tok, d["area"], msg_txt, width=bar_w, st_c=st_c))
         for iss in sanity_issues:
             if not isinstance(iss, dict):
                 continue
@@ -2209,12 +2373,20 @@ def format_comparison(
                 delta_str, sent = _fmt_delta(vals[0], vals[1], lower_is_better=lib) if len(vals) == 2 else ("-", "neutral")
                 stage_rows.append((m_lbl, formatted, delta_str, sent))
 
+    flare_rca = explain_flare_comparison(artifacts[0], artifacts[1]) if len(artifacts) == 2 else None
+
     out: list[str] = []
     if markdown:
         out.append("## tokbench Comparison\n")
         out.append("### Comparability Audit")
         for c in audit:
             out.append(f"- **{c['level']}** (`{c['check']}`): {c['detail']}")
+        if flare_rca and flare_rca.get("drivers"):
+            out.append("")
+            out.append("### Hyperflare Root-Cause Attribution (B vs A)")
+            for drv in flare_rca["drivers"]:
+                tag_d = "REGR" if drv["direction"] == "regression" else ("GAIN" if drv["direction"] == "improvement" else "NOTE")
+                out.append(f"- **{tag_d}** (`{drv['area']}`): {drv['summary']}")
         out.append("")
         hdr = ["Metric", *labels] + (["Delta (B vs A)"] if len(artifacts) == 2 else [])
         out.append("| " + " | ".join(hdr) + " |")
@@ -2230,6 +2402,14 @@ def format_comparison(
         out.append(st_c.section("Comparability Audit"))
         for c in audit:
             out.extend(_wrap_finding(st_c.badge(c["level"]), c["check"], c["detail"], width=bar_w, st_c=st_c))
+        if flare_rca and flare_rca.get("drivers"):
+            out.append("")
+            out.append(st_c.section("Hyperflare Root-Cause Attribution (B vs A)"))
+            for drv in flare_rca["drivers"]:
+                d_dir = drv["direction"]
+                d_lbl = "REGR" if d_dir == "regression" else ("GAIN" if d_dir == "improvement" else "NOTE")
+                d_col = _RED if d_dir == "regression" else (_GREEN if d_dir == "improvement" else _YELLOW)
+                out.extend(_wrap_finding(st_c.wrap(f"[{d_lbl:<4}]", _BOLD, d_col), drv["area"], drv["summary"], width=bar_w, st_c=st_c))
         out.append("")
 
         def color_delta(text: str, sent: str, col_w: int = 0) -> str:

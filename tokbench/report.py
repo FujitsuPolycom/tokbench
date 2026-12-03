@@ -9,6 +9,11 @@ from pathlib import Path
 from typing import Any
 
 from .compare import audit_comparability
+from .flare_diag import (
+    build_flare_suite_synthesis,
+    explain_flare_comparison,
+    format_maintainer_triage_markdown,
+)
 from .scenarios import format_context_label
 from .telemetry import flare_kv_stats
 from .tui import format_endpoint_host
@@ -2358,19 +2363,20 @@ _INLINE_JS = """(function(){
   });
   document.addEventListener("pointerleave", hideTip);
   window.addEventListener("scroll", hideTip, { passive: true });
-  var copyBtn = document.getElementById("tb-copy-md");
-  var mdEl = document.getElementById("tb-md-data");
-  if (copyBtn && mdEl) {
-    copyBtn.addEventListener("click", function() {
+  function bindCopyBtn(btnId, dataId, fallbackLbl) {
+    var btn = document.getElementById(btnId);
+    var el = document.getElementById(dataId);
+    if (!btn || !el) { return; }
+    btn.addEventListener("click", function() {
       var md = "";
-      try { md = JSON.parse(mdEl.textContent || '""'); } catch (_) { return; }
+      try { md = JSON.parse(el.textContent || '""'); } catch (_) { return; }
       var done = function() {
-        var orig = copyBtn.getAttribute("data-label") || "Copy Markdown";
-        copyBtn.textContent = "Copied!";
-        copyBtn.classList.add("action-btn-ok");
+        var orig = btn.getAttribute("data-label") || fallbackLbl;
+        btn.textContent = "Copied!";
+        btn.classList.add("action-btn-ok");
         setTimeout(function() {
-          copyBtn.textContent = orig;
-          copyBtn.classList.remove("action-btn-ok");
+          btn.textContent = orig;
+          btn.classList.remove("action-btn-ok");
         }, 1600);
       };
       var fallback = function() {
@@ -2391,6 +2397,8 @@ _INLINE_JS = """(function(){
       }
     });
   }
+  bindCopyBtn("tb-copy-md", "tb-md-data", "Copy Markdown");
+  bindCopyBtn("tb-copy-triage", "tb-triage-data", "Copy Triage MD");
 })();"""
 
 
@@ -2501,6 +2509,26 @@ _REPORT_CSS = """  :root {
   .state-warm {
     background: rgba(245, 158, 11, 0.18); color: #fcd34d; border: 1px solid rgba(245, 158, 11, 0.35);
   }
+  .wb-wrap { margin: 14px 0 12px; }
+  .wb-title { font-size: 12px; font-weight: 600; color: #cbd5e1; margin-bottom: 6px; }
+  .wb-bar {
+    display: flex; width: 100%; height: 14px; border-radius: 7px; overflow: hidden;
+    background: #1e293b; border: 1px solid #2b3b54;
+  }
+  .wb-seg { height: 100%; transition: width 0.2s ease; }
+  .wb-dec { background: #34d399; }
+  .wb-pf { background: #38bdf8; }
+  .wb-ple { background: #f97316; }
+  .wb-host { background: #475569; }
+  .wb-legend { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 6px; font-size: 12px; color: #cbd5e1; }
+  .wb-leg-item { display: inline-flex; align-items: center; gap: 5px; }
+  .wb-swatch { display: inline-block; width: 9px; height: 9px; border-radius: 2px; }
+  .depth-bar-track {
+    display: inline-block; width: 64px; height: 7px; border-radius: 4px;
+    background: #1e293b; overflow: hidden; vertical-align: middle; margin-right: 6px;
+  }
+  .depth-bar-fill { display: block; height: 100%; background: #38bdf8; border-radius: 4px; }
+  .row-warn td { background: rgba(245, 158, 11, 0.10); }
   .agg-row td { background: rgba(56, 189, 248, 0.06); border-bottom: 1px solid #2b3b54; }
   .rep-row td:first-child { color: #f8fafc; font-weight: 600; }
   .chart-svg { width: 100%; height: auto; display: block; }
@@ -2603,6 +2631,250 @@ def _build_markdown_summary(
     return "\n".join(lines) + "\n"
 
 
+def _render_flare_deep_html(artifact: dict[str, Any]) -> str:
+    """Render Wall-Time Budget bar, Speculative (batch, width) + Depth tables, and KV/Selene forensics."""
+    tel = (artifact.get("primary") or {}).get("telemetry") or {}
+    prof = tel.get("prom_profile") if isinstance(tel.get("prom_profile"), dict) else {}
+    synth = artifact.get("flare_synthesis") if isinstance(artifact.get("flare_synthesis"), dict) else None
+    if synth is None and len(artifact.get("stages") or []) > 1:
+        synth = build_flare_suite_synthesis(artifact["stages"])
+
+    blocks: list[str] = []
+
+    # 1. Cross-stage synthesis tiles (for multi-stage Flare runs)
+    if synth and synth.get("stage_count", 0) > 1:
+        syn_tiles: list[str] = []
+        rf = synth.get("roofline") or {}
+        if rf.get("effective_weight_bw_gbs") is not None:
+            bw_s = _fmt(rf.get("effective_weight_bw_gbs"), 0, " GB/s")
+            base_st = _esc(rf.get("base_stage") or "-")
+            syn_tiles.append(
+                f'<div class="kpi"><div class="kpi-label">Weight BW Roofline ({base_st})</div>'
+                f'<div class="kpi-val">{bw_s}</div></div>'
+            )
+        sc = synth.get("scaling")
+        if isinstance(sc, dict) and sc.get("throughput_gain_x") is not None:
+            gx_s = f"{float(sc['throughput_gain_x']):.2f}x"
+            eff_s = _fmt(sc.get("scaling_efficiency_pct"), 1, "%")
+            syn_tiles.append(
+                f'<div class="kpi"><div class="kpi-label">Batch Scaling ({_esc(sc.get("from_stage"))} &#8594; {_esc(sc.get("to_stage"))})</div>'
+                f'<div class="kpi-val">{gx_s}</div>'
+                f'<div class="muted" style="font-size:11px;margin-top:4px">{eff_s} of {float(sc["ideal_gain_x"]):.1f}x ideal</div></div>'
+            )
+        interf = synth.get("interference")
+        if isinstance(interf, dict) and interf.get("gap_p99_multiplier") is not None:
+            mult_s = f"{float(interf['gap_p99_multiplier']):.2f}x"
+            st_d = float(interf.get("stall_pct_delta") or 0.0)
+            st_sign = "+" if st_d >= 0 else ""
+            syn_tiles.append(
+                f'<div class="kpi"><div class="kpi-label">Prefill Interference (Gap p99)</div>'
+                f'<div class="kpi-val">{mult_s}</div>'
+                f'<div class="muted" style="font-size:11px;margin-top:4px">stalls {st_sign}{st_d:.1f}pp</div></div>'
+            )
+        if syn_tiles:
+            blocks.append(f'<div class="kpi-grid kpi-grid-sm" style="margin-top:12px">{"".join(syn_tiles)}</div>')
+
+    # 2. Stacked Wall-Time Budget Bar
+    wb = prof.get("wall_budget") if isinstance(prof.get("wall_budget"), dict) else None
+    if wb:
+        dec_p = float(wb.get("decode_spec_gpu_pct") or 0.0)
+        pf_p = float(wb.get("prefill_other_gpu_pct") or 0.0)
+        ple_p = float(wb.get("ple_readiness_wait_pct") or 0.0)
+        host_p = float(wb.get("host_bubble_pct") or 0.0)
+        segs: list[str] = []
+        legs: list[str] = []
+        if wb.get("has_spec_gpu_split"):
+            if dec_p > 0:
+                segs.append(f'<div class="wb-seg wb-dec" style="width:{dec_p:.1f}%" title="Decode/Spec GPU {dec_p:.1f}%"></div>')
+            legs.append(f'<span class="wb-leg-item"><span class="wb-swatch wb-dec"></span>Decode/Spec GPU <strong>{dec_p:.1f}%</strong></span>')
+            if pf_p > 0:
+                segs.append(f'<div class="wb-seg wb-pf" style="width:{pf_p:.1f}%" title="Prefill/Other GPU {pf_p:.1f}%"></div>')
+            legs.append(f'<span class="wb-leg-item"><span class="wb-swatch wb-pf"></span>Prefill/Other GPU <strong>{pf_p:.1f}%</strong></span>')
+        else:
+            if pf_p > 0:
+                segs.append(f'<div class="wb-seg wb-dec" style="width:{pf_p:.1f}%" title="Active GPU {pf_p:.1f}%"></div>')
+            legs.append(f'<span class="wb-leg-item"><span class="wb-swatch wb-dec"></span>Active GPU <strong>{pf_p:.1f}%</strong></span>')
+        if ple_p > 0:
+            segs.append(f'<div class="wb-seg wb-ple" style="width:{ple_p:.1f}%" title="PLE/Engram Wait {ple_p:.1f}%"></div>')
+            legs.append(f'<span class="wb-leg-item"><span class="wb-swatch wb-ple"></span>PLE/Engram Wait <strong>{ple_p:.1f}%</strong></span>')
+        if host_p > 0:
+            segs.append(f'<div class="wb-seg wb-host" style="width:{host_p:.1f}%" title="Host/Submit Bubble {host_p:.1f}%"></div>')
+        legs.append(f'<span class="wb-leg-item"><span class="wb-swatch wb-host"></span>Host/Submit Bubble <strong>{host_p:.1f}%</strong></span>')
+
+        sub_notes: list[str] = []
+        sp_pct = wb.get("scheduler_probe_pct_of_sched")
+        if sp_pct is not None and float(sp_pct) > 0:
+            sub_notes.append(f"Scheduler probes: {float(sp_pct):.1f}% of execs")
+        cp_ms = float(wb.get("checkpoint_extra_ms") or 0.0)
+        if cp_ms > 0:
+            sub_notes.append(f"Checkpoint capture: {cp_ms:.1f}ms ({float(wb.get('checkpoint_pct_of_wall') or 0.0):.2f}% wall)")
+        eng_d = prof.get("engram") if isinstance(prof.get("engram"), dict) else None
+        if eng_d and int(eng_d.get("disk_reads") or 0) > 0:
+            sub_notes.append(
+                f"Engram disk: {eng_d['disk_reads']:,} reads ({eng_d['disk_mb']:.1f}MB · "
+                f"plan {eng_d['plan_ms']:.0f}ms / wait {eng_d['wait_ms']:.0f}ms / copy {eng_d['complete_ms']:.0f}ms)"
+            )
+        sub_html = f'<div class="muted" style="font-size:11px;margin-top:5px">{_esc(" · ".join(sub_notes))}</div>' if sub_notes else ""
+        blocks.append(
+            f'<div class="wb-wrap"><div class="wb-title">Wall-Time Budget Breakdown</div>'
+            f'<div class="wb-bar">{"".join(segs)}</div>'
+            f'<div class="wb-legend">{"".join(legs)}</div>{sub_html}</div>'
+        )
+
+    # 3. KV Deep & Selene Host-Cache / Codec / Grammar strip
+    kv_p = prof.get("kv_cache") if isinstance(prof.get("kv_cache"), dict) else None
+    hc_p = prof.get("host_cache") if isinstance(prof.get("host_cache"), dict) else None
+    gr_p = prof.get("grammar") if isinstance(prof.get("grammar"), dict) else None
+    deep_tiles: list[str] = []
+    if kv_p:
+        deep_tiles.append(
+            f'<div class="kpi"><div class="kpi-label">KV Preemptions</div>'
+            f'<div class="kpi-val">{int(kv_p.get("preemptions") or 0):,}</div></div>'
+        )
+        if kv_p.get("snapshot_backing_pct") is not None:
+            deep_tiles.append(
+                f'<div class="kpi"><div class="kpi-label">Snapshot Backing Pages</div>'
+                f'<div class="kpi-val">{_fmt(kv_p.get("snapshot_backing_pct"), 1, "%")}</div>'
+                f'<div class="muted" style="font-size:11px;margin-top:4px">{int(kv_p.get("snapshot_backing_pages") or 0):,} pages</div></div>'
+            )
+        if kv_p.get("gpu_hit_rate_pct") is not None:
+            deep_tiles.append(
+                f'<div class="kpi"><div class="kpi-label">GPU Prefix Hit Rate</div>'
+                f'<div class="kpi-val">{_fmt(kv_p.get("gpu_hit_rate_pct"), 1, "%")}</div>'
+                f'<div class="muted" style="font-size:11px;margin-top:4px">{kv_p.get("cache_hits", 0):,}/{kv_p.get("cache_lookups", 0):,} lookups</div></div>'
+            )
+        if kv_p.get("checkpoint_skips"):
+            sk_s = ", ".join(f"{k}={v}" for k, v in sorted(kv_p["checkpoint_skips"].items()))
+            deep_tiles.append(
+                f'<div class="kpi"><div class="kpi-label">Checkpoint Skips</div>'
+                f'<div class="kpi-val">{sum(kv_p["checkpoint_skips"].values()):,}</div>'
+                f'<div class="muted" style="font-size:11px;margin-top:4px">{_esc(sk_s)}</div></div>'
+            )
+    if hc_p:
+        if hc_p.get("restores_by_tier"):
+            rt_s = " / ".join(f"{k}:{v}" for k, v in sorted(hc_p["restores_by_tier"].items()))
+            deep_tiles.append(
+                f'<div class="kpi"><div class="kpi-label">Selene Restores</div>'
+                f'<div class="kpi-val" style="font-size:16px">{_esc(rt_s)}</div></div>'
+            )
+        lo_p = hc_p.get("lookup_outcomes") or {}
+        if lo_p.get("cost_rejected"):
+            tx_m = hc_p.get("est_transfer_avg_ms")
+            pf_m = hc_p.get("est_prefill_avg_ms")
+            sub_cr = f"tx {tx_m:.1f}ms vs pf {pf_m:.1f}ms" if (tx_m is not None and pf_m is not None) else "slower than prefill"
+            deep_tiles.append(
+                f'<div class="kpi"><div class="kpi-label">Host Cost-Rejected</div>'
+                f'<div class="kpi-val">{int(lo_p["cost_rejected"]):,}</div>'
+                f'<div class="muted" style="font-size:11px;margin-top:4px">{_esc(sub_cr)}</div></div>'
+            )
+        if hc_p.get("outbound_gbs") or hc_p.get("inbound_gbs"):
+            ob_s = f"{hc_p['outbound_gbs']:.2f}" if hc_p.get("outbound_gbs") else "-"
+            ib_s = f"{hc_p['inbound_gbs']:.2f}" if hc_p.get("inbound_gbs") else "-"
+            deep_tiles.append(
+                f'<div class="kpi"><div class="kpi-label">Selene DMA (out / in)</div>'
+                f'<div class="kpi-val" style="font-size:17px">{ob_s} / {ib_s} GB/s</div></div>'
+            )
+        cd = hc_p.get("codec") if isinstance(hc_p.get("codec"), dict) else None
+        if cd:
+            deep_tiles.append(
+                f'<div class="kpi"><div class="kpi-label">KV Codec ({_esc(cd.get("placement"))})</div>'
+                f'<div class="kpi-val">{_fmt(cd.get("compression_ratio"), 2, "x")}</div>'
+                f'<div class="muted" style="font-size:11px;margin-top:4px">{_fmt(cd.get("throughput_gbs"), 1, " GB/s")} · CRC err {int(cd.get("crc_failures") or 0)}</div></div>'
+            )
+    if gr_p and int(gr_p.get("constrained_max_inflight") or 0) > 0:
+        deep_tiles.append(
+            f'<div class="kpi"><div class="kpi-label">Constrained Max Inflight</div>'
+            f'<div class="kpi-val">{int(gr_p["constrained_max_inflight"])}</div>'
+            f'<div class="muted" style="font-size:11px;margin-top:4px">{int(gr_p.get("mixed_grammar_decode_steps") or 0):,} mixed steps</div></div>'
+        )
+    if deep_tiles:
+        blocks.append(f'<div class="kpi-grid kpi-grid-sm" style="margin-top:12px">{"".join(deep_tiles)}</div>')
+
+    # 4. Speculative (batch, width) Efficiency Table + Depth Acceptance Bars
+    spec_prof = prof.get("speculative") if isinstance(prof.get("speculative"), dict) else {}
+    spec_cells = (
+        synth.get("merged_spec_cells")
+        if (synth and synth.get("merged_spec_cells"))
+        else (spec_prof.get("cells") or [])
+    )
+    spec_depths = (
+        synth.get("merged_spec_depths")
+        if (synth and synth.get("merged_spec_depths"))
+        else (spec_prof.get("by_depth") or [])
+    )
+    overdraft_pairs = {
+        (int(o["batch"]), int(o["wide_width"]))
+        for o in (spec_prof.get("overdraft_warnings") or [])
+    }
+    if spec_cells:
+        sc_rows: list[str] = []
+        for c in spec_cells[:16]:
+            is_od = (int(c["batch"]), int(c["width"])) in overdraft_pairs
+            r_cls = ' class="row-warn"' if is_od else ""
+            od_tag = ' <span class="delta-badge badge-bad">over-draft</span>' if is_od else ""
+            sc_rows.append(
+                f"<tr{r_cls}><td>B={c['batch']}</td><td>w={c['width']}{od_tag}</td>"
+                f"<td>{int(c['rounds']):,}</td><td>{_fmt(c.get('ms_per_step'), 2, 'ms')}</td>"
+                f"<td>{_fmt(c.get('tok_per_step'), 2)}</td><td><strong>{_fmt(c.get('tok_per_s'), 1)}</strong></td>"
+                f"<td>{_fmt(c.get('accept_pct'), 1, '%')}</td></tr>"
+            )
+        blocks.append(
+            '<div class="matrix-subhead">Speculative Decode (Batch &times; Width Efficiency)</div>'
+            '<div class="table-scroll"><table><thead><tr>'
+            '<th>Batch</th><th>Width</th><th>Rounds</th><th>ms/step</th><th>tok/step</th><th>Net tok/s</th><th>Accept %</th>'
+            f'</tr></thead><tbody>{"".join(sc_rows)}</tbody></table></div>'
+        )
+    if spec_depths:
+        dp_rows: list[str] = []
+        for d in spec_depths[:12]:
+            tot_a = float(d.get("total_accept_pct") or 0.0)
+            bar_html = (
+                f'<span class="depth-bar-track"><span class="depth-bar-fill" style="width:{min(100.0, max(0.0, tot_a)):.1f}%"></span></span>'
+                f"<strong>{tot_a:.1f}%</strong>"
+            )
+            mtp_s = (
+                f"{d['mtp_accept_pct']:.1f}% ({d['mtp_accepted']:,}/{d['mtp_offered']:,})"
+                if d.get("mtp_accept_pct") is not None
+                else "-"
+            )
+            cpy_s = (
+                f"{d['copy_accept_pct']:.1f}% ({d['copy_accepted']:,}/{d['copy_offered']:,})"
+                if d.get("copy_accept_pct") is not None
+                else "-"
+            )
+            dp_rows.append(
+                f"<tr><td>d{d['depth']}</td><td>{mtp_s}</td><td>{cpy_s}</td><td>{bar_html}</td></tr>"
+            )
+        blocks.append(
+            '<div class="matrix-subhead">Draft Acceptance by Depth (MTP vs Copy)</div>'
+            '<div class="table-scroll"><table><thead><tr>'
+            '<th>Depth</th><th>MTP Accept</th><th>Copy Accept</th><th>Combined</th>'
+            f'</tr></thead><tbody>{"".join(dp_rows)}</tbody></table></div>'
+        )
+
+    return "".join(blocks)
+
+
+def _render_flare_rca_html(artifacts: list[dict[str, Any]]) -> str:
+    """Render Hyperflare Cross-Run Root-Cause Attribution card for 2-run Flare comparisons."""
+    if len(artifacts) != 2:
+        return ""
+    rca = explain_flare_comparison(artifacts[0], artifacts[1])
+    if not rca or not rca.get("drivers"):
+        return ""
+    rows: list[str] = []
+    for drv in rca["drivers"]:
+        d_dir = drv["direction"]
+        cls = "audit-fail" if d_dir == "regression" else ("audit-pass" if d_dir == "improvement" else "audit-warn")
+        tag = "REGRESSION" if d_dir == "regression" else ("IMPROVEMENT" if d_dir == "improvement" else "SHIFT")
+        rows.append(
+            f'<div class="audit-row {cls}">'
+            f'<span class="audit-tag">{tag}</span>'
+            f'<strong>{_esc(drv["area"])}</strong>: {_esc(drv["summary"])}</div>'
+        )
+    return f'<section class="card"><h2>Hyperflare Root-Cause Attribution (B vs A)</h2>{"".join(rows)}</section>'
+
+
 def render_html_report(artifacts: list[dict[str, Any]]) -> str:
     """Render a complete, zero-CDN standalone HTML report for 1+ artifacts."""
     if not artifacts:
@@ -2653,7 +2925,7 @@ def render_html_report(artifacts: list[dict[str, Any]]) -> str:
     legend_html = "".join(legend_pills)
     notes_html = f'<div class="meta-notes">{"".join(note_rows)}</div>' if note_rows else ""
 
-    # Audit banner
+    # Audit banner & Hyperflare A/B root-cause attribution
     audit_html = ""
     if audit:
         items = "".join(
@@ -2663,6 +2935,7 @@ def render_html_report(artifacts: list[dict[str, Any]]) -> str:
             for c in audit
         )
         audit_html = f'<section class="card"><h2>Comparability Audit</h2>{items}</section>'
+    flare_rca_html = _render_flare_rca_html(artifacts)
 
     # Goodput knee summary (when present on primary artifact)
     knee_html = _render_knee_summary_section(artifacts[0])
@@ -2981,13 +3254,20 @@ def render_html_report(artifacts: list[dict[str, Any]]) -> str:
         tel = a["primary"].get("telemetry") or {}
         if tel.get("engine_detected") == "flare" and tel.get("summary"):
             fs = tel["summary"]
-            findings = "".join(
-                f'<div class="audit-row audit-{_esc(f["severity"])}">'
-                f'<span class="audit-tag">{_esc(f["severity"].upper())}</span>'
-                f'<strong>{_esc(f["area"])}</strong>: {_esc(f["message"])}</div>'
-                for f in tel.get("diagnostics", [])
-            )
+            finding_items: list[str] = []
+            for f in tel.get("diagnostics", []):
+                prio_f = str(f.get("priority") or "").upper()
+                tag_f = prio_f if prio_f in ("P0", "P1", "P2", "OK") else str(f.get("severity") or "info").upper()
+                sub_f = f" ({_esc(f['subsystem'])})" if f.get("subsystem") else ""
+                hint_f = f'<div class="muted" style="font-size:11px;margin-top:3px">Next: {_esc(f["hint"])}</div>' if f.get("hint") else ""
+                finding_items.append(
+                    f'<div class="audit-row audit-{_esc(f["severity"])}">'
+                    f'<span class="audit-tag">{_esc(tag_f)}</span>'
+                    f'<strong>{_esc(f["area"])}</strong>{sub_f}: {_esc(f["message"])}{hint_f}</div>'
+                )
+            findings = "".join(finding_items)
             chart = _svg_flare_telemetry_chart(a, _PALETTE[idx % len(_PALETTE)])
+            deep_html = _render_flare_deep_html(a)
             flare_sections.append(
                 f'<section class="card">'
                 f'<h2>Flare Helios Internal Diagnostics — {_esc(a["meta"]["label"])}</h2>'
@@ -3000,6 +3280,7 @@ def render_html_report(artifacts: list[dict[str, Any]]) -> str:
                 f'<div class="kpi"><div class="kpi-label">Prefix Reuse</div><div class="kpi-val">{fs["prefix_reuse_pct"]:.1f}%</div></div>'
                 f'</div>'
                 f'{chart}'
+                f'{deep_html}'
                 f'<div style="margin-top:12px">{findings}</div>'
                 f'</section>'
             )
@@ -3171,6 +3452,16 @@ def render_html_report(artifacts: list[dict[str, Any]]) -> str:
     # Embedded Markdown payload for Copy Markdown button (escaped against </script> & raw HTML tags)
     md_summary = _build_markdown_summary(artifacts, title, meta_subtitle, table_metrics)
     md_json = _safe_json_for_script(md_summary)
+    has_flare_art = any((a.get("meta") or {}).get("engine_detected") == "flare" for a in artifacts)
+    if has_flare_art:
+        flare_primary_art = next(a for a in artifacts if (a.get("meta") or {}).get("engine_detected") == "flare")
+        triage_md = format_maintainer_triage_markdown(flare_primary_art)
+        triage_json = _safe_json_for_script(triage_md)
+        triage_btn_html = '<button type="button" class="action-btn" id="tb-copy-triage" data-label="Copy Triage MD">Copy Triage MD</button>'
+        triage_script_html = f'<script type="application/json" id="tb-triage-data">{triage_json}</script>'
+    else:
+        triage_btn_html = ""
+        triage_script_html = ""
 
     return f"""<!DOCTYPE html>
 <html lang="en">
@@ -3191,6 +3482,7 @@ def render_html_report(artifacts: list[dict[str, Any]]) -> str:
       <nav class="jump-pills" aria-label="Report sections">{jump_pills_html}</nav>
       <div class="action-btns">
         <button type="button" class="action-btn" id="tb-copy-md" data-label="Copy Markdown">Copy Markdown</button>
+        {triage_btn_html}
         <button type="button" class="action-btn" onclick="window.print()">Print / PDF</button>
       </div>
     </div>
@@ -3199,6 +3491,8 @@ def render_html_report(artifacts: list[dict[str, Any]]) -> str:
   </header>
 
   {audit_html}
+
+  {flare_rca_html}
 
   {knee_html}
 
@@ -3248,6 +3542,7 @@ def render_html_report(artifacts: list[dict[str, Any]]) -> str:
 </div>
 <div id="tb-tip" class="tb-tip" hidden></div>
 <script type="application/json" id="tb-md-data">{md_json}</script>
+{triage_script_html}
 <script>{_INLINE_JS}</script>
 </body>
 </html>

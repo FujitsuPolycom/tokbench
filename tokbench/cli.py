@@ -28,6 +28,7 @@ from .compare import (
     should_use_color,
 )
 from .engine import parse_duration_seconds, run_benchmark
+from .flare_diag import format_maintainer_triage_markdown
 from .report import write_html_report, write_trend_html_report
 from .scenarios import (
     SCENARIOS,
@@ -712,6 +713,9 @@ def cmd_report(args: argparse.Namespace) -> int:
 def cmd_inspect(args: argparse.Namespace) -> int:
     src = Path(args.file)
     artifact = load_artifact(src)
+    if getattr(args, "triage", False):
+        print(format_maintainer_triage_markdown(artifact), end="")
+        return 0
     use_col = should_use_color(force_no_color=getattr(args, "no_color", False))
     print(format_single_summary(artifact, color=use_col))
     if getattr(args, "open", False):
@@ -733,7 +737,24 @@ def cmd_open(args: argparse.Namespace) -> int:
     latest_n = getattr(args, "latest", None)
     raw_files: list[str] = list(getattr(args, "files", None) or [])
     want_trend = bool(getattr(args, "trend", False))
+    want_triage = bool(getattr(args, "triage", False))
     scenario_filter = getattr(args, "scenario_filter", None)
+
+    if want_triage:
+        if raw_files:
+            t_path = Path(raw_files[0])
+            if not t_path.is_file():
+                raise SystemExit(f"Error: file not found: {t_path}")
+            art_t = load_artifact(t_path)
+        else:
+            latest_json = _find_latest_run_json()
+            if latest_json is None:
+                raise SystemExit(
+                    "Error: no saved runs found in ./tokbench-runs/. Run a benchmark first or pass a JSON path."
+                )
+            art_t = load_artifact(latest_json)
+        print(format_maintainer_triage_markdown(art_t), end="")
+        return 0
 
     if latest_n is not None and raw_files:
         raise SystemExit("Error: cannot combine positional files with --latest.")
@@ -1482,6 +1503,11 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Open the generated HTML graphs report in your default browser",
     )
+    sp_ins.add_argument(
+        "--triage",
+        action="store_true",
+        help="Print a GitHub-ready Hyperflare Maintainer Triage Markdown report",
+    )
     sp_ins.set_defaults(func=cmd_inspect)
 
     # open
@@ -1510,6 +1536,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--trend",
         action="store_true",
         help="Render a chronological Historical Trend Dashboard across saved runs instead of single/side-by-side view",
+    )
+    sp_open.add_argument(
+        "--triage",
+        action="store_true",
+        help="Print a GitHub-ready Hyperflare Maintainer Triage Markdown report for the latest (or given) run",
     )
     sp_open.add_argument(
         "--scenario-filter",
