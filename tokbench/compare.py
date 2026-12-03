@@ -266,6 +266,20 @@ def audit_comparability(artifacts: list[dict[str, Any]]) -> list[dict[str, str]]
                 ),
             })
 
+        b_rs_d = b_meta.get("run_state") if isinstance(b_meta.get("run_state"), dict) else None
+        c_rs_d = c_meta.get("run_state") if isinstance(c_meta.get("run_state"), dict) else None
+        b_rs = str(b_rs_d.get("state") or "").strip().lower() if b_rs_d else ""
+        c_rs = str(c_rs_d.get("state") or "").strip().lower() if c_rs_d else ""
+        if b_rs in ("cold", "warm") and c_rs in ("cold", "warm") and b_rs != c_rs:
+            checks.append({
+                "level": "WARN",
+                "check": "run_state_mismatch",
+                "detail": (
+                    f"Server state differs: '{b_lbl}' ran {b_rs.upper()} vs '{c_lbl}' ran {c_rs.upper()}. "
+                    "Compare cold-vs-cold or warm-vs-warm (e.g. with --discard-first) for apples-to-apples results."
+                ),
+            })
+
         bp, cp = b_cmp.get("avg_prompt_tokens"), c_cmp.get("avg_prompt_tokens")
         if bp and cp:
             diff_pct = abs(cp - bp) / max(1.0, bp) * 100.0
@@ -391,8 +405,13 @@ def _wrap_finding(badge: str, area: str, message: str, *, width: int, st_c: _Sty
     """Word-wrap diagnostic lines with a clean hanging indent (no mid-word breaks)."""
     lead_plain = f"  [MEDIUM] ({area}) "
     indent_w = 4 if width < 56 else 12
-    avail_first = max(20, width - len(lead_plain))
     avail_cont = max(20, width - indent_w)
+    if width - len(lead_plain) < 16:
+        out = [ansi_truncate(f"  {badge} {st_c.dim('(' + area + ')')}", width)]
+        for chunk in textwrap.wrap(message, width=avail_cont):
+            out.append(" " * indent_w + chunk)
+        return out
+    avail_first = width - len(lead_plain)
     wrapped = textwrap.wrap(message, width=avail_first, subsequent_indent="")
     if not wrapped:
         return [f"  {badge} {st_c.dim('(' + area + ')')}"]
@@ -631,6 +650,21 @@ def _matrix_decode_lookups(
     return by_tok, by_lbl
 
 
+def _extract_run_state(meta: dict[str, Any] | None) -> tuple[str, str, str] | None:
+    """Return (STATE_UPPER, detail, source) when meta['run_state'] is 'cold' or 'warm'."""
+    if not isinstance(meta, dict):
+        return None
+    rs = meta.get("run_state")
+    if not isinstance(rs, dict):
+        return None
+    st = str(rs.get("state") or "").strip().lower()
+    if st not in ("cold", "warm"):
+        return None
+    detail = str(rs.get("detail") or "").strip()
+    source = str(rs.get("source") or "").strip()
+    return st.upper(), detail, source
+
+
 def _format_canary_label(canary: dict[str, Any]) -> tuple[str, bool]:
     passed = bool(canary.get("passed"))
     total = int(canary.get("total_probes") or 0)
@@ -752,7 +786,16 @@ def format_single_summary(
         f"{st_c.wrap(eng.upper(), _BOLD, eng_col)}{partial_hdr_badge}",
     ]
     lines: list[str] = _wrap_parts("", hdr_parts, width=bar_w, sep=pipe_sep, cont_indent="  ")
-    meta_styled = [st_c.dim(p) for p in meta_line_parts] + meta_extras
+    rs_info = _extract_run_state(meta)
+    rs_meta_items: list[str] = []
+    if rs_info is not None:
+        rs_tag, rs_detail, _rs_src = rs_info
+        rs_col = _BRIGHT_CYAN if rs_tag == "COLD" else _YELLOW
+        rs_styled = st_c.wrap(rs_tag, _BOLD, rs_col)
+        if rs_detail:
+            rs_styled = f"{rs_styled} {st_c.dim('(' + rs_detail + ')')}"
+        rs_meta_items.append(ansi_truncate(rs_styled, bar_w))
+    meta_styled = rs_meta_items + [st_c.dim(p) for p in meta_line_parts] + meta_extras
     lines.extend(_wrap_parts("", meta_styled, width=bar_w, sep=dot_sep, cont_indent="  "))
 
     # Full-Diagnostic Suite Scorecard (when mode == "suite")
@@ -1827,6 +1870,15 @@ def _format_share_card(
             ab_card_txt += f" {st_c.dim('·')} active {st_c.bold(str(post_slots))} {badge_txt}"
         out.append(_box_row(f"{st_c.dim('Aborts  ')} {ab_card_txt}"))
 
+    rs_card = _extract_run_state(meta)
+    if rs_card is not None:
+        rs_tag, rs_detail, _rs_src = rs_card
+        rs_col = _BRIGHT_CYAN if rs_tag == "COLD" else _YELLOW
+        rs_txt = st_c.wrap(rs_tag, _BOLD, rs_col)
+        if rs_detail:
+            rs_txt = f"{rs_txt} {st_c.dim('(' + rs_detail + ')')}"
+        out.append(_box_row(f"{st_c.dim('State   ')} {rs_txt}"))
+
     avg_in_s = _fmt_short_tok(cmp_d.get("avg_prompt_tokens"))
     avg_out_s = _fmt_short_tok(cmp_d.get("avg_completion_tokens"))
     eos_v = cmp_d.get("early_eos_pct")
@@ -2050,6 +2102,21 @@ def format_comparison(
             else:
                 stab_cells.append("-")
         rows.append(("Stability (1st→last, CV)", stab_cells, "-", "neutral"))
+
+    run_states = [_extract_run_state(a.get("meta")) for a in artifacts]
+    if any(rs is not None for rs in run_states):
+        rs_cells: list[str] = []
+        for rs in run_states:
+            if rs is None:
+                rs_cells.append("-")
+            else:
+                rs_tag, _rs_det, rs_src = rs
+                rs_cells.append("WARM (-R1)" if rs_src == "discard_first" else rs_tag)
+        rs_delta, rs_sent = "-", "neutral"
+        if len(run_states) == 2 and run_states[0] is not None and run_states[1] is not None:
+            if run_states[0][0] != run_states[1][0]:
+                rs_delta, rs_sent = "MISMATCH", "bad"
+        rows.append(("Server state", rs_cells, rs_delta, rs_sent))
 
     ep_hosts = [format_endpoint_host((a.get("meta") or {}).get("base_url")) for a in artifacts]
     if any(ep_hosts):

@@ -42,6 +42,32 @@ def _esc(text: Any) -> str:
     return html.escape(str(text), quote=True)
 
 
+def _run_state_info(meta: dict[str, Any] | None) -> tuple[str, str] | None:
+    """Return ('COLD'|'WARM', detail) when meta['run_state'] is known, else None."""
+    if not isinstance(meta, dict):
+        return None
+    rs = meta.get("run_state")
+    if not isinstance(rs, dict):
+        return None
+    st = str(rs.get("state") or "").strip().lower()
+    if st not in ("cold", "warm"):
+        return None
+    return st.upper(), str(rs.get("detail") or "").strip()
+
+
+def _run_state_pill_html(meta: dict[str, Any] | None, *, include_detail: bool = False) -> str:
+    info = _run_state_info(meta)
+    if info is None:
+        return ""
+    tag, detail = info
+    cls = "state-cold" if tag == "COLD" else "state-warm"
+    title_attr = f' title="{_esc(detail)}"' if detail else ""
+    pill = f'<span class="state-badge {cls}"{title_attr}>{_esc(tag)}</span>'
+    if include_detail and detail:
+        return f'{pill} <span class="muted">({_esc(detail)})</span>'
+    return pill
+
+
 def _tip_attr(parts: list[str]) -> str:
     """Join tooltip lines with ' | ' and HTML-attribute escape safely."""
     return _esc(" | ".join(p for p in parts if p))
@@ -2465,6 +2491,16 @@ _REPORT_CSS = """  :root {
     display: inline-block; font-size: 10px; font-weight: 700; padding: 1px 6px;
     border-radius: 4px; background: rgba(56, 189, 248, 0.16); color: #7dd3fc; margin-left: 6px;
   }
+  .state-badge {
+    display: inline-block; font-size: 10px; font-weight: 700; letter-spacing: 0.04em;
+    padding: 1px 6px; border-radius: 4px; vertical-align: middle;
+  }
+  .state-cold {
+    background: rgba(56, 189, 248, 0.18); color: #7dd3fc; border: 1px solid rgba(56, 189, 248, 0.35);
+  }
+  .state-warm {
+    background: rgba(245, 158, 11, 0.18); color: #fcd34d; border: 1px solid rgba(245, 158, 11, 0.35);
+  }
   .agg-row td { background: rgba(56, 189, 248, 0.06); border-bottom: 1px solid #2b3b54; }
   .rep-row td:first-child { color: #f8fafc; font-weight: 600; }
   .chart-svg { width: 100%; height: auto; display: block; }
@@ -2599,9 +2635,11 @@ def render_html_report(artifacts: list[dict[str, Any]]) -> str:
         if hw:
             detail_parts.append(hw)
         detail_str = " · ".join(_esc(p) for p in detail_parts)
+        rs_pill = _run_state_pill_html(meta)
+        rs_html = f" {rs_pill}" if rs_pill else ""
         legend_pills.append(
             f'<span class="legend-pill"><span class="swatch" style="background:{color}"></span>'
-            f'{_esc(meta["label"])} <span class="muted">({detail_str})</span></span>'
+            f'{_esc(meta["label"])} <span class="muted">({detail_str})</span>{rs_html}</span>'
         )
         note = str(meta.get("notes") or "").strip()
         if note:
@@ -2868,6 +2906,25 @@ def render_html_report(artifacts: list[dict[str, Any]]) -> str:
                 can_tds.append("<td>-</td>")
         tr_rows.append(f'<tr><td>Canary integrity</td>{"".join(can_tds)}</tr>')
 
+    run_state_infos = [_run_state_info(a.get("meta")) for a in artifacts]
+    if any(info is not None for info in run_state_infos):
+        rs_tds: list[str] = []
+        for a, info in zip(artifacts, run_state_infos):
+            if info is None:
+                rs_tds.append("<td>-</td>")
+            else:
+                rs_tds.append(f'<td>{_run_state_pill_html(a.get("meta"), include_detail=True)}</td>')
+        if len(artifacts) == 2:
+            if (
+                run_state_infos[0] is not None
+                and run_state_infos[1] is not None
+                and run_state_infos[0][0] != run_state_infos[1][0]
+            ):
+                rs_tds.append('<td><span class="delta-badge badge-bad">MISMATCH</span></td>')
+            else:
+                rs_tds.append("<td>-</td>")
+        tr_rows.append(f'<tr><td>Server state</td>{"".join(rs_tds)}</tr>')
+
     sanity_sections = [sec for a in artifacts if (sec := _render_sanity_canary_section(a))]
     abort_sections = [sec for a in artifacts if (sec := _render_abort_resilience_section(a))]
 
@@ -3055,12 +3112,18 @@ def render_html_report(artifacts: list[dict[str, Any]]) -> str:
         thinking_note = ""
     ep_host0 = format_endpoint_host((artifacts[0].get("meta") or {}).get("base_url"))
     ep_note = f"Endpoint: {ep_host0} · " if ep_host0 else ""
+    rs0_info = _run_state_info(artifacts[0].get("meta")) if len(artifacts) == 1 else None
+    if rs0_info is not None:
+        rs0_tag, rs0_det = rs0_info
+        rs_note = f" · State: {rs0_tag} ({rs0_det})" if rs0_det else f" · State: {rs0_tag}"
+    else:
+        rs_note = ""
     meta_subtitle = (
         f"{ep_note}"
         f"Scenario: {cfg0['scenario_name']} ({cfg0['mode']}) · "
         f"Seed: {cfg0['seed']} · Fingerprint: {cfg0['workload_fingerprint']} · "
         f"Window: {p0['measure_seconds']}s{partial_note}{transport_note}{trace_note}{corpus_note} · "
-        f"SLO: {slo_display}{sizing_note}{thinking_note}"
+        f"SLO: {slo_display}{sizing_note}{thinking_note}{rs_note}"
     )
 
     # Diagnostics & internals wrappers with anchor IDs
@@ -3274,6 +3337,7 @@ def _extract_trend_points(artifacts: list[dict[str, Any]]) -> list[dict[str, Any
         scenario = str(cfg.get("scenario_name") or "-")
         model = str(meta.get("model") or "-")
         fp = str(cfg.get("workload_fingerprint") or "-")
+        rs_pt = _run_state_info(meta)
 
         points.append({
             "run_idx": idx,
@@ -3286,6 +3350,8 @@ def _extract_trend_points(artifacts: list[dict[str, Any]]) -> list[dict[str, Any
             "scenario": scenario,
             "model": model,
             "fp": fp,
+            "run_state": rs_pt[0] if rs_pt is not None else "",
+            "run_state_detail": rs_pt[1] if rs_pt is not None else "",
             "output_tok_s": _opt_float(tp.get("in_window_output_tok_s")),
             "prefill_tok_s": _opt_float(tp.get("in_window_prefill_tok_s")),
             "user_p50": _opt_float((tp.get("user_decode_tok_s") or {}).get("p50")),
@@ -3441,9 +3507,15 @@ def _svg_trend_throughput_chart(points: list[dict[str, Any]]) -> str:
         prev_out = points[i - 1]["output_tok_s"] if i > 0 else None
         d_prev = _delta_text(prev_out, pt["output_tok_s"]) if i > 0 else ""
         out_line = f"Output: {_fmt(pt['output_tok_s'], 1, ' tok/s')}" + (f" ({d_prev} vs prev)" if d_prev and d_prev != "-" else "")
+        rs_tip = (
+            f"State: {pt['run_state']}" + (f" ({pt['run_state_detail']})" if pt.get("run_state_detail") else "")
+            if pt.get("run_state")
+            else ""
+        )
         tip = _tip_attr([
             f"Run #{pt['run_idx']} — {pt['label']}",
             f"Time: {pt['time_utc']} UTC" if pt["time_utc"] != "-" else "",
+            rs_tip,
             out_line,
             f"Prefill: {_fmt(pt['prefill_tok_s'], 0, ' tok/s')}",
             f"{pt['endpoint']} · {pt['scenario']}",
@@ -3972,11 +4044,19 @@ def render_trend_html_report(artifacts: list[dict[str, Any]], *, title: str | No
         else:
             badge_prev = _delta_badge(points[i - 1]["output_tok_s"], pt["output_tok_s"], lower_is_better=False)
             delta_td = badge_prev if badge_prev else '<span class="muted">-</span>'
+        rs_tag_pt = str(pt.get("run_state") or "")
+        if rs_tag_pt in ("COLD", "WARM"):
+            rs_cls_pt = "state-cold" if rs_tag_pt == "COLD" else "state-warm"
+            rs_det_pt = str(pt.get("run_state_detail") or "")
+            rs_title_pt = f' title="{_esc(rs_det_pt)}"' if rs_det_pt else ""
+            rs_badge_td = f' <span class="state-badge {rs_cls_pt}"{rs_title_pt}>{_esc(rs_tag_pt)}</span>'
+        else:
+            rs_badge_td = ""
         ledger_rows.append(
             f"<tr>"
             f"<td>{pt['run_idx']}</td>"
             f'<td class="tl">{_esc(pt["time_utc"])}</td>'
-            f'<td class="tl"><strong>{_esc(pt["label"])}</strong></td>'
+            f'<td class="tl"><strong>{_esc(pt["label"])}</strong>{rs_badge_td}</td>'
             f'<td class="tl">{_esc(pt["endpoint"])}</td>'
             f'<td class="tl">{_esc(pt["scenario"])}</td>'
             f"<td>{_fmt(pt['output_tok_s'], 1)}</td>"

@@ -70,6 +70,134 @@ def parse_prometheus_text(text: str) -> list[tuple[str, dict[str, str], float]]:
     return out
 
 
+def _fmt_compact_count(n: int) -> str:
+    if n >= 1_000_000:
+        return f"{n / 1_000_000:.1f}M"
+    if n >= 1_000:
+        return f"{n / 1_000:.1f}K"
+    return f"{n:,}"
+
+
+def capture_pre_run_state(client: OpenAISSEClient) -> dict[str, Any]:
+    """Snapshot server activity/cache counters BEFORE any benchmark or calibration request.
+
+    Returns a JSON-serializable dict describing whether the server started COLD
+    (fresh boot, 0 prior requests/tokens, empty KV cache) or WARM (prior traffic
+    or cached KV pages). Always read-only and non-fatal.
+    """
+    try:
+        status, payload = client.get_json(f"{client.metrics_path}?format=json", timeout=2.0)
+        if status == 200 and isinstance(payload, dict) and all(k in payload for k in _FLARE_SENTINEL_KEYS):
+            completed = max(0, int(payload.get("completed") or 0))
+            prefill_tok = max(0, int(payload.get("prefill_tokens") or 0))
+            gen_tok = max(0, int(payload.get("generated_tokens") or 0))
+            reused_tok = max(0, int(payload.get("reused_tokens") or 0))
+            host_reused = max(0, int(payload.get("host_reused_tokens") or 0))
+            host_mem_rec = max(0, int(payload.get("host_memory_records") or 0))
+            host_disk_rec = max(0, int(payload.get("host_disk_records") or 0))
+            total_tok = prefill_tok + gen_tok + reused_tok + host_reused
+            kv = flare_kv_stats(payload)
+            kv_alloc = kv.get("allocated_pct")
+            kv_cached = kv.get("cached_tail_pct")
+            is_cold = (
+                completed == 0
+                and total_tok == 0
+                and (kv_cached is None or kv_cached < 1.0)
+                and (kv_alloc is None or kv_alloc < 2.0)
+                and host_mem_rec == 0
+                and host_disk_rec == 0
+            )
+            if is_cold:
+                state = "cold"
+                detail = "fresh boot · 0 prior reqs"
+            else:
+                state = "warm"
+                parts: list[str] = []
+                if kv_cached is not None and kv_cached >= 1.0:
+                    parts.append(f"{kv_cached:.0f}% KV cached")
+                elif kv_alloc is not None and kv_alloc >= 2.0:
+                    parts.append(f"{kv_alloc:.0f}% KV alloc")
+                if total_tok > 0:
+                    parts.append(f"{_fmt_compact_count(total_tok)} prior tok")
+                elif completed > 0:
+                    req_w = "req" if completed == 1 else "reqs"
+                    parts.append(f"{completed:,} prior {req_w}")
+                elif host_mem_rec > 0 or host_disk_rec > 0:
+                    parts.append(f"{host_mem_rec + host_disk_rec:,} host cache recs")
+                detail = " · ".join(parts) if parts else "prior server activity"
+            return {
+                "state": state,
+                "source": "flare_metrics",
+                "detail": detail,
+                "prior_completed": completed,
+                "prior_tokens": total_tok,
+                "prior_kv_alloc_pct": kv_alloc,
+                "prior_kv_cached_pct": kv_cached,
+            }
+    except Exception:
+        pass
+
+    try:
+        status, text = client.get_text(client.metrics_path, timeout=2.0)
+        if status == 200 and text:
+            rows = parse_prometheus_text(text)
+            if rows:
+                snap = TelemetrySidecar._extract_generic_prom(rows)
+                has_signal = any(
+                    k in snap
+                    for k in ("total_requests", "total_tokens", "prefix_cache_queries", "kv_cache_usage_ratio")
+                )
+                if has_signal:
+                    req_n = max(0, int(round(float(snap.get("total_requests") or 0.0))))
+                    tok_n = max(0, int(round(float(snap.get("total_tokens") or 0.0))))
+                    pq_n = max(0, int(round(float(snap.get("prefix_cache_queries") or 0.0))))
+                    kv_ratio = snap.get("kv_cache_usage_ratio")
+                    kv_pct = round(float(kv_ratio) * 100.0, 1) if kv_ratio is not None else None
+                    is_cold = (
+                        req_n == 0
+                        and tok_n == 0
+                        and pq_n == 0
+                        and (kv_pct is None or kv_pct < 2.0)
+                    )
+                    if is_cold:
+                        state = "cold"
+                        detail = "fresh boot · 0 prior reqs"
+                    else:
+                        state = "warm"
+                        parts = []
+                        if kv_pct is not None and kv_pct >= 2.0:
+                            parts.append(f"{kv_pct:.0f}% KV used")
+                        if tok_n > 0:
+                            parts.append(f"{_fmt_compact_count(tok_n)} prior tok")
+                        elif req_n > 0:
+                            req_w = "req" if req_n == 1 else "reqs"
+                            parts.append(f"{req_n:,} prior {req_w}")
+                        elif pq_n > 0:
+                            parts.append(f"{_fmt_compact_count(pq_n)} cache queries")
+                        detail = " · ".join(parts) if parts else "prior server activity"
+                    return {
+                        "state": state,
+                        "source": "prom_metrics",
+                        "detail": detail,
+                        "prior_completed": req_n if "total_requests" in snap else None,
+                        "prior_tokens": tok_n if "total_tokens" in snap else None,
+                        "prior_kv_alloc_pct": kv_pct,
+                        "prior_kv_cached_pct": None,
+                    }
+    except Exception:
+        pass
+
+    return {
+        "state": "unknown",
+        "source": "none",
+        "detail": "",
+        "prior_completed": None,
+        "prior_tokens": None,
+        "prior_kv_alloc_pct": None,
+        "prior_kv_cached_pct": None,
+    }
+
+
 def _server_root_prefix(metrics_path: str) -> str:
     if metrics_path.endswith("/metrics"):
         return metrics_path[: -len("/metrics")]
@@ -206,6 +334,17 @@ class TelemetrySidecar:
             "vllm:gpu_prefix_cache_queries_total": "prefix_cache_queries",
             "vllm:prefix_cache_queries_total": "prefix_cache_queries",
             "vllm:gpu_prefix_cache_queries": "prefix_cache_queries",
+            "vllm:prompt_tokens_total": "total_tokens",
+            "vllm:generation_tokens_total": "total_tokens",
+            "sglang:prompt_tokens_total": "total_tokens",
+            "sglang:generation_tokens_total": "total_tokens",
+            "llamacpp:prompt_tokens_total": "total_tokens",
+            "llamacpp:tokens_predicted_total": "total_tokens",
+            "vllm:request_success_total": "total_requests",
+            "sglang:num_requests_total": "total_requests",
+            "flare_completed_requests_total": "total_requests",
+            "flare_prefill_tokens_total": "total_tokens",
+            "flare_generated_tokens_total": "total_tokens",
         }
         ratio_wanted = {
             "vllm:gpu_cache_usage_perc",

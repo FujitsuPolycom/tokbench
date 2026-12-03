@@ -31,7 +31,13 @@ from .corpus import (
 )
 from .sanity import evaluate_canary_pair, run_canary_suite, summarize_sanity
 from .scenarios import assign_lanes, format_context_label
-from .telemetry import TelemetrySidecar, discover_model, flare_kv_stats, parse_prometheus_text
+from .telemetry import (
+    TelemetrySidecar,
+    capture_pre_run_state,
+    discover_model,
+    flare_kv_stats,
+    parse_prometheus_text,
+)
 from .tui import LiveMonitor
 
 SLO_TTFT_MS_BY_CLASS: dict[str, float] = {
@@ -2846,6 +2852,9 @@ def _run_benchmark_once(
             f"Could not auto-detect model from {client.origin}{client.models_path}; please pass --model <MODEL_ID>."
         )
 
+    # Snapshot cold/warm server state BEFORE calibration probe, canary, or warmup sends any request.
+    pre_run_state = capture_pre_run_state(client)
+
     stop_event = stop_early if stop_early is not None else threading.Event()
     calibrated_cpt: float | None = None
     initial_cpt = CHARS_PER_TOKEN
@@ -3759,6 +3768,17 @@ def _run_benchmark_once(
             primary_stage = matrix_fallback_stage
     else:
         primary_stage = stages[-1]
+
+    run_state = dict(pre_run_state)
+    if run_state.get("state") == "unknown":
+        p_diags = primary_stage.get("client_diagnostics") if isinstance(primary_stage, dict) else None
+        if isinstance(p_diags, list) and any(
+            isinstance(d, dict) and d.get("area") == "cold_cache_drift" for d in p_diags
+        ):
+            run_state["state"] = "cold"
+            run_state["source"] = "drift"
+            run_state["detail"] = "cold-cache ramp detected"
+
     art_config: dict[str, Any] = {
         "scenario_name": effective_scenario.get("name", "custom"),
         "scenario_description": effective_scenario.get("description", ""),
@@ -3828,6 +3848,7 @@ def _run_benchmark_once(
             "available_models": available_models,
             "server_capabilities": server_caps or None,
             "engine_detected": engine_detected,
+            "run_state": run_state,
             "hardware": hardware,
             "notes": notes,
             "client_host": socket.gethostname(),
@@ -3972,11 +3993,15 @@ def run_benchmark(
 
     total_wall_t0 = time.perf_counter()
     discarded_summary: dict[str, Any] | None = None
+    initial_pre_state: str | None = None
     if discard_first:
         if not use_tui and progress_cb is not None:
             sys.stderr.write("\r\x1b[K[tokbench] Running discarded warm-up trial (--discard-first)...\n")
             sys.stderr.flush()
         discarded_art = _run_benchmark_once(**common_kwargs, trial_tag="warmup-discard")
+        discarded_rs = (discarded_art.get("meta") or {}).get("run_state")
+        if isinstance(discarded_rs, dict) and discarded_rs.get("state") in ("cold", "warm"):
+            initial_pre_state = str(discarded_rs["state"])
         discarded_summary = _summarize_trial(discarded_art)
         if shared_stop.is_set():
             discarded_art["wall_elapsed_seconds"] = round(time.perf_counter() - total_wall_t0, 2)
@@ -4021,6 +4046,19 @@ def run_benchmark(
 
     base_artifact = measured_artifacts[rep_idx0]
     base_artifact["wall_elapsed_seconds"] = round(time.perf_counter() - total_wall_t0, 2)
+    if discard_first:
+        cur_rs = base_artifact["meta"].get("run_state")
+        updated_rs: dict[str, Any] = dict(cur_rs) if isinstance(cur_rs, dict) else {}
+        updated_rs["state"] = "warm"
+        updated_rs["source"] = "discard_first"
+        kv_c = updated_rs.get("prior_kv_cached_pct")
+        if isinstance(kv_c, (int, float)) and kv_c >= 1.0:
+            updated_rs["detail"] = f"Run 1 discarded · {kv_c:.0f}% KV cached"
+        else:
+            updated_rs["detail"] = "Run 1 discarded"
+        if initial_pre_state:
+            updated_rs["initial_state"] = initial_pre_state
+        base_artifact["meta"]["run_state"] = updated_rs
     if shared_stop.is_set():
         base_artifact["stopped_early"] = True
     base_artifact["repeats"] = {

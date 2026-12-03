@@ -39,6 +39,7 @@ class _MockServerState:
         inject_stall_s: float = 0.0,
         reject_stream_options: bool = False,
         use_reasoning_first: bool = True,
+        fresh_boot: bool = False,
     ) -> None:
         self.is_flare = is_flare
         self.model_id = model_id
@@ -47,6 +48,7 @@ class _MockServerState:
         self.inject_stall_s = inject_stall_s
         self.reject_stream_options = reject_stream_options
         self.use_reasoning_first = use_reasoning_first
+        self.fresh_boot = fresh_boot
         self.lock = threading.Lock()
         self.prefill_tokens = 0
         self.generated_tokens = 0
@@ -81,6 +83,18 @@ def _start_mock_server(state: _MockServerState) -> tuple[ThreadingHTTPServer, st
 
             if state.is_flare and self.path == "/metrics?format=json":
                 with state.lock:
+                    if state.fresh_boot:
+                        c_pages = 0 if state.completed == 0 else min(640, max(20, state.completed * 25))
+                        f_pages = max(0, 1000 - c_pages)
+                        h_hits = 0 if state.completed == 0 else 2
+                        h_reused = 0 if state.completed == 0 else 512
+                        h_mem = 0 if state.completed == 0 else 4
+                    else:
+                        c_pages = 640
+                        f_pages = 40
+                        h_hits = 2
+                        h_reused = 512
+                        h_mem = 4
                     snap = {
                         "prefill_tokens": state.prefill_tokens,
                         "generated_tokens": state.generated_tokens,
@@ -99,16 +113,16 @@ def _start_mock_server(state: _MockServerState) -> tuple[ThreadingHTTPServer, st
                         "replay_readiness_wait_ns": state.replay_readiness_wait_ns,
                         "replay_readiness_samples": state.verify_steps,
                         "reused_tokens": state.reused_tokens,
-                        "cached_pages": 640,
-                        "free_pages": 40,
+                        "cached_pages": c_pages,
+                        "free_pages": f_pages,
                         "total_pages": 1000,
                         "page_tokens": 64,
-                        "host_hits": 2,
-                        "host_reused_tokens": 512,
-                        "host_memory_records": 4,
+                        "host_hits": h_hits,
+                        "host_reused_tokens": h_reused,
+                        "host_memory_records": h_mem,
                         "host_disk_records": 0,
-                        "host_bytes_out": 1024 * 1024,
-                        "host_bytes_in": 512 * 1024,
+                        "host_bytes_out": 1024 * 1024 if h_mem else 0,
+                        "host_bytes_in": 512 * 1024 if h_mem else 0,
                         "decode_weight_bytes": 12_000_000_000,
                         "learned_drafter": True,
                     }
@@ -1215,7 +1229,7 @@ class TestTokbench(unittest.TestCase):
 
             txt = format_single_summary(art, color=False, width=100)
             self.assertIn("[PARTIAL]", txt)
-            self.assertIn("PARTIAL", txt.splitlines()[-7])  # bottom summary card top border
+            self.assertIn("PARTIAL", txt[txt.rfind("╭─"):])  # bottom summary card
             self.assertTrue(any(d["area"] == "stopped_early" for d in art["primary"]["client_diagnostics"]))
 
             html_out = render_html_report([art])
@@ -3851,6 +3865,202 @@ class TestTokbench(unittest.TestCase):
         finally:
             srv.shutdown()
             srv.server_close()
+
+    def test_tb2_cold_vs_warm_run_state_detection_and_audit(self) -> None:
+        from tokbench.client import OpenAISSEClient
+        from tokbench.report import render_trend_html_report
+        from tokbench.telemetry import capture_pre_run_state
+
+        sc = load_scenario("mixed-c4")
+        sc["stagger_seconds"] = 0.0
+
+        # 1. Fresh-boot Flare server: Run 1 must record COLD (even with strict calibration probe!),
+        #    and Run 2 immediately afterward on the same server must record WARM.
+        flare_state = _MockServerState(
+            is_flare=True,
+            model_id="ColdWarmModel",
+            ttft_s=0.01,
+            itl_s=0.002,
+            fresh_boot=True,
+        )
+        srv_f, url_f = _start_mock_server(flare_state)
+        try:
+            art_cold = run_benchmark(
+                base_url=url_f,
+                scenario=sc,
+                label="run-cold",
+                concurrency_override=2,
+                warmup_override=0.1,
+                duration_override=0.6,
+                drain_override=0.8,
+                prompt_scale=0.04,
+                output_scale=0.06,
+                token_sizing="strict",
+            )
+            art_warm = run_benchmark(
+                base_url=url_f,
+                scenario=sc,
+                label="run-warm",
+                concurrency_override=2,
+                warmup_override=0.1,
+                duration_override=0.6,
+                drain_override=0.8,
+                prompt_scale=0.04,
+                output_scale=0.06,
+                token_sizing="strict",
+            )
+        finally:
+            srv_f.shutdown()
+            srv_f.server_close()
+
+        rs_cold = art_cold["meta"].get("run_state") or {}
+        rs_warm = art_warm["meta"].get("run_state") or {}
+        self.assertEqual(rs_cold.get("state"), "cold")
+        self.assertEqual(rs_cold.get("source"), "flare_metrics")
+        self.assertEqual(rs_cold.get("prior_completed"), 0)
+        self.assertEqual(rs_warm.get("state"), "warm")
+        self.assertEqual(rs_warm.get("source"), "flare_metrics")
+        self.assertGreater(int(rs_warm.get("prior_completed") or 0), 0)
+        self.assertGreater(int(rs_warm.get("prior_tokens") or 0), 0)
+
+        # 2. Generic server (no /metrics): plain run -> unknown; --discard-first -> warm (Run 1 discarded)
+        gen_state = _MockServerState(is_flare=False, model_id="ColdWarmModel", ttft_s=0.01, itl_s=0.002)
+        srv_g, url_g = _start_mock_server(gen_state)
+        try:
+            art_gen = run_benchmark(
+                base_url=url_g,
+                scenario=sc,
+                label="run-generic",
+                concurrency_override=2,
+                warmup_override=0.05,
+                duration_override=0.4,
+                drain_override=0.6,
+                prompt_scale=0.04,
+                output_scale=0.06,
+            )
+            art_disc = run_benchmark(
+                base_url=url_g,
+                scenario=sc,
+                label="run-discard-first",
+                concurrency_override=2,
+                warmup_override=0.05,
+                duration_override=0.4,
+                drain_override=0.6,
+                prompt_scale=0.04,
+                output_scale=0.06,
+                discard_first=True,
+            )
+        finally:
+            srv_g.shutdown()
+            srv_g.server_close()
+
+        self.assertEqual((art_gen["meta"].get("run_state") or {}).get("state"), "unknown")
+        rs_disc = art_disc["meta"].get("run_state") or {}
+        self.assertEqual(rs_disc.get("state"), "warm")
+        self.assertEqual(rs_disc.get("source"), "discard_first")
+        self.assertIn("Run 1 discarded", str(rs_disc.get("detail") or ""))
+
+        # 3. Prometheus vLLM-style server: cold vs warm classification
+        prom_payload = [
+            "# TYPE vllm:prompt_tokens_total counter\n"
+            "vllm:prompt_tokens_total 0\n"
+            "vllm:generation_tokens_total 0\n"
+            "vllm:request_success_total 0\n"
+            "vllm:gpu_cache_usage_perc 0.0\n"
+        ]
+
+        class PromHandler(BaseHTTPRequestHandler):
+            def log_message(self, _fmt: str, *_args: Any) -> None:
+                return
+
+            def do_GET(self) -> None:
+                if self.path == "/metrics":
+                    data = prom_payload[0].encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/plain")
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+                    return
+                self.send_response(404)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+        prom_srv = ThreadingHTTPServer(("127.0.0.1", 0), PromHandler)
+        prom_port = prom_srv.server_address[1]
+        prom_t = threading.Thread(target=prom_srv.serve_forever, daemon=True)
+        prom_t.start()
+        try:
+            p_client = OpenAISSEClient(f"http://127.0.0.1:{prom_port}/v1")
+            try:
+                st_p_cold = capture_pre_run_state(p_client)
+                self.assertEqual(st_p_cold["state"], "cold")
+                self.assertEqual(st_p_cold["source"], "prom_metrics")
+                prom_payload[0] = (
+                    "vllm:prompt_tokens_total 125000\n"
+                    "vllm:generation_tokens_total 45000\n"
+                    "vllm:request_success_total 42\n"
+                    "vllm:gpu_cache_usage_perc 0.38\n"
+                )
+                st_p_warm = capture_pre_run_state(p_client)
+                self.assertEqual(st_p_warm["state"], "warm")
+                self.assertEqual(st_p_warm["source"], "prom_metrics")
+                self.assertIn("38% KV used", st_p_warm["detail"])
+                self.assertIn("170.0K prior tok", st_p_warm["detail"])
+            finally:
+                p_client.close()
+        finally:
+            prom_srv.shutdown()
+            prom_srv.server_close()
+
+        # 4. Results Cube + single summary + strict width invariants (48..140 cols)
+        for art, expected_tag in (
+            (art_cold, "COLD"),
+            (art_warm, "WARM"),
+            (art_disc, "WARM"),
+        ):
+            txt76 = format_single_summary(art, color=False, width=76)
+            box_start = txt76.rfind("╭─")
+            self.assertGreater(box_start, 0)
+            cube = txt76[box_start:]
+            self.assertIn("State", cube)
+            self.assertIn(expected_tag, cube)
+            for w in (48, 60, 76, 140):
+                cap = min(w, 76)
+                out_w = format_single_summary(art, color=False, width=w)
+                for ln in out_w.splitlines():
+                    self.assertLessEqual(ansi_visible_len(ln), cap, f"state summary w={w} overflow: {ln!r}")
+
+        # Generic unknown run should omit State row cleanly
+        gen_txt = format_single_summary(art_gen, color=False, width=76)
+        self.assertNotIn("State   ", gen_txt[gen_txt.rfind("╭─"):])
+
+        # 5. Comparability audit warns on COLD vs WARM, stays quiet on COLD vs unknown
+        audit_cw = audit_comparability([art_cold, art_warm])
+        self.assertTrue(any(c["check"] == "run_state_mismatch" and c["level"] == "WARN" for c in audit_cw))
+        audit_cg = audit_comparability([art_cold, art_gen])
+        self.assertFalse(any(c["check"] == "run_state_mismatch" for c in audit_cg))
+
+        # 6. Comparison table + HTML report + Trend dashboard surface COLD/WARM cleanly
+        cmp_txt = format_comparison([art_cold, art_warm], color=False, width=84)
+        self.assertIn("Server state", cmp_txt)
+        self.assertIn("COLD", cmp_txt)
+        self.assertIn("WARM", cmp_txt)
+        self.assertIn("MISMATCH", cmp_txt)
+        for w in (48, 60, 76, 100, 140):
+            cmp_w = format_comparison([art_cold, art_warm], color=False, width=w)
+            for ln in cmp_w.splitlines():
+                self.assertLessEqual(ansi_visible_len(ln), w, f"state compare w={w} overflow: {ln!r}")
+
+        html_cmp = render_html_report([art_cold, art_warm])
+        self.assertIn("state-cold", html_cmp)
+        self.assertIn("state-warm", html_cmp)
+        self.assertIn("Server state", html_cmp)
+        self.assertIn("run_state_mismatch", html_cmp)
+
+        html_trend = render_trend_html_report([art_cold, art_warm])
+        self.assertIn("state-cold", html_trend)
+        self.assertIn("state-warm", html_trend)
 
 
 if __name__ == "__main__":
