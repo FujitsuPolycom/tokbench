@@ -429,15 +429,16 @@ def _box_lines(title: str, body_lines: list[str], *, width: int, st_c: _Style) -
 
 def _wrap_finding(badge: str, area: str, message: str, *, width: int, st_c: _Style) -> list[str]:
     """Word-wrap diagnostic lines with a clean hanging indent (no mid-word breaks)."""
-    lead_plain = f"  [MEDIUM] ({area}) "
+    badge_w = max(8, ansi_visible_len(badge))
+    lead_len = 2 + badge_w + 2 + len(area) + 2  # "  " + badge + " (" + area + ") "
     indent_w = 4 if width < 56 else 12
     avail_cont = max(20, width - indent_w)
-    if width - len(lead_plain) < 16:
+    if width - lead_len < 16:
         out = [ansi_truncate(f"  {badge} {st_c.dim('(' + area + ')')}", width)]
         for chunk in textwrap.wrap(message, width=avail_cont):
             out.append(" " * indent_w + chunk)
         return out
-    avail_first = width - len(lead_plain)
+    avail_first = width - lead_len
     wrapped = textwrap.wrap(message, width=avail_first, subsequent_indent="")
     if not wrapped:
         return [f"  {badge} {st_c.dim('(' + area + ')')}"]
@@ -1607,6 +1608,42 @@ def format_single_summary(
                 lead_e = f"  {st_c.wrap('✗', _RED)} " if idx_e == 0 else "    "
                 lines.append(f"{lead_e}{chunk}")
 
+    sv_sec = artifact.get("stress_verdict") if isinstance(artifact.get("stress_verdict"), dict) else None
+    if sv_sec is not None:
+        lines.append("")
+        lines.append(st_c.section("Chaos Stress Survival & Leak Audit"))
+        sv_v = str(sv_sec.get("verdict") or "SURVIVED")
+        sv_lbl = sv_v.replace("_", " ")
+        sv_col = _GREEN if sv_v == "SURVIVED" else (_YELLOW if sv_v == "WARN" else _RED)
+        sv_cnt = sv_sec.get("summary_counts") or {}
+        sv_head_detail = (
+            f"{int(sv_cnt.get('passed') or 0)}/{int(sv_cnt.get('total_checks') or 0)} checks passed · "
+            f"{int(sv_cnt.get('total_requests_ok') or 0):,} ok · "
+            f"{int(sv_cnt.get('total_client_aborts') or 0):,} aborts · "
+            f"{int(sv_cnt.get('total_unexpected_errors') or 0):,} err"
+        )
+        sv_badge = st_c.wrap(f"[{sv_lbl}]", _BOLD, sv_col)
+        lines.extend(_wrap_finding(sv_badge, "verdict", sv_head_detail, width=bar_w, st_c=st_c))
+        sv_prof = str(sv_sec.get("profile_summary") or "").strip()
+        if sv_prof:
+            for pi, pchunk in enumerate(textwrap.wrap(f"Auto-sized: {sv_prof}", width=max(20, bar_w - 2))):
+                lines.append("  " + st_c.dim(pchunk))
+        for chk in sv_sec.get("checks") or []:
+            if not isinstance(chk, dict):
+                continue
+            cst = str(chk.get("status") or "PASS").upper()
+            ccol = _GREEN if cst == "PASS" else (_YELLOW if cst == "WARN" else _RED)
+            cbadge = st_c.wrap(f"[{cst:<4}]", _BOLD, ccol)
+            lines.extend(
+                _wrap_finding(
+                    cbadge,
+                    str(chk.get("name") or "check"),
+                    str(chk.get("detail") or ""),
+                    width=bar_w,
+                    st_c=st_c,
+                )
+            )
+
     # Compact, screenshot-ready Summary Card at the bottom of the final page
     lines.append("")
     lines.extend(_format_share_card(artifact, st_c=st_c, width=bar_w))
@@ -2144,6 +2181,24 @@ def _format_share_card(
             badge_txt = st_c.wrap("[LEAK SUSPECTED]", _BOLD, _RED) if leak else st_c.wrap("[NO LEAK]", _BOLD, _GREEN)
             ab_card_txt += f" {st_c.dim('·')} active {st_c.bold(str(post_slots))} {badge_txt}"
         out.append(_box_row(f"{st_c.dim('Aborts  ')} {ab_card_txt}"))
+
+    sv_card = artifact.get("stress_verdict") if isinstance(artifact.get("stress_verdict"), dict) else None
+    if sv_card is not None:
+        sv_v = str(sv_card.get("verdict") or "SURVIVED")
+        sv_cnt = sv_card.get("summary_counts") or {}
+        sv_col = _GREEN if sv_v == "SURVIVED" else (_YELLOW if sv_v == "WARN" else _RED)
+        sv_lbl = sv_v.replace("_", " ")
+        sv_det = (
+            f"{int(sv_cnt.get('passed') or 0)}/{int(sv_cnt.get('total_checks') or 0)} checks · "
+            f"{int(sv_cnt.get('total_client_aborts') or 0)} aborts · "
+            f"{int(sv_cnt.get('total_unexpected_errors') or 0)} err"
+        )
+        out.append(
+            _box_row(
+                f"{st_c.dim('Survival')} {st_c.wrap(sv_lbl, _BOLD, sv_col)} "
+                f"{st_c.dim('(' + sv_det + ')')}"
+            )
+        )
 
     rs_card = _extract_run_state(meta)
     if rs_card is not None:

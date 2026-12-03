@@ -471,8 +471,13 @@ CANARY_PROBES: list[dict[str, Any]] = [
 ]
 
 
-def run_canary_suite(client: OpenAISSEClient, model: str) -> list[dict[str, Any]]:
-    """Run deterministic T=0 objective canary probes before or after benchmark load."""
+def run_canary_suite(
+    client: OpenAISSEClient,
+    model: str,
+    *,
+    min_temperature: float = 0.0,
+) -> list[dict[str, Any]]:
+    """Run deterministic objective canary probes before or after benchmark load."""
     results: list[dict[str, Any]] = []
     has_temp = hasattr(client, "temperature")
     has_seed = hasattr(client, "seed")
@@ -480,7 +485,7 @@ def run_canary_suite(client: OpenAISSEClient, model: str) -> list[dict[str, Any]
     orig_seed = getattr(client, "seed", None)
     try:
         if has_temp:
-            client.temperature = 0.0
+            client.temperature = max(0.0, float(min_temperature))
         if has_seed and orig_seed is None:
             client.seed = 42
 

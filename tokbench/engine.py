@@ -32,10 +32,18 @@ from .corpus import (
 from .flare_diag import build_flare_suite_synthesis
 from .sanity import evaluate_canary_pair, run_canary_suite, summarize_sanity
 from .scenarios import assign_lanes, format_context_label
+from .stress import (
+    ChaosSamplingFuzzer,
+    build_auto_sized_stress_plan,
+    evaluate_stress_survival,
+    resolve_sampling_bounds,
+)
 from .telemetry import (
     TelemetrySidecar,
+    capture_post_drain_health,
     capture_pre_run_state,
     discover_model,
+    fetch_flare_prom_snapshot,
     flare_kv_stats,
     parse_prometheus_text,
 )
@@ -519,6 +527,46 @@ def build_suite_scorecard(stages: list[dict[str, Any]]) -> list[dict[str, Any]]:
             elif err_pct >= 1.0 or stalled_pct >= 25.0 or slo_pct < 50:
                 grade = "WEAK"
             note = f"{out_s:,.0f} tok/s · stalled {stalled_pct:.1f}% · inter TTFT p99 {inter_t99:.0f}ms · SLO {slo_pct:.0f}%"
+        elif name in ("wave-fuzz", "kv-thrash"):
+            ar = st.get("abort_resilience") if isinstance(st.get("abort_resilience"), dict) else {}
+            san = st.get("sanity") if isinstance(st.get("sanity"), dict) else {}
+            ab_n = int(ar.get("aborted_count") or 0)
+            bad_s = (
+                int(san.get("loop_count") or 0)
+                + int(san.get("garbled_count") or 0)
+                + int(san.get("empty_count") or 0)
+            )
+            pk_kv = (
+                tel.get("peak_kv_allocated_pct")
+                if tel.get("peak_kv_allocated_pct") is not None
+                else tel.get("peak_kv_usage_pct")
+            )
+            if err_pct == 0 and bad_s == 0 and not ar.get("leak_suspected"):
+                grade = "STRONG"
+            elif err_pct > 0 or bad_s > 0 or ar.get("leak_suspected"):
+                grade = "WEAK"
+            kv_txt = f" · KV {float(pk_kv):.0f}%" if pk_kv is not None else ""
+            note = f"{out_s:,.0f} tok/s · {ab_n} aborts · {cmp_d['errors']} err · {bad_s} bad{kv_txt}"
+        elif name == "grammar-storm":
+            san = st.get("sanity") if isinstance(st.get("sanity"), dict) else {}
+            j_chk = int(san.get("json_checked") or 0)
+            j_ok = int(san.get("json_valid_count") or 0)
+            t_chk = int(san.get("tool_checked") or 0)
+            t_ok = int(san.get("tool_valid_count") or 0)
+            t_lk = int(san.get("tool_leak_count") or 0)
+            j_pct = (j_ok / j_chk * 100.0) if j_chk > 0 else 100.0
+            t_pct = (t_ok / t_chk * 100.0) if t_chk > 0 else 100.0
+            if err_pct == 0 and t_lk == 0 and j_pct >= 98.0 and t_pct >= 98.0:
+                grade = "STRONG"
+            elif err_pct > 0 or t_lk > 0 or j_pct < 85.0 or t_pct < 85.0:
+                grade = "WEAK"
+            note = f"JSON {j_pct:.0f}% · Tool {t_pct:.0f}% · {t_lk} leaks · {cmp_d['errors']} err"
+        elif name == "recovery-check":
+            if err_pct == 0 and stalled_pct < 5.0 and ttft_p50 <= 1200:
+                grade = "STRONG"
+            elif err_pct > 0 or stalled_pct >= 12.0 or ttft_p50 >= 2500:
+                grade = "WEAK"
+            note = f"TTFT p50 {ttft_p50:.0f}ms · user {usr_p50:.1f} tok/s · stalled {stalled_pct:.1f}% · {cmp_d['errors']} err"
         else:
             note = f"{out_s:,.0f} tok/s · TTFT p50 {ttft_p50:.0f}ms · SLO {slo_pct:.0f}%"
 
@@ -1806,6 +1854,7 @@ def _run_closed_loop_stage(
     initial_chars_per_token: float = CHARS_PER_TOKEN,
     calibrate_during_warmup: bool = False,
     calibrated_cpt_out: list[float | None] | None = None,
+    sampling_fuzzer: Any = None,
 ) -> dict[str, Any]:
     lane_classes = assign_lanes(scenario["classes"], concurrency)
     min_c_ratio = scenario.get("min_concurrency_ratio")
@@ -1921,6 +1970,7 @@ def _run_closed_loop_stage(
                 abort_spec_fn=abort_spec_fn,
                 concurrency_wave=concurrency_wave,
                 random_class_pool=random_class_pool,
+                sampling_fuzzer=sampling_fuzzer,
             )
         except KeyboardInterrupt:
             interrupted = True
@@ -1957,6 +2007,7 @@ def _run_closed_loop_stage(
             think_rng = random.Random(seed ^ (lane_id * 0x9E3779B1))
             cls_rng = random.Random(seed ^ (lane_id * 0x517CC1B7) ^ 0xA5A5A5A5)
             active_cls: dict[str, Any] | None = None
+            seq_idx = 0
 
             while not drain_stop.is_set() and not hard_cancel.is_set():
                 now_dispatch = time.perf_counter()
@@ -2037,6 +2088,13 @@ def _run_closed_loop_stage(
                     spec = abort_spec_fn(req)
                     if spec is not None:
                         abort_ms, abort_chunks = spec
+                if sampling_fuzzer is not None:
+                    sampling_fuzzer.mutate_request(
+                        req,
+                        seq_index=seq_idx,
+                        will_abort=(abort_ms is not None or abort_chunks is not None),
+                    )
+                seq_idx += 1
 
                 try:
                     tok_cb = _on_tok if (monitor or checkpoint_seconds > 0) else None
@@ -2856,8 +2914,19 @@ def _run_benchmark_once(
     # Snapshot cold/warm server state BEFORE calibration probe, canary, or warmup sends any request.
     pre_run_state = capture_pre_run_state(client)
 
+    is_flare_target = (
+        pre_run_state.get("source") == "flare_metrics"
+        or str(server_caps.get("max_concurrency_source") or "").startswith("flare:")
+    )
+    init_sampling_bounds = resolve_sampling_bounds(server_caps, is_flare=is_flare_target)
+    canary_min_temp = float(init_sampling_bounds["canary_min_temp"])
+    if scenario.get("auto_size_stress") and temperature_override is None:
+        temperature = float(init_sampling_bounds["temp_min"])
+        client.temperature = temperature
+
     stop_event = stop_early if stop_early is not None else threading.Event()
     calibrated_cpt: float | None = None
+    cal_tok_s: float | None = None
     initial_cpt = CHARS_PER_TOKEN
     allow_calibration = (
         token_sizing == "strict"
@@ -2873,6 +2942,9 @@ def _run_benchmark_once(
                 cancel_event=stop_event,
                 capture_text=False,
             )
+            if cal_rec.status == "ok":
+                eff_cal_out = max(1, int(cal_rec.effective_completion_tokens or 1))
+                cal_tok_s = eff_cal_out / max(0.005, cal_rec.e2e_ms / 1000.0)
             if (
                 cal_rec.status == "ok"
                 and cal_rec.token_count_source == "usage"
@@ -2893,6 +2965,40 @@ def _run_benchmark_once(
         effective_scenario["concurrency"] = concurrency_override
     if rps_override is not None:
         effective_scenario["rps"] = rps_override
+
+    stress_profile: dict[str, Any] | None = None
+    effective_run_canary = bool(run_canary) or bool(effective_scenario.get("auto_canary"))
+    if effective_scenario.get("auto_size_stress") and mode == "suite":
+        init_flare_snap: dict[str, Any] | None = None
+        try:
+            st_fl, fl_data = client.get_json(f"{client.metrics_path}?format=json", timeout=2.0)
+            if st_fl == 200 and isinstance(fl_data, dict) and "total_pages" in fl_data:
+                init_flare_snap = fl_data
+        except Exception:
+            pass
+        effective_scenario, stress_profile = build_auto_sized_stress_plan(
+            server_caps=server_caps,
+            flare_metrics_snap=init_flare_snap,
+            cal_tok_s=cal_tok_s,
+            concurrency_override=concurrency_override,
+            duration_override=duration_override,
+            warmup_override=warmup_override,
+            drain_override=drain_override,
+            seed=seed,
+            base_scenario=effective_scenario,
+        )
+        if temperature_override is None:
+            temperature = float(effective_scenario["temperature"])
+            client.temperature = temperature
+        else:
+            effective_scenario["temperature"] = temperature
+        canary_min_temp = float(stress_profile["min_temperature"])
+        if not use_tui and progress_cb is not None:
+            sys.stderr.write(
+                f"\r\x1b[K[tokbench] Auto-sized stress-chaos ({stress_profile['source']}): "
+                f"{stress_profile['summary_line']}\n"
+            )
+            sys.stderr.flush()
 
     resolved_knee_start_rps: float | None = None
     resolved_knee_max_rps: float | None = None
@@ -3078,22 +3184,60 @@ def _run_benchmark_once(
     matrix_engine_detected: str = "generic"
     pre_canary: list[dict[str, Any]] | None = None
     post_canary: list[dict[str, Any]] | None = None
+    pre_prom_snap: list[tuple[str, dict[str, str], float]] | None = None
+    post_drain_health: dict[str, Any] | None = None
     try:
-        if run_canary and not stop_event.is_set():
-            pre_canary = run_canary_suite(client, resolved_model)
+        if effective_run_canary and not stop_event.is_set():
+            pre_canary = run_canary_suite(client, resolved_model, min_temperature=canary_min_temp)
+
+        if effective_scenario.get("auto_size_stress") and not stop_event.is_set():
+            pre_prom_snap = fetch_flare_prom_snapshot(client, timeout=2.0)
 
         if mode == "suite":
             suite_stages = effective_scenario["suite_stages"]
+            is_auto_stress = bool(effective_scenario.get("auto_size_stress"))
             for idx, st_spec in enumerate(suite_stages):
                 if stop_event.is_set():
                     break
                 if idx > 0 and stop_event.wait(1.5):  # brief isolation cooldown between suite stages
                     break
                 st_c = int(st_spec["concurrency"])
-                st_warm = float(st_spec.get("warmup_seconds", warmup_s)) if warmup_override is None else warmup_s
-                st_dur = float(st_spec.get("duration_seconds", duration_s)) if duration_override is None else duration_s
-                st_drain = float(st_spec.get("drain_seconds", drain_s)) if drain_override is None else drain_s
-                st_scen = {"classes": st_spec["classes"], "temperature": temperature}
+                st_warm = (
+                    float(st_spec.get("warmup_seconds", warmup_s))
+                    if (warmup_override is None or is_auto_stress)
+                    else warmup_s
+                )
+                st_dur = (
+                    float(st_spec.get("duration_seconds", duration_s))
+                    if (duration_override is None or is_auto_stress)
+                    else duration_s
+                )
+                st_drain = (
+                    float(st_spec.get("drain_seconds", drain_s))
+                    if (drain_override is None or is_auto_stress)
+                    else drain_s
+                )
+                st_scen: dict[str, Any] = {"classes": st_spec["classes"], "temperature": temperature}
+                if st_spec.get("min_concurrency_ratio") is not None:
+                    st_scen["min_concurrency_ratio"] = st_spec["min_concurrency_ratio"]
+                if st_spec.get("fluctuate_dwell_seconds") is not None:
+                    st_scen["fluctuate_dwell_seconds"] = st_spec["fluctuate_dwell_seconds"]
+                if st_spec.get("random_class_per_request"):
+                    st_scen["random_class_per_request"] = True
+                st_cancel = (
+                    float(st_spec["cancel_rate"])
+                    if (cancel_rate is None and "cancel_rate" in st_spec)
+                    else resolved_cancel_rate
+                )
+                st_echo = echo_assistant or bool(st_spec.get("echo_assistant", False))
+                st_fuzzer: ChaosSamplingFuzzer | None = None
+                if st_spec.get("fuzz_sampling"):
+                    fuzz_bounds = (
+                        stress_profile["sampling_bounds"]
+                        if (stress_profile and isinstance(stress_profile.get("sampling_bounds"), dict))
+                        else init_sampling_bounds
+                    )
+                    st_fuzzer = ChaosSamplingFuzzer(fuzz_bounds, seed=seed + idx * 1009)
                 res = _run_closed_loop_stage(
                     client,
                     resolved_model,
@@ -3107,7 +3251,7 @@ def _run_benchmark_once(
                     run_nonce=f"{resolved_nonce}-{st_spec['name']}",
                     prompt_scale=prompt_scale,
                     output_scale=output_scale,
-                    echo_assistant=echo_assistant,
+                    echo_assistant=st_echo,
                     progress_cb=None if use_tui else eff_progress_cb,
                     monitor=monitor,
                     stage_prefix=f"[{idx + 1}/{len(suite_stages)}:{st_spec['name']}] ",
@@ -3117,10 +3261,11 @@ def _run_benchmark_once(
                     transport=effective_transport,
                     insecure_tls=insecure_tls,
                     trace_entries=trace_entries,
-                    cancel_rate=resolved_cancel_rate,
+                    cancel_rate=st_cancel,
                     initial_chars_per_token=(cal_cpt_box[0] if cal_cpt_box[0] is not None else initial_cpt),
                     calibrate_during_warmup=allow_calibration,
                     calibrated_cpt_out=cal_cpt_box,
+                    sampling_fuzzer=st_fuzzer,
                 )
                 res["stage_name"] = st_spec["name"]
                 res["axis"] = st_spec.get("axis", st_spec["name"])
@@ -3740,8 +3885,11 @@ def _run_benchmark_once(
                 res["stage_name"] = f"C={c}"
             stages.append(res)
 
-        if run_canary and not stop_event.is_set():
-            post_canary = run_canary_suite(client, resolved_model)
+        if effective_scenario.get("auto_size_stress") and not stop_event.is_set():
+            post_drain_health = capture_post_drain_health(client, pre_prom=pre_prom_snap, max_wait_s=2.5)
+
+        if effective_run_canary and not stop_event.is_set():
+            post_canary = run_canary_suite(client, resolved_model, min_temperature=canary_min_temp)
     finally:
         if monitor is not None:
             monitor.stop()
@@ -3772,6 +3920,8 @@ def _run_benchmark_once(
             )
         else:
             primary_stage = matrix_fallback_stage
+    elif effective_scenario.get("auto_size_stress") and stages:
+        primary_stage = stages[0]
     else:
         primary_stage = stages[-1]
 
@@ -3813,7 +3963,7 @@ def _run_benchmark_once(
         "replay_timing": bool(replay_timing),
         "corpus_dir": corpus_dir,
         "prompt_template": prompt_template,
-        "canary_enabled": bool(run_canary),
+        "canary_enabled": bool(effective_run_canary),
         "token_sizing": token_sizing,
         "calibrated_chars_per_token": cal_cpt_box[0],
         "no_thinking": bool(no_thinking),
@@ -3873,13 +4023,21 @@ def _run_benchmark_once(
         art["flare_synthesis"] = flare_synthesis
     if matrix_dict is not None:
         art["matrix"] = matrix_dict
-    if run_canary and pre_canary is not None:
+    if effective_run_canary and pre_canary is not None:
         if post_canary is not None:
             art["canary"] = evaluate_canary_pair(pre_canary, post_canary)
         else:
             canary_partial = evaluate_canary_pair(pre_canary, [])
             canary_partial["post_skipped"] = True
             art["canary"] = canary_partial
+    if stress_profile is not None:
+        art["stress_profile"] = stress_profile
+    if effective_scenario.get("auto_size_stress"):
+        art["stress_verdict"] = evaluate_stress_survival(
+            art,
+            post_drain_health=post_drain_health,
+            stress_profile=stress_profile,
+        )
     if was_stopped_early:
         art["stopped_early"] = True
     return art

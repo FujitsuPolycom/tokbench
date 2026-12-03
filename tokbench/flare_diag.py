@@ -1541,4 +1541,24 @@ def format_maintainer_triage_markdown(artifact: dict[str, Any]) -> str:
                     f"CRC failures `{cd.get('crc_failures', 0)}`"
                 )
 
+    sv = artifact.get("stress_verdict") if isinstance(artifact.get("stress_verdict"), dict) else None
+    if sv is not None:
+        sv_cnt = sv.get("summary_counts") or {}
+        sv_lbl = str(sv.get("verdict") or "SURVIVED").replace("_", " ")
+        lines.append("")
+        lines.append("#### Chaos Stress Survival & Leak Audit")
+        lines.append(
+            f"- **Verdict:** **`[{sv_lbl}]`** "
+            f"({int(sv_cnt.get('passed') or 0)}/{int(sv_cnt.get('total_checks') or 0)} checks · "
+            f"{int(sv_cnt.get('total_requests_ok') or 0):,} ok · "
+            f"{int(sv_cnt.get('total_client_aborts') or 0):,} aborts · "
+            f"{int(sv_cnt.get('total_unexpected_errors') or 0):,} err)"
+        )
+        if sv.get("profile_summary"):
+            lines.append(f"- **Auto-Sized Profile:** `{sv['profile_summary']}`")
+        for chk in sv.get("checks") or []:
+            if not isinstance(chk, dict):
+                continue
+            lines.append(f"- **`[{chk.get('status')}]` `{_md_esc(chk.get('name'))}`:** {chk.get('detail')}")
+
     return "\n".join(lines) + "\n"

@@ -40,6 +40,9 @@ class _MockServerState:
         reject_stream_options: bool = False,
         use_reasoning_first: bool = True,
         fresh_boot: bool = False,
+        flare_caps: dict[str, Any] | None = None,
+        enforce_min_temperature: float | None = None,
+        smart_chaos_responses: bool = False,
     ) -> None:
         self.is_flare = is_flare
         self.model_id = model_id
@@ -49,7 +52,13 @@ class _MockServerState:
         self.reject_stream_options = reject_stream_options
         self.use_reasoning_first = use_reasoning_first
         self.fresh_boot = fresh_boot
+        self.flare_caps = flare_caps
+        self.enforce_min_temperature = enforce_min_temperature
+        self.smart_chaos_responses = smart_chaos_responses
         self.lock = threading.Lock()
+        self.seen_temperatures: list[float] = []
+        self.seen_non_stream: int = 0
+        self.seen_stream: int = 0
         self.prefill_tokens = 0
         self.generated_tokens = 0
         self.completed = 0
@@ -73,7 +82,10 @@ def _start_mock_server(state: _MockServerState) -> tuple[ThreadingHTTPServer, st
 
         def do_GET(self) -> None:
             if self.path == "/v1/models":
-                body = json.dumps({"object": "list", "data": [{"id": state.model_id}]}).encode()
+                card: dict[str, Any] = {"id": state.model_id}
+                if isinstance(state.flare_caps, dict):
+                    card.update(state.flare_caps)
+                body = json.dumps({"object": "list", "data": [card]}).encode()
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(body)))
@@ -175,40 +187,171 @@ def _start_mock_server(state: _MockServerState) -> tuple[ThreadingHTTPServer, st
                 self.wfile.write(err)
                 return
 
+            req_temp = req.get("temperature")
+            if req_temp is not None:
+                with state.lock:
+                    state.seen_temperatures.append(float(req_temp))
+                if state.enforce_min_temperature is not None and float(req_temp) < state.enforce_min_temperature:
+                    err = json.dumps(
+                        {"error": f"temperature {req_temp} < min {state.enforce_min_temperature}"}
+                    ).encode()
+                    self.send_response(400)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(err)))
+                    self.end_headers()
+                    self.wfile.write(err)
+                    return
+
             messages = req.get("messages") or []
-            total_chars = sum(len(m.get("content", "")) for m in messages)
+            total_chars = sum(len(str(m.get("content", ""))) for m in messages)
             prompt_tokens = max(32, total_chars // 4)
-            prefix_key = messages[0].get("content", "")[:120] if messages else ""
+            prefix_key = str(messages[0].get("content", ""))[:120] if messages else ""
             with state.lock:
                 cached = int(prompt_tokens * 0.65) if prefix_key in state.seen_prefixes and len(messages) > 2 else 0
                 state.seen_prefixes.add(prefix_key)
                 state.active += 1
 
             max_tokens = min(int(req.get("max_tokens", 16)), 12)
+            want_stream = req.get("stream", True) is not False
+
+            def _mock_val_for_type(t_spec: Any) -> Any:
+                t_name = t_spec[0] if isinstance(t_spec, list) and t_spec else t_spec
+                if t_name == "integer":
+                    return 42
+                if t_name == "number":
+                    return 1.5
+                if t_name == "boolean":
+                    return True
+                if t_name == "array":
+                    return ["item"]
+                if t_name == "object":
+                    return {"k": "v"}
+                return "ok"
+
+            custom_content: str | None = None
+            custom_tool_calls: list[dict[str, Any]] | None = None
+            if state.smart_chaos_responses:
+                last_txt = str(messages[-1].get("content", "")) if messages else ""
+                if "347 * 29 + 18" in last_txt:
+                    custom_content = "10081"
+                elif "'sum' set to 42" in last_txt:
+                    custom_content = '{"status": "ok", "sum": 42}'
+                elif "len('hyperflare'[2:7])" in last_txt:
+                    custom_content = "5"
+                elif isinstance(req.get("response_format"), dict):
+                    rf = req["response_format"]
+                    sch = (rf.get("json_schema") or {}).get("schema") if isinstance(rf.get("json_schema"), dict) else None
+                    if isinstance(sch, dict):
+                        props = sch.get("properties") if isinstance(sch.get("properties"), dict) else {}
+                        obj: dict[str, Any] = {}
+                        for k in sch.get("required") or list(props.keys()):
+                            ps = props.get(k) if isinstance(props.get(k), dict) else {}
+                            if isinstance(ps.get("enum"), list) and ps["enum"]:
+                                obj[k] = ps["enum"][0]
+                            else:
+                                obj[k] = _mock_val_for_type(ps.get("type"))
+                        custom_content = json.dumps(obj)
+                elif isinstance(req.get("tools"), list) and req["tools"]:
+                    fn = (req["tools"][0] or {}).get("function") or {}
+                    fname = str(fn.get("name") or "tool_fn")
+                    params = fn.get("parameters") if isinstance(fn.get("parameters"), dict) else {}
+                    p_props = params.get("properties") if isinstance(params.get("properties"), dict) else {}
+                    args_obj: dict[str, Any] = {}
+                    for k in params.get("required") or list(p_props.keys()):
+                        ps = p_props.get(k) if isinstance(p_props.get(k), dict) else {}
+                        if isinstance(ps.get("enum"), list) and ps["enum"]:
+                            args_obj[k] = ps["enum"][0]
+                        else:
+                            args_obj[k] = _mock_val_for_type(ps.get("type"))
+                    custom_tool_calls = [{
+                        "index": 0,
+                        "id": "call_mock_1",
+                        "type": "function",
+                        "function": {"name": fname, "arguments": json.dumps(args_obj)},
+                    }]
+
             try:
+                if not want_stream:
+                    time.sleep(state.ttft_s)
+                    msg_obj: dict[str, Any] = {"role": "assistant", "content": custom_content or "nonstream ok"}
+                    if custom_tool_calls:
+                        msg_obj["content"] = ""
+                        msg_obj["tool_calls"] = custom_tool_calls
+                    payload_ns = {
+                        "id": "cmpl-test-ns",
+                        "choices": [{"index": 0, "message": msg_obj, "finish_reason": "stop"}],
+                        "usage": {
+                            "prompt_tokens": prompt_tokens,
+                            "completion_tokens": max(1, max_tokens),
+                            "total_tokens": prompt_tokens + max(1, max_tokens),
+                            "prompt_tokens_details": {"cached_tokens": cached},
+                        },
+                    }
+                    body_ns = json.dumps(payload_ns).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body_ns)))
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    self.wfile.write(body_ns)
+                    self.wfile.flush()
+                    with state.lock:
+                        state.seen_non_stream += 1
+                        state.prefill_tokens += max(0, prompt_tokens - cached)
+                        state.reused_tokens += cached
+                        state.generated_tokens += max(1, max_tokens)
+                        state.completed += 1
+                        state.verify_steps += max(1, max_tokens // 2)
+                        state.verification_rounds += max(1, max_tokens)
+                        state.verification_drafts += max(1, max_tokens) * 3
+                        state.accepted_drafts += int(max(1, max_tokens) * 1.1)
+                        state.replay_gpu_ns += int(45_000_000)
+                        state.replay_readiness_wait_ns += int(9_000_000)
+                    return
+
+                with state.lock:
+                    state.seen_stream += 1
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
                 self.send_header("Connection", "close")
                 self.end_headers()
 
                 time.sleep(state.ttft_s)
-                for idx in range(max_tokens):
-                    if idx > 0:
-                        if idx == 4 and state.inject_stall_s > 0:
-                            time.sleep(state.inject_stall_s)
-                        else:
-                            time.sleep(state.itl_s)
-                    if state.use_reasoning_first and idx < 2:
-                        delta = {"reasoning_content": f"think{idx} "}
-                    else:
-                        delta = {"content": f"tok{idx} "}
-                    chunk = {"id": "cmpl-test", "choices": [{"index": 0, "delta": delta, "finish_reason": None}]}
+                if custom_tool_calls is not None:
+                    chunk = {
+                        "id": "cmpl-test",
+                        "choices": [{"index": 0, "delta": {"tool_calls": custom_tool_calls}, "finish_reason": None}],
+                    }
                     self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode())
                     self.wfile.flush()
+                    fin_reason = "tool_calls"
+                elif custom_content is not None:
+                    chunk = {
+                        "id": "cmpl-test",
+                        "choices": [{"index": 0, "delta": {"content": custom_content}, "finish_reason": None}],
+                    }
+                    self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode())
+                    self.wfile.flush()
+                    fin_reason = "stop"
+                else:
+                    for idx in range(max_tokens):
+                        if idx > 0:
+                            if idx == 4 and state.inject_stall_s > 0:
+                                time.sleep(state.inject_stall_s)
+                            else:
+                                time.sleep(state.itl_s)
+                        if state.use_reasoning_first and idx < 2:
+                            delta = {"reasoning_content": f"think{idx} "}
+                        else:
+                            delta = {"content": f"tok{idx} "}
+                        chunk = {"id": "cmpl-test", "choices": [{"index": 0, "delta": delta, "finish_reason": None}]}
+                        self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode())
+                        self.wfile.flush()
+                    fin_reason = "length"
 
                 final = {
                     "id": "cmpl-test",
-                    "choices": [{"index": 0, "delta": {}, "finish_reason": "length"}],
+                    "choices": [{"index": 0, "delta": {}, "finish_reason": fin_reason}],
                 }
                 if req.get("stream_options", {}).get("include_usage"):
                     final["usage"] = {
@@ -3566,7 +3709,8 @@ class TestTokbench(unittest.TestCase):
         self.assertEqual(len(flat_names), len(set(flat_names)))
         self.assertEqual(set(flat_names), set(SCENARIOS.keys()))
         self.assertEqual(len(CORE_SCENARIOS), 11)
-        self.assertEqual(len(CAPABILITY_SCENARIOS), 6)
+        self.assertEqual(len(CAPABILITY_SCENARIOS), 7)
+        self.assertIn("stress-chaos", CAPABILITY_SCENARIOS)
 
         core_tab = get_scenario_tab_names("core")
         caps_tab = get_scenario_tab_names("capabilities")
@@ -4457,6 +4601,269 @@ flare_mixed_grammar_decode_steps_total 40
             self.assertEqual(proc.returncode, 0, proc.stderr)
             self.assertIn("### Hyperflare Maintainer Triage", proc.stdout)
             self.assertIn("[P0]", proc.stdout)
+
+    def test_tb2_stress_chaos_auto_sizing_fuzz_and_survival_audit(self) -> None:
+        from tokbench.corpus import GeneratedRequest
+        from tokbench.flare_diag import format_maintainer_triage_markdown
+        from tokbench.stress import (
+            ChaosSamplingFuzzer,
+            build_auto_sized_stress_plan,
+            evaluate_stress_survival,
+            resolve_sampling_bounds,
+        )
+
+        base_sc = load_scenario("stress-chaos")
+        self.assertTrue(base_sc.get("auto_size_stress"))
+        self.assertTrue(base_sc.get("auto_canary"))
+        self.assertGreaterEqual(float(base_sc.get("temperature") or 0.0), 0.6)
+
+        # 1. Auto-sizing adapts distinctly across TP4 Spark, 4x PRO 6000, and generic server
+        spark_caps = {
+            "max_model_len": 131072,
+            "max_concurrency": 8,
+            "max_concurrency_source": "flare:/v1/models",
+            "prefill_chunk_size": 8192,
+            "input_modalities": ["text"],
+            "sampling_defaults": {"temperature": 0.6, "top_p": 0.95},
+            "sampling_ranges": {
+                "temperature": {"min": 0.6, "max": 1.5},
+                "top_p": {"min": 0.8, "max": 1.0},
+            },
+        }
+        spark_sc, spark_prof = build_auto_sized_stress_plan(
+            server_caps=spark_caps,
+            flare_metrics_snap={"total_pages": 2048, "page_tokens": 64},
+            cal_tok_s=22.0,
+            concurrency_override=None,
+            duration_override=None,
+            warmup_override=None,
+            drain_override=None,
+            seed=42,
+            base_scenario=base_sc,
+        )
+        self.assertEqual(spark_prof["chosen"]["wave_c"], 8)
+        self.assertEqual(spark_prof["chosen"]["thrash_c"], 10)
+        self.assertEqual(spark_prof["chosen"]["grammar_c"], 6)
+        self.assertFalse(spark_prof["detected_vision_enabled"])
+        self.assertGreaterEqual(spark_prof["min_temperature"], 0.6)
+        self.assertIn(8192 - 7, spark_prof["chosen"]["chunk_edge_targets"])
+        self.assertIn(8192 + 37, spark_prof["chosen"]["chunk_edge_targets"])
+        spark_wave_names = {c["name"] for c in spark_sc["suite_stages"][0]["classes"]}
+        self.assertNotIn("vision", spark_wave_names)
+
+        pro6k_caps = {
+            "max_model_len": 131072,
+            "max_concurrency": 64,
+            "max_concurrency_source": "flare:/v1/models",
+            "prefill_chunk_size": 16384,
+            "input_modalities": ["text", "image"],
+            "max_images_per_prompt": 4,
+            "sampling_ranges": {"temperature": {"min": 0.65, "max": 1.2}},
+        }
+        pro6k_sc, pro6k_prof = build_auto_sized_stress_plan(
+            server_caps=pro6k_caps,
+            flare_metrics_snap={"total_pages": 32768, "page_tokens": 64},
+            cal_tok_s=110.0,
+            concurrency_override=None,
+            duration_override=None,
+            warmup_override=None,
+            drain_override=None,
+            seed=42,
+            base_scenario=base_sc,
+        )
+        self.assertEqual(pro6k_prof["chosen"]["wave_c"], 64)
+        self.assertEqual(pro6k_prof["chosen"]["thrash_c"], 80)
+        self.assertTrue(pro6k_prof["detected_vision_enabled"])
+        self.assertAlmostEqual(pro6k_prof["min_temperature"], 0.65, places=3)
+        self.assertGreater(pro6k_prof["chosen"]["thrash_prompt_range"][1], spark_prof["chosen"]["thrash_prompt_range"][1])
+        pro6k_wave_names = {c["name"] for c in pro6k_sc["suite_stages"][0]["classes"]}
+        self.assertIn("vision", pro6k_wave_names)
+
+        _gen_sc, gen_prof = build_auto_sized_stress_plan(
+            server_caps={},
+            flare_metrics_snap=None,
+            cal_tok_s=75.0,
+            concurrency_override=None,
+            duration_override=None,
+            warmup_override=None,
+            drain_override=None,
+            seed=42,
+            base_scenario=base_sc,
+        )
+        self.assertEqual(gen_prof["source"], "calibration_probe")
+        self.assertEqual(gen_prof["chosen"]["wave_c"], 32)
+        self.assertGreaterEqual(gen_prof["sampling_bounds"]["temp_min"], 0.6)
+
+        # 2. Sampling fuzzer respects floor & protects constrained JSON/tool requests
+        bnds = resolve_sampling_bounds(spark_caps, is_flare=True)
+        fuzzer = ChaosSamplingFuzzer(bnds, seed=99)
+        saw_max1 = False
+        saw_non_stream = False
+        for i in range(80):
+            r_int = GeneratedRequest(
+                request_id=f"r-{i}",
+                traffic_class="interactive",
+                lane_id=i % 4,
+                turn_index=0,
+                session_id="s",
+                expected_cache_mode="cold",
+                target_prompt_tokens=128,
+                max_tokens=128,
+                messages=[{"role": "user", "content": "hi"}],
+            )
+            fuzzer.mutate_request(r_int, seq_index=i, will_abort=False)
+            self.assertGreaterEqual(float((r_int.request_overrides or {})["temperature"]), 0.6)
+            if r_int.max_tokens == 1:
+                saw_max1 = True
+            if r_int.stream is False:
+                saw_non_stream = True
+
+            r_json = GeneratedRequest(
+                request_id=f"j-{i}",
+                traffic_class="structured_json",
+                lane_id=i % 4,
+                turn_index=0,
+                session_id="sj",
+                expected_cache_mode="cold",
+                target_prompt_tokens=128,
+                max_tokens=128,
+                messages=[{"role": "user", "content": "json"}],
+                response_format={"type": "json_schema", "json_schema": {"name": "x", "schema": {}}},
+                expected_schema={"type": "object"},
+            )
+            fuzzer.mutate_request(r_json, seq_index=i, will_abort=False)
+            self.assertEqual(r_json.max_tokens, 128)
+            self.assertTrue(r_json.stream)
+            self.assertNotIn("stop", r_json.request_overrides or {})
+        self.assertTrue(saw_max1)
+        self.assertTrue(saw_non_stream)
+
+        # 3. End-to-end stress-chaos against mock Flare server strictly enforcing temp >= 0.6
+        mock_state = _MockServerState(
+            is_flare=True,
+            model_id="DeepSeek-V4.1-Flash-Mock",
+            ttft_s=0.008,
+            itl_s=0.002,
+            use_reasoning_first=False,
+            fresh_boot=True,
+            flare_caps={
+                "max_model_len": 65536,
+                "flare": {
+                    "max_concurrency": 6,
+                    "prefill_chunk_size": 8192,
+                    "input_modalities": ["text"],
+                    "sampling_defaults": {"temperature": 0.6, "top_p": 0.95},
+                    "sampling_ranges": {
+                        "temperature": {"min": 0.6, "max": 1.2},
+                        "top_p": {"min": 0.85, "max": 1.0},
+                    },
+                },
+            },
+            enforce_min_temperature=0.6,
+            smart_chaos_responses=True,
+        )
+        srv, url = _start_mock_server(mock_state)
+        try:
+            art = run_benchmark(
+                base_url=url,
+                scenario=load_scenario("stress-chaos"),
+                duration_override=0.6,
+                warmup_override=0.1,
+                drain_override=0.6,
+                prompt_scale=0.02,
+                output_scale=0.05,
+                transport="threads",
+            )
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+        self.assertEqual([s["stage_name"] for s in art["stages"]], ["wave-fuzz", "kv-thrash", "grammar-storm", "recovery-check"])
+        self.assertIsNotNone(art.get("stress_profile"))
+        self.assertEqual(art["stress_profile"]["chosen"]["wave_c"], 6)
+        self.assertEqual(art["stress_profile"]["chosen"]["thrash_c"], 8)
+        self.assertTrue(mock_state.seen_temperatures)
+        self.assertTrue(all(t >= 0.6 for t in mock_state.seen_temperatures), f"Found temp < 0.6: {mock_state.seen_temperatures}")
+        self.assertGreater(mock_state.seen_stream, 0)
+        self.assertGreater(mock_state.seen_non_stream, 0)
+        self.assertTrue(art["canary"]["passed"])
+
+        sv = art.get("stress_verdict")
+        self.assertIsNotNone(sv)
+        assert sv is not None
+        self.assertEqual(sv["verdict"], "SURVIVED", f"Unexpected verdict: {sv}")
+        self.assertEqual(sv["summary_counts"]["total_unexpected_errors"], 0)
+        self.assertGreater(sv["summary_counts"]["total_requests_ok"], 0)
+
+        # CLI formatting (width-safe across 48..140), HTML card, and Triage Markdown
+        for w in (48, 60, 76, 140):
+            txt = format_single_summary(art, color=False, width=w)
+            self.assertIn("Chaos Stress Survival & Leak Audit", txt)
+            self.assertIn("Survival", txt)
+            self.assertIn("SURVIVED", txt)
+            for ln in txt.splitlines():
+                self.assertLessEqual(ansi_visible_len(ln), min(w, 76), f"stress w={w} overflow: {ln!r}")
+
+        html_out = render_html_report([art])
+        self.assertIn("Chaos Stress Survival &amp; Leak Audit", html_out)
+        self.assertIn("SURVIVED", html_out)
+        self.assertIn("Auto-sized profile:", html_out)
+
+        triage_md = format_maintainer_triage_markdown(art)
+        self.assertIn("#### Chaos Stress Survival & Leak Audit", triage_md)
+        self.assertIn("[SURVIVED]", triage_md)
+
+        # 3b. Async transport path also handles ChaosSamplingFuzzer + stream=False cleanly
+        async_state = _MockServerState(
+            is_flare=True,
+            model_id="DeepSeek-V4.1-Flash-Async",
+            ttft_s=0.006,
+            itl_s=0.002,
+            use_reasoning_first=False,
+            fresh_boot=True,
+            flare_caps=mock_state.flare_caps,
+            enforce_min_temperature=0.6,
+            smart_chaos_responses=True,
+        )
+        asrv, aurl = _start_mock_server(async_state)
+        try:
+            a_art = run_benchmark(
+                base_url=aurl,
+                scenario=load_scenario("stress-chaos"),
+                duration_override=0.45,
+                warmup_override=0.1,
+                drain_override=0.5,
+                prompt_scale=0.02,
+                output_scale=0.05,
+                transport="async",
+            )
+        finally:
+            asrv.shutdown()
+            asrv.server_close()
+
+        self.assertTrue(all(t >= 0.6 for t in async_state.seen_temperatures))
+        self.assertGreater(async_state.seen_non_stream, 0)
+        self.assertEqual(a_art["stress_verdict"]["verdict"], "SURVIVED", f"Async verdict: {a_art['stress_verdict']}")
+
+        # 4. Leak & CRC failure detector catches Helios post-drain bugs
+        bad_verdict = evaluate_stress_survival(
+            art,
+            post_drain_health={
+                "engine_detected": "flare",
+                "active": 0,
+                "pending": 0,
+                "retiring_request_slots": 2,
+                "kv_codec_crc_failures_delta": 1,
+                "free_pages": 500,
+                "total_pages": 1000,
+            },
+            stress_profile=art["stress_profile"],
+        )
+        self.assertEqual(bad_verdict["verdict"], "BUGS_DETECTED")
+        leak_chk = next(c for c in bad_verdict["checks"] if c["name"] == "post_drain_leak_audit")
+        self.assertEqual(leak_chk["status"], "FAIL")
+        self.assertIn("retiring_slots=2", leak_chk["detail"])
+        self.assertIn("kv_codec_crc_err=+1", leak_chk["detail"])
 
 
 if __name__ == "__main__":

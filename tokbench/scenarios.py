@@ -1121,6 +1121,80 @@ SCENARIOS: dict[str, dict[str, Any]] = {
             },
         ],
     },
+    "stress-chaos": {
+        "name": "stress-chaos",
+        "description": (
+            "Smart endpoint-adaptive 4-stage bug-hunter stress gauntlet (~3.5m default, auto-sizes "
+            "concurrency, KV-thrash prompts, chunk boundaries, legal sampling fuzz, and vision to the server): "
+            "wave-fuzz -> kv-thrash (25% aborts) -> grammar-storm -> quiet recovery + post-drain leak & canary audit."
+        ),
+        "mode": "suite",
+        "auto_size_stress": True,
+        "auto_canary": True,
+        "concurrency": 24,
+        "warmup_seconds": 8.0,
+        "duration_seconds": 40.0,
+        "drain_seconds": 12.0,
+        "stagger_seconds": 1.5,
+        "temperature": 0.6,
+        "suite_stages": [
+            {
+                "name": "wave-fuzz",
+                "axis": "Chaos Wave + Sampling Fuzz (auto-sized, 15% abort)",
+                "concurrency": 24,
+                "min_concurrency_ratio": 0.25,
+                "fluctuate_dwell_seconds": [3.0, 6.0],
+                "random_class_per_request": True,
+                "cancel_rate": 0.15,
+                "fuzz_sampling": True,
+                "echo_assistant": True,
+                "classes": [
+                    {"name": "interactive", "weight": 2, "kind": "cold", "prompt_tokens": [64, 1536], "output_tokens": [32, 220], "think_time_ms": [0, 80]},
+                    {"name": "agentic_multiturn", "weight": 2, "kind": "agentic_multiturn", "echo_assistant": True, "use_tools": True, "shared_prefix_pool": "chaos_wave_agent", "shared_prefix_slots": 2, "shared_prefix_tokens": 1536, "prompt_tokens": [2048, 6144], "turn_delta_tokens": [128, 640], "turns_per_session": [3, 5], "output_tokens": [128, 384], "think_time_ms": [50, 250]},
+                    {"name": "heavy_prefill", "weight": 2, "kind": "cold", "length_skew": "log", "prompt_tokens": [6144, 24576], "output_tokens": [48, 160], "think_time_ms": [0, 150], "slo_ttft_ms": 12000.0},
+                    {"name": "long_decode", "weight": 1, "kind": "cold", "prompt_tokens": [512, 3072], "output_tokens": [384, 960], "think_time_ms": [0, 80]},
+                    {"name": "structured_json", "weight": 2, "kind": "structured_json", "prompt_tokens": [256, 1536], "output_tokens": [128, 320], "think_time_ms": [0, 80]},
+                    {"name": "tool_calling", "weight": 2, "kind": "tool_calling", "tool_choice": "required", "prompt_tokens": [320, 1536], "output_tokens": [128, 320], "think_time_ms": [0, 80]},
+                ],
+            },
+            {
+                "name": "kv-thrash",
+                "axis": "KV Saturation + Mid-Prefill Aborts (auto-sized, 25% abort)",
+                "concurrency": 30,
+                "cancel_rate": 0.25,
+                "echo_assistant": True,
+                "classes": [
+                    {"name": "heavy_prefill", "weight": 3, "kind": "cold", "length_skew": "log", "prompt_tokens": [4096, 20480], "output_tokens": [64, 192], "think_time_ms": [0, 60], "slo_ttft_ms": 15000.0},
+                    {"name": "agentic_multiturn", "weight": 3, "kind": "agentic_multiturn", "echo_assistant": True, "use_tools": True, "shared_prefix_pool": "chaos_thrash_agent", "shared_prefix_slots": 3, "shared_prefix_tokens": 1536, "prompt_tokens": [2048, 8192], "turn_delta_tokens": [256, 1024], "turns_per_session": [4, 6], "output_tokens": [128, 320], "think_time_ms": [20, 120]},
+                    {"name": "interactive", "weight": 1, "kind": "cold", "prompt_tokens": [128, 768], "output_tokens": [64, 192], "think_time_ms": [0, 40]},
+                ],
+            },
+            {
+                "name": "grammar-storm",
+                "axis": "Mixed Grammar + Tool + Heavy Prefill (auto-sized, 15% abort)",
+                "concurrency": 18,
+                "cancel_rate": 0.15,
+                "fuzz_sampling": True,
+                "classes": [
+                    {"name": "structured_json", "weight": 3, "kind": "structured_json", "prompt_tokens": [256, 2048], "output_tokens": [128, 320], "think_time_ms": [0, 60]},
+                    {"name": "tool_calling", "weight": 3, "kind": "tool_calling", "tool_choice": "required", "prompt_tokens": [320, 2048], "output_tokens": [128, 320], "think_time_ms": [0, 60]},
+                    {"name": "interactive", "weight": 2, "kind": "cold", "prompt_tokens": [128, 1024], "output_tokens": [64, 224], "think_time_ms": [0, 60]},
+                    {"name": "heavy_prefill", "weight": 2, "kind": "cold", "length_skew": "log", "prompt_tokens": [6144, 24576], "output_tokens": [48, 144], "think_time_ms": [0, 100], "slo_ttft_ms": 12000.0},
+                ],
+            },
+            {
+                "name": "recovery-check",
+                "axis": "Post-Storm Quiet Recovery + Leak Audit (0% abort)",
+                "concurrency": 4,
+                "cancel_rate": 0.0,
+                "duration_seconds": 18.0,
+                "warmup_seconds": 4.0,
+                "classes": [
+                    {"name": "interactive", "weight": 1, "kind": "cold", "prompt_tokens": [128, 512], "output_tokens": [96, 224], "think_time_ms": [0, 50]},
+                ],
+            },
+        ],
+    },
 }
 
 
@@ -1295,11 +1369,12 @@ CORE_SCENARIOS: tuple[str, ...] = (
 )
 
 CAPABILITY_SCENARIOS: tuple[str, ...] = (
+    "stress-chaos",
+    "full-diagnostic",
+    "abort-storm",
     "tool-calling",
     "structured-json",
     "vision-mixed",
-    "abort-storm",
-    "full-diagnostic",
     "decode-saturation",
 )
 

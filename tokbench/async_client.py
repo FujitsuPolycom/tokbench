@@ -345,16 +345,17 @@ class AsyncOpenAISSEClient:
         return cancel_event is not None and cancel_event.is_set()
 
     def _build_payload(self, model: str, req: GeneratedRequest, *, with_stream_options: bool) -> dict[str, Any]:
+        want_stream = bool(getattr(req, "stream", True))
         body: dict[str, Any] = {
             "model": model,
             "messages": req.messages,
             "max_tokens": req.max_tokens,
-            "stream": True,
+            "stream": want_stream,
             "temperature": self.temperature,
         }
         if self.seed is not None:
             body["seed"] = self.seed
-        if with_stream_options:
+        if want_stream and with_stream_options:
             body["stream_options"] = {"include_usage": True}
         if req.tools:
             body["tools"] = req.tools
@@ -364,9 +365,14 @@ class AsyncOpenAISSEClient:
         response_format = getattr(req, "response_format", None)
         if response_format:
             body["response_format"] = response_format
+        req_overrides = getattr(req, "request_overrides", None)
+        if isinstance(req_overrides, dict):
+            for k, v in req_overrides.items():
+                if k not in ("stream", "model", "messages"):
+                    body[k] = v
         if self.extra_body:
             for k, v in self.extra_body.items():
-                if k != "stream":  # never allow extra_body to disable SSE streaming
+                if k != "stream":  # never allow extra_body to override stream mode
                     body[k] = v
         return body
 
@@ -807,8 +813,78 @@ class AsyncOpenAISSEClient:
                 record.finished_perf = time.perf_counter()
                 return record
 
+            want_stream = bool(getattr(req, "stream", True))
             ctype = (resp_headers.get("content-type") or "").lower()
             if "application/json" in ctype and "event-stream" not in ctype:
+                if not want_stream:
+                    raw_body = (await body_reader.read_up_to(2 * 1024 * 1024)).decode("utf-8", errors="replace").strip()
+                    now = time.perf_counter()
+                    try:
+                        jobj = json.loads(raw_body)
+                    except json.JSONDecodeError as exc:
+                        record.status = "http_error"
+                        record.error_message = f"Invalid non-stream JSON: {exc}"
+                        record.finished_perf = now
+                        return record
+                    if not isinstance(jobj, dict) or jobj.get("error"):
+                        record.status = "http_error"
+                        record.error_message = str((jobj or {}).get("error") if isinstance(jobj, dict) else raw_body)[:300]
+                        record.finished_perf = now
+                        return record
+                    usage = jobj.get("usage")
+                    if isinstance(usage, dict):
+                        if isinstance(usage.get("prompt_tokens"), int):
+                            record.prompt_tokens = usage["prompt_tokens"]
+                        if isinstance(usage.get("completion_tokens"), int):
+                            record.completion_tokens = usage["completion_tokens"]
+                        ptd = usage.get("prompt_tokens_details")
+                        if isinstance(ptd, dict) and isinstance(ptd.get("cached_tokens"), int):
+                            record.cached_tokens = ptd["cached_tokens"]
+                        elif isinstance(usage.get("prompt_cache_hit_tokens"), int):
+                            record.cached_tokens = usage["prompt_cache_hit_tokens"]
+                        ctd = usage.get("completion_tokens_details")
+                        if isinstance(ctd, dict) and isinstance(ctd.get("reasoning_tokens"), int):
+                            record.reasoning_tokens = ctd["reasoning_tokens"]
+                    choices = jobj.get("choices") or []
+                    if choices and isinstance(choices[0], dict):
+                        ch0 = choices[0]
+                        if ch0.get("finish_reason"):
+                            record.finish_reason = str(ch0["finish_reason"])
+                        msg = ch0.get("message") or {}
+                        if isinstance(msg, dict):
+                            c_txt = msg.get("content") or ""
+                            r_txt = msg.get("reasoning_content") or msg.get("reasoning") or ""
+                            if isinstance(c_txt, str) and c_txt:
+                                record.answer_chars = len(c_txt)
+                                record.answer_chunks = 1
+                                record.first_answer_perf = now
+                                if capture_text:
+                                    record.assistant_content = c_txt
+                            if isinstance(r_txt, str) and r_txt:
+                                record.reasoning_chars = len(r_txt)
+                                record.reasoning_chunks = 1
+                                if capture_text:
+                                    record.assistant_reasoning = r_txt
+                            tcs = msg.get("tool_calls")
+                            if isinstance(tcs, list) and tcs:
+                                record.tool_calls = [tc for tc in tcs if isinstance(tc, dict)]
+                    tok_n = int(record.completion_tokens) if record.completion_tokens is not None else max(1, (record.answer_chars + record.reasoning_chars) // 4)
+                    record.first_token_perf = now
+                    record.events.append(StreamEvent(t_perf=now, raw_token_count=max(1, tok_n), is_reasoning=False))
+                    if on_token is not None:
+                        on_token(max(1, tok_n), False)
+                    record.token_count_source = "usage" if record.completion_tokens is not None else "estimated_chunks"
+                    if record.completion_tokens is None:
+                        record.completion_tokens = max(1, tok_n)
+                    record.status = "ok"
+                    record.finished_perf = now
+                    keep_conn = (
+                        self.keep_alive
+                        and not server_will_close
+                        and body_reader.clean_eof
+                        and not is_cancelled()
+                    )
+                    return record
                 raw_json = (await body_reader.read_up_to(4096)).decode("utf-8", errors="replace").strip()
                 record.status = "http_error"
                 record.error_message = f"Non-SSE JSON response: {raw_json[:300]}"
@@ -1111,6 +1187,7 @@ def run_async_closed_loop_records(
     abort_spec_fn: Callable[[GeneratedRequest], tuple[float | None, int | None]] | None = None,
     concurrency_wave: Any = None,
     random_class_pool: list[dict[str, Any]] | None = None,
+    sampling_fuzzer: Any = None,
 ) -> tuple[list[RequestRecord], float, float, float, bool, dict[str, dict[str, Any]]]:
     """Run a high-concurrency closed-loop stage on a single asyncio event loop."""
 
@@ -1172,6 +1249,7 @@ def run_async_closed_loop_records(
             think_rng = random.Random(seed ^ (lane_id * 0x9E3779B1))
             cls_rng = random.Random(seed ^ (lane_id * 0x517CC1B7) ^ 0xA5A5A5A5)
             active_cls: dict[str, Any] | None = None
+            seq_idx = 0
 
             while not drain_stop.is_set() and not hard_cancel.is_set():
                 now_dispatch = time.perf_counter()
@@ -1248,6 +1326,13 @@ def run_async_closed_loop_records(
                     spec = abort_spec_fn(req)
                     if spec is not None:
                         abort_ms, abort_chunks = spec
+                if sampling_fuzzer is not None:
+                    sampling_fuzzer.mutate_request(
+                        req,
+                        seq_index=seq_idx,
+                        will_abort=(abort_ms is not None or abort_chunks is not None),
+                    )
+                seq_idx += 1
 
                 try:
                     tok_cb = _on_tok if (monitor is not None or has_cp) else None

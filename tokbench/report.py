@@ -3201,6 +3201,49 @@ def render_html_report(artifacts: list[dict[str, Any]]) -> str:
     sanity_sections = [sec for a in artifacts if (sec := _render_sanity_canary_section(a))]
     abort_sections = [sec for a in artifacts if (sec := _render_abort_resilience_section(a))]
 
+    stress_cards: list[str] = []
+    for a in artifacts:
+        sv = a.get("stress_verdict")
+        if not isinstance(sv, dict):
+            continue
+        sv_v = str(sv.get("verdict") or "SURVIVED")
+        sv_lbl = sv_v.replace("_", " ")
+        sv_cls = "audit-pass" if sv_v == "SURVIVED" else ("audit-warn" if sv_v == "WARN" else "audit-fail")
+        sv_cnt = sv.get("summary_counts") or {}
+        sv_prof = str(sv.get("profile_summary") or "").strip()
+        prof_html = (
+            f'<div class="muted" style="font-size:12px;margin:4px 0 10px">Auto-sized profile: {_esc(sv_prof)}</div>'
+            if sv_prof
+            else ""
+        )
+        chk_rows: list[str] = []
+        for chk in sv.get("checks") or []:
+            if not isinstance(chk, dict):
+                continue
+            cst = str(chk.get("status") or "PASS").upper()
+            c_cls = "audit-pass" if cst == "PASS" else ("audit-warn" if cst == "WARN" else "audit-fail")
+            chk_rows.append(
+                f'<div class="audit-row {c_cls}">'
+                f'<span class="audit-tag">{_esc(cst)}</span>'
+                f'<strong>{_esc(chk.get("name"))}</strong>: {_esc(chk.get("detail"))}</div>'
+            )
+        pk_kv_v = sv_cnt.get("peak_kv_alloc_pct")
+        pk_kv_s = f"{float(pk_kv_v):.1f}%" if pk_kv_v is not None else "-"
+        stress_cards.append(
+            f'<section class="card">'
+            f'<h2>Chaos Stress Survival &amp; Leak Audit — {_esc(a["meta"]["label"])}</h2>'
+            f'<div class="audit-row {sv_cls}" style="margin-bottom:10px">'
+            f'<span class="audit-tag">{_esc(sv_lbl)}</span>'
+            f'<strong>{int(sv_cnt.get("passed") or 0)}/{int(sv_cnt.get("total_checks") or 0)} checks passed</strong> '
+            f'({int(sv_cnt.get("total_requests_ok") or 0):,} ok · {int(sv_cnt.get("total_client_aborts") or 0):,} aborts · '
+            f'{int(sv_cnt.get("total_unexpected_errors") or 0):,} err · peak KV {pk_kv_s} · '
+            f'{int(sv_cnt.get("total_preemptions") or 0)} preemptions)</div>'
+            f'{prof_html}'
+            f'{"".join(chk_rows)}'
+            f'</section>'
+        )
+    stress_html = "".join(stress_cards)
+
     # Full-Diagnostic Suite Scorecard & Multi-Stage Tables + Engine-Agnostic Client Diagnostics
     extra_sections: list[str] = []
     for a in artifacts:
@@ -3491,6 +3534,8 @@ def render_html_report(artifacts: list[dict[str, Any]]) -> str:
   </header>
 
   {audit_html}
+
+  {stress_html}
 
   {flare_rca_html}
 

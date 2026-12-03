@@ -199,6 +199,91 @@ def capture_pre_run_state(client: OpenAISSEClient) -> dict[str, Any]:
     }
 
 
+def fetch_flare_prom_snapshot(client: OpenAISSEClient, *, timeout: float = 2.0) -> list[tuple[str, dict[str, str], float]]:
+    """Fetch and parse Helios Prometheus exposition text (non-fatal)."""
+    for path in (f"{client.metrics_path}?format=prometheus", client.metrics_path):
+        try:
+            st, txt = client.get_text(path, timeout=timeout)
+            if st == 200 and txt and "flare_" in txt:
+                return parse_prometheus_text(txt)
+        except Exception:
+            continue
+    return []
+
+
+def capture_post_drain_health(
+    client: OpenAISSEClient,
+    *,
+    pre_prom: list[tuple[str, dict[str, str], float]] | None = None,
+    max_wait_s: float = 2.5,
+) -> dict[str, Any]:
+    """Wait briefly for in-flight GPU slots to settle, then audit post-drain Helios health & leaks."""
+    deadline = time.perf_counter() + max(0.0, float(max_wait_s))
+    json_snap: dict[str, Any] | None = None
+    while True:
+        try:
+            st, data = client.get_json(f"{client.metrics_path}?format=json", timeout=2.0)
+            if st == 200 and isinstance(data, dict) and all(k in data for k in _FLARE_SENTINEL_KEYS):
+                json_snap = data
+                if int(data.get("active") or 0) == 0 and int(data.get("pending") or 0) == 0:
+                    break
+            else:
+                break
+        except Exception:
+            break
+        if time.perf_counter() >= deadline:
+            break
+        time.sleep(0.15)
+
+    if json_snap is None:
+        return {"engine_detected": "generic"}
+
+    post_prom = fetch_flare_prom_snapshot(client, timeout=2.0)
+    pre_map: dict[tuple[str, tuple[tuple[str, str], ...]], float] = {}
+    for name, labels, val in (pre_prom or []):
+        pre_map[(name, tuple(sorted(labels.items())))] = val
+    post_map: dict[tuple[str, tuple[tuple[str, str], ...]], float] = {}
+    for name, labels, val in post_prom:
+        post_map[(name, tuple(sorted(labels.items())))] = val
+
+    def _end_g(name: str) -> int | None:
+        v = post_map.get((name, ()))
+        return max(0, int(round(v))) if v is not None else None
+
+    def _sum_delta(name: str) -> int:
+        tot = 0.0
+        for (mn, lt), ev in post_map.items():
+            if mn != name:
+                continue
+            sv = pre_map.get((mn, lt), 0.0) if pre_map else 0.0
+            tot += max(0.0, ev - sv)
+        return max(0, int(round(tot)))
+
+    kv = flare_kv_stats(json_snap)
+    return {
+        "engine_detected": "flare",
+        "active": max(0, int(json_snap.get("active") or 0)),
+        "pending": max(0, int(json_snap.get("pending") or 0)),
+        "retiring_request_slots": _end_g("flare_retiring_request_slots"),
+        "free_pages": max(0, int(json_snap.get("free_pages") or 0)),
+        "cached_pages": max(0, int(json_snap.get("cached_pages") or 0)),
+        "total_pages": max(0, int(json_snap.get("total_pages") or 0)),
+        "page_tokens": max(0, int(json_snap.get("page_tokens") or 0)),
+        "kv_allocated_pct": kv.get("allocated_pct"),
+        "kv_cached_tail_pct": kv.get("cached_tail_pct"),
+        "snapshot_backing_pages": _end_g("flare_snapshot_backing_pages"),
+        "free_snapshots": _end_g("flare_free_snapshots"),
+        "snapshot_capacity": _end_g("flare_snapshot_capacity"),
+        "host_inbound_waiting": _end_g("flare_host_cache_inbound_waiting"),
+        "host_fetch_failed_delta": _sum_delta("flare_host_cache_fetch_failed_total"),
+        "host_store_failed_delta": _sum_delta("flare_host_cache_store_failed_total"),
+        "host_abandoned_stores_delta": _sum_delta("flare_host_cache_abandoned_stores_total"),
+        "kv_codec_crc_failures_delta": _sum_delta("flare_kv_codec_verification_failures_total"),
+        "kv_codec_failed_windows_delta": _sum_delta("flare_kv_codec_failed_windows_total"),
+        "preemptions_delta": _sum_delta("flare_preemptions_total"),
+    }
+
+
 def _server_root_prefix(metrics_path: str) -> str:
     if metrics_path.endswith("/metrics"):
         return metrics_path[: -len("/metrics")]
@@ -223,7 +308,17 @@ def discover_model(client: OpenAISSEClient) -> tuple[str | None, list[str], dict
                         "max_concurrency": int(max_c) if isinstance(max_c, int) and max_c > 0 else None,
                         "prefill_chunk_size": fl.get("prefill_chunk_size"),
                         "vocab_size": fl.get("vocab_size"),
+                        "default_max_tokens": fl.get("default_max_tokens"),
+                        "thinking_token_budget": fl.get("thinking_token_budget"),
                     })
+                    if isinstance(fl.get("sampling_defaults"), dict):
+                        extra["sampling_defaults"] = dict(fl["sampling_defaults"])
+                    if isinstance(fl.get("sampling_ranges"), dict):
+                        extra["sampling_ranges"] = dict(fl["sampling_ranges"])
+                    if isinstance(fl.get("input_modalities"), list):
+                        extra["input_modalities"] = [str(m) for m in fl["input_modalities"]]
+                    if isinstance(fl.get("max_images_per_prompt"), int):
+                        extra["max_images_per_prompt"] = int(fl["max_images_per_prompt"])
                     if extra.get("max_concurrency"):
                         extra["max_concurrency_source"] = "flare:/v1/models"
 

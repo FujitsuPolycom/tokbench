@@ -635,6 +635,8 @@ class GeneratedRequest:
     expected_schema: dict[str, Any] | None = None
     tool_choice: Any = None
     expected_tools: list[dict[str, Any]] | None = None
+    request_overrides: dict[str, Any] | None = None
+    stream: bool = True
 
     def __post_init__(self) -> None:
         if not self.prompt_fingerprint:
