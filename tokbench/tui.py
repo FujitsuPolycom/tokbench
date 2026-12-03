@@ -857,7 +857,7 @@ class LiveMonitor:
             )
             push(
                 f" {_BOLD}Latency  {_RESET} TTFT p50:{_WHITE}{ttft_p50:>7}{_RESET} p99:{_YELLOW}{ttft_p99:>7}{_RESET}  "
-                f"Gap p50:{_WHITE}{itl_p50:>6}{_RESET} p99:{_YELLOW}{itl_p99:>6}{_RESET}"
+                f"Gap p50:{_WHITE}{itl_p50:>7}{_RESET} p99:{_YELLOW}{itl_p99:>7}{_RESET}"
             )
             push(
                 f" {_BOLD}Requests {_RESET} In-flight:{_BRIGHT_CYAN}{inflight:>2}/{self.concurrency:<2}{_RESET} "
@@ -877,8 +877,8 @@ class LiveMonitor:
             )
             push(
                 f" {_BOLD}Latency  {_RESET}  TTFT p50:{_WHITE}{ttft_p50:>7}{_RESET} p99:{_YELLOW}{ttft_p99:>7}{_RESET}  "
-                f"Gap p50:{_WHITE}{itl_p50:>6}{_RESET} p99:{_YELLOW}{itl_p99:>6}{_RESET}  "
-                f"Stalls>250ms:{stall_col}{st250}{_RESET} (>1s:{stall_col}{st1000}{_RESET})"
+                f"Gap p50:{_WHITE}{itl_p50:>7}{_RESET} p99:{_YELLOW}{itl_p99:>7}{_RESET}  "
+                f"Stalls>250ms:{stall_col}{st250:<3}{_RESET} (>1s:{stall_col}{st1000}{_RESET})"
             )
             push(
                 f" {_BOLD}Requests {_RESET}  In-flight:{_BRIGHT_CYAN}{inflight:>2}/{self.concurrency:<2}{_RESET}  "
@@ -914,7 +914,7 @@ class LiveMonitor:
                 push(
                     f" {_BOLD}{_BRIGHT_CYAN}Helios   {_RESET}  Active:{_WHITE}{act:>2}{_RESET}  "
                     f"Pending:{pend_col}{pend:>2}{_RESET}  "
-                    f"KV alloc:{kv_col}{alloc_kv_pct:4.1f}%{_RESET} {_DIM}(cache:{cache_kv_pct:.0f}%){_RESET}  "
+                    f"KV alloc:{kv_col}{alloc_kv_pct:5.1f}%{_RESET} {_DIM}(cache:{cache_kv_pct:2.0f}%){_RESET}  "
                     f"GPU:{_WHITE}{gpu_str:>4}{_RESET}  PLE:{_YELLOW}{ple_str:>5}{_RESET}"
                 )
         elif engine in ("vllm", "sglang", "llamacpp", "prometheus") and tel_curr and any(
@@ -1036,6 +1036,7 @@ class LiveMonitor:
             else:
                 n_idle += 1
 
+        cw = len(str(max(1, self.concurrency)))
         active_class_order: list[str] = []
         type_pills: list[str] = []
         for tc_key in (
@@ -1047,17 +1048,19 @@ class LiveMonitor:
                 active_class_order.append(tc_key)
                 tag, col = _CLASS_TAG[tc_key]
                 act_tc = type_active.get(tc_key, 0)
-                type_pills.append(f"{col}{tag}{_RESET}:{_WHITE}{act_tc}/{tot_tc}{_RESET}")
+                dw = len(str(tot_tc))
+                type_pills.append(f"{col}{tag}{_RESET}:{_WHITE}{act_tc:>{dw}}/{tot_tc}{_RESET}")
         for tc_key, tot_tc in sorted(type_total.items()):
             if tc_key not in _CLASS_TAG and tot_tc > 0 and tc_key != "other":
                 active_class_order.append(tc_key)
                 act_tc = type_active.get(tc_key, 0)
-                type_pills.append(f"{_GRAY}{tc_key[:4]}{_RESET}:{act_tc}/{tot_tc}")
+                dw = len(str(tot_tc))
+                type_pills.append(f"{_GRAY}{tc_key[:4]}{_RESET}:{act_tc:>{dw}}/{tot_tc}")
 
         state_summary = (
-            f"{_YELLOW}fill:{n_pref}{_RESET} {_GREEN}stream:{n_dec}{_RESET} "
-            f"{(_RED if n_stal else _DIM)}stall:{n_stal}{_RESET} {_GRAY}idle:{n_idle}{_RESET}"
-            + (f" {_RED}err:{n_err}{_RESET}" if n_err else "")
+            f"{_YELLOW}fill:{n_pref:>{cw}}{_RESET} {_GREEN}stream:{n_dec:>{cw}}{_RESET} "
+            f"{(_RED if n_stal else _DIM)}stall:{n_stal:>{cw}}{_RESET} {_GRAY}idle:{n_idle:>{cw}}{_RESET}"
+            + (f" {_RED}err:{n_err:>{cw}}{_RESET}" if n_err else "")
         )
 
         # Pre-build optional [D] Details pop-down panel so we reserve exact rows for it
