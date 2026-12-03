@@ -4865,6 +4865,137 @@ flare_mixed_grammar_decode_steps_total 40
         self.assertIn("retiring_slots=2", leak_chk["detail"])
         self.assertIn("kv_codec_crc_err=+1", leak_chk["detail"])
 
+    def test_tb2_narrow_terminal_launcher_and_tui_alignment(self) -> None:
+        from tokbench.scenarios import get_scenario_tab_names
+
+        names_all = get_scenario_tab_names("all")
+        idx_open = names_all.index("mixed-open")
+        idx_stress = names_all.index("stress-chaos")
+        probe = {
+            "status": "online",
+            "engine": "flare",
+            "model": "DeepSeek-V4.1-Flash",
+            "max_concurrency": 64,
+        }
+        rec = [Path(f"run_{i}.json") for i in range(53)]
+        cfg = LaunchConfig(
+            action="run",
+            base_url="http://192.168.0.213:8002/v1",
+            scenario="mixed-open",
+            transport="threads",
+            auto_open=True,
+            no_thinking=True,
+        )
+
+        # 1. Launcher strictly respects width/height, pins Launch footer, aligns 2-col divider, and avoids truncation
+        for w, h in ((48, 24), (56, 26), (62, 30), (72, 30), (78, 34), (82, 34), (90, 34), (104, 38)):
+            frame = render_launcher_frame(
+                scenario_names=names_all,
+                selected_idx=idx_open,
+                cfg=cfg,
+                probe_state=probe,
+                recent_runs=rec,
+                width=w,
+                height=h,
+                active_tab="all",
+            )
+            f_lines = frame.splitlines()
+            self.assertLessEqual(len(f_lines), h - 1, f"launcher height overflow at {w}x{h}")
+            for ln in f_lines:
+                self.assertLessEqual(ansi_visible_len(ln), w, f"launcher width overflow at {w}x{h}: {ln!r}")
+            plain_lines = [re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", ln) for ln in f_lines]
+            plain = "\n".join(plain_lines)
+            self.assertIn("[Enter] Launch Benchmark", plain_lines[-1], f"Launch footer lost at {w}x{h}")
+            self.assertIn("DeepSeek-V4.1-Flash", plain)
+            for cls_lbl in ("Chat", "Code", "Docs", "Long"):
+                self.assertIn(cls_lbl, plain, f"Missing mix class {cls_lbl} at {w}x{h}")
+
+            if w >= 78:
+                # Every 2-column scenario row must place the '│' divider at the exact same column index
+                grid_lines = [ln for ln in plain_lines[4:] if "│" in ln and "TOKBENCH" not in ln]
+                self.assertGreaterEqual(len(grid_lines), 10)
+                bar_cols = {ln.index("│") for ln in grid_lines}
+                self.assertEqual(len(bar_cols), 1, f"Jagged 2-col divider at w={w}: {bar_cols}\n" + "\n".join(grid_lines))
+
+        # 2. Suite card shows accurate dynamic stage count for stress-chaos (4 stages, not hardcoded 6)
+        cfg_stress = LaunchConfig(action="run", base_url="http://192.168.0.213:8002/v1", scenario="stress-chaos")
+        f_stress = re.sub(
+            r"\x1b\[[0-9;?]*[A-Za-z]",
+            "",
+            render_launcher_frame(
+                scenario_names=names_all,
+                selected_idx=idx_stress,
+                cfg=cfg_stress,
+                probe_state=probe,
+                recent_runs=rec,
+                width=82,
+                height=34,
+                active_tab="all",
+            ),
+        )
+        self.assertIn("4 auto-sized chaos stages", f_stress)
+        self.assertNotIn("6 sequential", f_stress)
+
+        # 3. LiveMonitor TUI preserves [D]/[Q], Helios PLE, and all 6 lane class tags + state summary at narrow widths
+        mon = LiveMonitor(
+            title="DeepSeek-V4.1-Flash",
+            model="DeepSeek-V4.1-Flash",
+            scenario_name="stress-chaos",
+            mode="suite",
+            concurrency=32,
+            endpoint="http://192.168.0.213:8002/v1",
+        )
+        mon.set_engine("flare")
+        mon.set_stage("[1/4:wave-fuzz]", 32)
+        mon.set_phase("measure", 22.5, 40.0)
+        mon.set_lane_classes(
+            ["interactive"] * 6
+            + ["agentic_multiturn"] * 6
+            + ["heavy_prefill"] * 6
+            + ["long_decode"] * 4
+            + ["structured_json"] * 5
+            + ["tool_calling"] * 5
+        )
+        mon.on_telemetry(
+            "flare",
+            {
+                "active": 24,
+                "pending": 3,
+                "total_pages": 1000,
+                "free_pages": 150,
+                "cached_pages": 260,
+                "replay_gpu_ns": 1000,
+                "replay_readiness_wait_ns": 50,
+                "prefill_tokens": 10000,
+            },
+        )
+        mon.on_telemetry(
+            "flare",
+            {
+                "active": 24,
+                "pending": 3,
+                "total_pages": 1000,
+                "free_pages": 150,
+                "cached_pages": 260,
+                "replay_gpu_ns": 950_000_000,
+                "replay_readiness_wait_ns": 45_000_000,
+                "prefill_tokens": 22000,
+            },
+        )
+        for w, h in ((48, 24), (56, 26), (74, 26), (82, 26), (104, 28)):
+            frame = mon.render_frame(width=w, height=h)
+            f_lines = frame.splitlines()
+            self.assertLessEqual(len(f_lines), h - 1, f"TUI height overflow at {w}x{h}")
+            for ln in f_lines:
+                self.assertLessEqual(ansi_visible_len(ln), w, f"TUI width overflow at {w}x{h}: {ln!r}")
+            plain = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", frame)
+            self.assertIn("[D]", plain, f"Missing [D] at {w}x{h}")
+            self.assertIn("[Q]", plain, f"Missing [Q] at {w}x{h}")
+            self.assertIn("PLE:", plain, f"Missing Helios PLE at {w}x{h}")
+            self.assertIn("idle:32", plain, f"Missing state summary at {w}x{h}")
+            for tag in ("Chat:", "Code:", "Docs:", "Long:", "JSON:", "Tool:"):
+                self.assertIn(tag, plain, f"Missing lane tag {tag} at {w}x{h}")
+
 
 if __name__ == "__main__":
     unittest.main()

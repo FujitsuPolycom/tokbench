@@ -736,7 +736,7 @@ class LiveMonitor:
                 else:
                     win_pf_s = self._measure_prefill_tokens / dt
 
-            spark_len = 12 if is_narrow else (20 if is_medium else 30)
+            spark_len = 12 if is_narrow else max(10, min(30, w - 58))
             spark_vals = [self._sec_tokens.get(cur_sec - k, 0.0) for k in range(spark_len, 0, -1)]
             pf_spark_vals = [pf_buckets.get(cur_sec - k, 0.0) for k in range(spark_len, 0, -1)]
             ttfts = list(self._recent_ttft_ms)
@@ -781,7 +781,16 @@ class LiveMonitor:
                 f"{_DIM}│{_RESET} {_CYAN}{self.scenario_name}{_RESET} ({stage_lbl}) "
                 f"{_DIM}│{_RESET} {eng_color}{engine.upper()}{_RESET}"
             )
-            ep_part = f"{_DIM}host:{_RESET} {self.endpoint}" if self.endpoint else ""
+            ep_disp = self.endpoint
+            if w < 96 and ep_disp:
+                for pref in ("https://", "http://"):
+                    if ep_disp.lower().startswith(pref):
+                        ep_disp = ep_disp[len(pref):]
+                        break
+                ep_disp = ep_disp.rstrip("/")
+                if ep_disp.endswith("/v1"):
+                    ep_disp = ep_disp[:-3]
+            ep_part = f"{_DIM}host:{_RESET} {ep_disp}" if ep_disp else ""
             mdl_part = f"{_DIM}model:{_RESET} {self.model}" if (self.model and self.model != self.title) else ""
             meta_bits = [b for b in (mdl_part, ep_part, f"{_DIM}mode:{_RESET} {self.mode}") if b]
             meta_lead = "  ".join(meta_bits)
@@ -789,7 +798,14 @@ class LiveMonitor:
                 push(f" {meta_lead}  {_BOLD}{_YELLOW}STOPPING EARLY — collecting summary...{_RESET}")
             else:
                 d_wide = f"{_YELLOW}[D]{_RESET} {_DIM}{'Hide details' if show_details else 'Details'}{_RESET}"
-                push(f" {meta_lead}  {d_wide} {_DIM}· [Q] Stop{_RESET}")
+                keys_tail = f"{d_wide} {_DIM}· [Q] Stop{_RESET}"
+                full_meta = f" {meta_lead}  {keys_tail}"
+                if ansi_visible_len(full_meta) <= w:
+                    push(full_meta)
+                else:
+                    # Always preserve [D]/[Q] hotkey hint on narrow-medium widths by clipping metadata
+                    avail_meta = max(10, w - ansi_visible_len(keys_tail) - 3)
+                    push(f" {ansi_truncate(meta_lead, avail_meta)}  {keys_tail}")
 
         # 2. Progress bar
         pct = min(1.0, p_el / max(0.001, p_tot))
@@ -859,11 +875,19 @@ class LiveMonitor:
                 f" {_BOLD}Latency  {_RESET} TTFT p50:{_WHITE}{ttft_p50:>7}{_RESET} p99:{_YELLOW}{ttft_p99:>7}{_RESET}  "
                 f"Gap p50:{_WHITE}{itl_p50:>7}{_RESET} p99:{_YELLOW}{itl_p99:>7}{_RESET}"
             )
-            push(
+            req_med_full = (
                 f" {_BOLD}Requests {_RESET} In-flight:{_BRIGHT_CYAN}{inflight:>2}/{self.concurrency:<2}{_RESET} "
                 f"OK:{_GREEN}{comp_tot:<4}{_RESET} Err:{err_col}{err_tot:<3}{_RESET} "
                 f"Stall>250ms:{stall_col}{st250}{_RESET} (>1s:{stall_col}{st1000}{_RESET}){abort_narrow}"
             )
+            if ansi_visible_len(req_med_full) <= w:
+                push(req_med_full)
+            else:
+                push(
+                    f" {_BOLD}Requests {_RESET} Live:{_BRIGHT_CYAN}{inflight}/{self.concurrency}{_RESET} "
+                    f"OK:{_GREEN}{comp_tot}{_RESET} Err:{err_col}{err_tot}{_RESET} "
+                    f"Stall:{stall_col}{st250}{_RESET}(>1s:{stall_col}{st1000}{_RESET}){abort_narrow}"
+                )
         else:
             push(
                 f" {_BOLD}Decode/s {_RESET}  live:{_GREEN}{_BOLD}{tok_3s:>8,.1f}{_RESET}  "
@@ -909,6 +933,13 @@ class LiveMonitor:
                 push(
                     f" {_BOLD}{_BRIGHT_CYAN}Helios{_RESET} act:{_WHITE}{act}{_RESET} pnd:{pend_col}{pend}{_RESET} "
                     f"KV:{kv_col}{alloc_kv_pct:.0f}%{_RESET} GPU:{_WHITE}{gpu_str}{_RESET} PLE:{_YELLOW}{ple_str}{_RESET}"
+                )
+            elif w < 88:
+                push(
+                    f" {_BOLD}{_BRIGHT_CYAN}Helios   {_RESET} Act:{_WHITE}{act:>2}{_RESET} "
+                    f"Pend:{pend_col}{pend:>2}{_RESET} "
+                    f"KV:{kv_col}{alloc_kv_pct:4.1f}%{_RESET}{_DIM}({cache_kv_pct:2.0f}%){_RESET} "
+                    f"GPU:{_WHITE}{gpu_str:>4}{_RESET} PLE:{_YELLOW}{ple_str:>5}{_RESET}"
                 )
             else:
                 push(
@@ -1105,17 +1136,38 @@ class LiveMonitor:
         cell_stride = 20 if compact_cells else 27
         n_cols = max(1, min(4, (w - 1) // cell_stride))
         footer_reserve = len(details_block) if show_details else 1
-        header_lanes_rows = 2 if is_narrow else 1
+        lanes_single_line = f" {_BOLD}Lanes{_RESET}  {'  '.join(type_pills)}  {_DIM}│{_RESET}  {state_summary}"
+        split_lanes_hdr = is_narrow or ansi_visible_len(lanes_single_line) > w
+        lane_hdr_lines: list[str] = []
+        if split_lanes_hdr:
+            cur_p = f" {_BOLD}Lanes{_RESET}"
+            cur_w = ansi_visible_len(cur_p)
+            has_p = False
+            for pill in type_pills:
+                pw = ansi_visible_len(pill)
+                if not has_p:
+                    cur_p = f"{cur_p} {pill}"
+                    cur_w += 1 + pw
+                    has_p = True
+                elif cur_w + 1 + pw <= w:
+                    cur_p = f"{cur_p} {pill}"
+                    cur_w += 1 + pw
+                else:
+                    lane_hdr_lines.append(cur_p)
+                    cur_p = f"  {pill}"
+                    cur_w = 2 + pw
+            lane_hdr_lines.append(cur_p)
+            lane_hdr_lines.append(f"  {state_summary}")
+        else:
+            lane_hdr_lines.append(lanes_single_line)
+        header_lanes_rows = len(lane_hdr_lines)
         avail_rows = max(1, max_lines - len(lines) - header_lanes_rows - footer_reserve - 1)
         max_visible_lanes = n_cols * avail_rows
         shown_lanes = lanes_copy[:max_visible_lanes]
         n_rows = (len(shown_lanes) + n_cols - 1) // n_cols if shown_lanes else 0
 
-        if is_narrow:
-            push(f" {_BOLD}Lanes{_RESET} {' '.join(type_pills)}")
-            push(f"  {state_summary}")
-        else:
-            push(f" {_BOLD}Lanes{_RESET}  {'  '.join(type_pills)}  {_DIM}│{_RESET}  {state_summary}")
+        for lh in lane_hdr_lines:
+            push(lh)
 
         sep = " " if compact_cells else "  "
         for r in range(n_rows):
@@ -1145,17 +1197,25 @@ class LiveMonitor:
                 leg_items.append(f"{col}{tag}{_GRAY}={short_d}")
             cls_leg = " · ".join(leg_items)
             if is_narrow:
-                push(f" {_DIM}{cls_leg} │ {_GREEN}█{_GRAY}=ans {_MAGENTA}█{_GRAY}=thk {_YELLOW}[D]{_GRAY}Info{_RESET}")
+                tail = f" {_GREEN}█{_GRAY}=ans {_MAGENTA}█{_GRAY}=thk {_YELLOW}[D]{_GRAY}Info{_RESET}"
             elif w < 100:
-                push(
-                    f" {_DIM}{cls_leg} · {_GREEN}█{_GRAY}=ans {_MAGENTA}█{_GRAY}=think · "
-                    f"{_YELLOW}[D]{_GRAY} Details{_RESET}"
-                )
+                tail = f" · {_GREEN}█{_GRAY}=ans {_MAGENTA}█{_GRAY}=think · {_YELLOW}[D]{_GRAY} Details{_RESET}"
             else:
-                push(
-                    f" {_DIM}{cls_leg} · {_GREEN}█{_GRAY}=ans {_MAGENTA}█{_GRAY}=think · "
-                    f"{_YELLOW}FILL{_GRAY}=prefill {_RED}STAL{_GRAY}=>250ms · {_YELLOW}[D]{_GRAY}Info{_RESET}"
-                )
+                tail = f" · {_GREEN}█{_GRAY}=ans {_MAGENTA}█{_GRAY}=think · {_YELLOW}FILL{_GRAY}=prefill {_RED}STAL{_GRAY}=>250ms · {_YELLOW}[D]{_GRAY}Info{_RESET}"
+            # Trim class tags gracefully so the [D] hotkey tail is never truncated off narrow widths
+            kept_leg: list[str] = []
+            tail_w = ansi_visible_len(tail)
+            for item in leg_items:
+                cand = " · ".join(kept_leg + [item])
+                if ansi_visible_len(f" {_DIM}{cand}") + tail_w <= w:
+                    kept_leg.append(item)
+                else:
+                    break
+            if kept_leg:
+                sep_t = " │" if is_narrow else ""
+                push(f" {_DIM}{' · '.join(kept_leg)}{sep_t}{tail}")
+            else:
+                push(f" {_DIM}{tail.lstrip(' ·')}")
 
         return "\n".join(lines[:max_lines])
 

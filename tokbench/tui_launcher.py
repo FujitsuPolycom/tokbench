@@ -44,6 +44,7 @@ from .tui import (
     _WHITE,
     _YELLOW,
     ansi_truncate,
+    ansi_visible_len,
     enable_windows_vt100,
 )
 
@@ -77,6 +78,7 @@ _SCENARIO_CATCHES: dict[str, str] = {
     "matrix-quick": "Fast pure prefill + decode matrix (C=1,4,8 × 0K,8K,32K) — isolates raw peak decode & cold prefill speed.",
     "matrix-standard": "Full pure prefill + decode matrix (C=1,4,8,16 × 0K-64K) — maps raw scaling with auto KV-cap cell skipping.",
     "random-mix": "Seeded fluctuating-concurrency chaos (C/2..C streams, e.g. 4-8 at C=8): every lane rolls a random Chat/Code/Docs/Long/JSON/Tool request — 100% repeatable with --seed.",
+    "stress-chaos": "Auto-sized 4-stage chaos gauntlet (waves + legal sampling fuzz, ~115% KV thrash + 25% aborts, grammar/tool storm, recovery) with pre/post canary & Helios leak audit.",
 }
 
 _CLASS_META = {
@@ -415,27 +417,89 @@ def _wrap_plain(text: str, max_w: int) -> list[str]:
     return lines or [""]
 
 
-def _scenario_tag(spec: dict[str, Any]) -> str:
+def _short_url_host(url: str) -> str:
+    """Compact http(s)://host:port/v1 -> host:port for narrow terminal status bars."""
+    s = str(url or "").strip()
+    for pref in ("https://", "http://"):
+        if s.lower().startswith(pref):
+            s = s[len(pref):]
+            break
+    s = s.rstrip("/")
+    if s.endswith("/v1"):
+        s = s[:-3]
+    return s or str(url or "")
+
+
+def _pack_styled_rows(
+    items: list[str],
+    *,
+    max_w: int,
+    sep: str = "  ",
+    indent: str = " ",
+) -> list[str]:
+    """Pack pre-styled ANSI chunks across lines without breaking inside a chunk."""
+    clean = [it for it in items if it]
+    if not clean:
+        return []
+    sep_w = ansi_visible_len(sep)
+    ind_w = ansi_visible_len(indent)
+    rows: list[str] = []
+    cur = indent
+    cur_w = ind_w
+    has_item = False
+    for it in clean:
+        it_w = ansi_visible_len(it)
+        if not has_item:
+            cur = indent + it
+            cur_w = ind_w + it_w
+            has_item = True
+        elif cur_w + sep_w + it_w <= max_w:
+            cur += sep + it
+            cur_w += sep_w + it_w
+        else:
+            rows.append(cur)
+            cur = indent + it
+            cur_w = ind_w + it_w
+    if has_item:
+        rows.append(cur)
+    return rows
+
+
+def _scenario_tag(spec: dict[str, Any], *, compact: bool = False) -> str:
     mode = spec["mode"]
     if mode == "suite":
-        tag = f"{len(spec['suite_stages'])}-stage gauntlet"
+        n_st = len(spec["suite_stages"])
+        tag = f"{n_st}-stage" if compact else f"{n_st}-stage gauntlet"
     elif mode in ("find-max", "find-knee"):
         lo_r = f"{float(spec.get('knee_start_rps', spec.get('rps', 1.0))):g}"
         hi_r = f"{float(spec.get('knee_max_rps', 64.0)):g}"
         slo_t = f"{float(spec.get('knee_target_slo_pct', 90.0)):g}"
-        tag = f"find-max {lo_r}-{hi_r}rps ≥{slo_t}%"
+        tag = f"{lo_r}-{hi_r}rps ≥{slo_t}%"
     elif mode == "sweep":
         rps_stages = spec.get("rps_stages")
         if rps_stages:
             lo_r = f"{float(rps_stages[0]):g}"
             hi_r = f"{float(rps_stages[-1]):g}"
-            tag = f"open sweep {lo_r}-{hi_r}rps" if len(rps_stages) > 1 else f"open sweep {lo_r}rps"
+            if compact:
+                tag = f"{lo_r}-{hi_r}rps sweep" if len(rps_stages) > 1 else f"{lo_r}rps sweep"
+            else:
+                tag = f"open sweep {lo_r}-{hi_r}rps" if len(rps_stages) > 1 else f"open sweep {lo_r}rps"
         else:
-            tag = f"sweep C={spec['stages']}"
+            st_list = [int(c) for c in (spec.get("stages") or [])]
+            if len(st_list) > 2:
+                tag = f"C={st_list[0]}..{st_list[-1]}" if compact else f"sweep C={st_list[0]}..{st_list[-1]}"
+            else:
+                joined = ",".join(str(c) for c in st_list)
+                tag = f"C={joined}" if compact else f"sweep C={joined}"
     elif mode == "open-loop":
         tag = f"open {spec['rps']}rps"
     elif mode == "matrix":
-        cs = ",".join(str(c) for c in (spec.get("matrix_concurrencies") or []))
+        cs_list = [int(c) for c in (spec.get("matrix_concurrencies") or [])]
+        cs = (
+            f"{cs_list[0]}-{cs_list[-1]}"
+            if (compact and len(cs_list) > 2)
+            else ",".join(str(c) for c in cs_list)
+        )
         ctxs = [int(x) for x in (spec.get("matrix_contexts") or [])]
         if len(ctxs) >= 2:
             ctx_span = f"{format_context_label(ctxs[0])}-{format_context_label(ctxs[-1])}"
@@ -443,7 +507,7 @@ def _scenario_tag(spec: dict[str, Any]) -> str:
             ctx_span = format_context_label(ctxs[0])
         else:
             ctx_span = "0K"
-        tag = f"matrix C={cs} × {ctx_span}"
+        tag = f"C{cs} × {ctx_span}" if compact else f"matrix C={cs} × {ctx_span}"
     else:
         c_val = int(spec["concurrency"])
         min_r = spec.get("min_concurrency_ratio")
@@ -455,7 +519,7 @@ def _scenario_tag(spec: dict[str, Any]) -> str:
         tag = f"{c_txt} · {format_duration_short(spec['duration_seconds'])}"
     cr = float(spec.get("cancel_rate") or 0.0)
     if cr > 0.0:
-        tag = f"{tag} abort {cr * 100:.0f}%"
+        tag = f"{tag} {cr * 100:.0f}%abrt" if compact else f"{tag} abort {cr * 100:.0f}%"
     return tag
 
 
@@ -492,7 +556,7 @@ def render_launcher_frame(
     active_tab: str = "core",
 ) -> str:
     """Render one responsive frame of the interactive TUI launcher menu."""
-    w = max(44, min(96, int(width)))
+    w = max(44, min(104, int(width)))
     max_lines = max(16, int(height) - 1)
     narrow = w < 78
     clr = f"{_ESC}[K"
@@ -504,46 +568,87 @@ def render_launcher_frame(
     # 1. Title & Live Server Status
     push(f"{_BOLD}{_WHITE} TOKBENCH {_RESET}{_DIM}│{_RESET} {_CYAN}Interactive Workload Launcher{_RESET}")
     st = probe_state.get("status", "probing")
+    short_host = _short_url_host(cfg.base_url)
     if st == "online":
         eng = probe_state.get("engine", "generic").upper()
         eng_col = _BRIGHT_CYAN if eng == "FLARE" else _GREEN
         mdl = probe_state.get("model") or "(set --model)"
         mc = probe_state.get("max_concurrency")
-        mc_txt = f"  max_c={_WHITE}{mc}{_RESET}" if isinstance(mc, int) and mc > 0 else ""
-        status_line = (
+        mc_wide = f"  max_c={_WHITE}{mc}{_RESET}" if isinstance(mc, int) and mc > 0 else ""
+        mc_compact = f" {_DIM}(C{mc}){_RESET}" if isinstance(mc, int) and mc > 0 else ""
+        wide_status = (
             f"{_GREEN}● ONLINE{_RESET}  url={_WHITE}{cfg.base_url}{_RESET}  "
-            f"engine={eng_col}{_BOLD}{eng}{_RESET}  model={_CYAN}{mdl}{_RESET}{mc_txt}"
+            f"engine={eng_col}{_BOLD}{eng}{_RESET}  model={_CYAN}{mdl}{_RESET}{mc_wide}"
         )
+        compact_status = (
+            f"{_GREEN}● ONLINE{_RESET}  {_WHITE}{short_host}{_RESET} {_DIM}·{_RESET} "
+            f"{eng_col}{_BOLD}{eng}{_RESET} {_DIM}·{_RESET} {_CYAN}{mdl}{_RESET}{mc_compact}"
+        )
+        ultra_status = (
+            f"{_GREEN}● ONLINE{_RESET}  {eng_col}{_BOLD}{eng}{_RESET} {_DIM}·{_RESET} "
+            f"{_CYAN}{mdl}{_RESET}{mc_compact}"
+        )
+        if ansi_visible_len(" " + wide_status) <= w:
+            status_line = wide_status
+        elif ansi_visible_len(" " + compact_status) <= w:
+            status_line = compact_status
+        else:
+            status_line = ultra_status
     elif st == "probing":
-        status_line = f"{_YELLOW}◌ PROBING{_RESET} url={_WHITE}{cfg.base_url}{_RESET} ..."
+        wide_p = f"{_YELLOW}◌ PROBING{_RESET} url={_WHITE}{cfg.base_url}{_RESET} ..."
+        status_line = wide_p if ansi_visible_len(" " + wide_p) <= w else f"{_YELLOW}◌ PROBING{_RESET} {_WHITE}{short_host}{_RESET} ..."
     else:
-        status_line = f"{_YELLOW}○ OFFLINE{_RESET} url={_WHITE}{cfg.base_url}{_RESET} {_DIM}(press U to set URL, R to retry){_RESET}"
+        wide_o = f"{_YELLOW}○ OFFLINE{_RESET} url={_WHITE}{cfg.base_url}{_RESET} {_DIM}(press U to set URL, R to retry){_RESET}"
+        status_line = (
+            wide_o
+            if ansi_visible_len(" " + wide_o) <= w
+            else f"{_YELLOW}○ OFFLINE{_RESET} {_WHITE}{short_host}{_RESET} {_DIM}([U] URL · [R] retry){_RESET}"
+        )
     push(" " + status_line)
     push(f"{_GRAY}{'─' * w}{_RESET}")
 
-    # 2. Scenario Picker List with 3 clean [Tab] views: Core (10) · Capabilities (6) · All (27)
+    # 2. Scenario Picker List with 3 clean [Tab] views: Core · Capabilities · All
     tab_bar = _format_tab_bar(active_tab, narrow=narrow)
     two_col = not narrow and len(scenario_names) > 12
     if two_col:
-        push(f" {tab_bar}  {_DIM}Tab switch · ↑/↓/←/→ select · Enter run{_RESET}")
+        hint_full = f" {tab_bar}  {_DIM}Tab switch · ↑/↓/←/→ select · Enter run{_RESET}"
+        hint_med = f" {tab_bar}  {_DIM}Tab · ↑/↓/←/→ · Enter{_RESET}"
+        push(hint_full if ansi_visible_len(hint_full) <= w else hint_med)
         half = (len(scenario_names) + 1) // 2
-        col_w = max(36, (w - 4) // 2)
+        sep_col = f" {_GRAY}│{_RESET} "
+        sep_w = 3
+        left_w = (w - 1 - sep_w) // 2
+        right_w = w - 1 - sep_w - left_w
+        use_compact_tags = min(left_w, right_w) < 44
+        left_names = scenario_names[:half]
+        right_names = scenario_names[half:]
+        left_nw = min(max(12, left_w - 16), max((len(n) for n in left_names), default=14))
+        right_nw = min(max(12, right_w - 15), max((len(n) for n in right_names), default=14))
+
+        def _fmt_grid_cell(idx: int, cell_w: int, name_w: int) -> str:
+            name = scenario_names[idx]
+            tag = _scenario_tag(SCENARIOS[name], compact=use_compact_tags)
+            disp_name = name if len(name) <= name_w else (name[: max(1, name_w - 1)] + "…")
+            tag_max = max(0, cell_w - 2 - name_w - 1)
+            disp_tag = tag if len(tag) <= tag_max else (tag[: max(1, tag_max - 1)] + "…" if tag_max >= 2 else "")
+            if idx == selected_idx:
+                raw_cell = f"{_BRIGHT_CYAN}{_BOLD}▸ {disp_name:<{name_w}}{_RESET}" + (f" {_WHITE}{disp_tag}{_RESET}" if disp_tag else "")
+            else:
+                raw_cell = f"  {disp_name:<{name_w}}" + (f" {_DIM}{disp_tag}{_RESET}" if disp_tag else "")
+            clipped = ansi_truncate(raw_cell, cell_w)
+            pad_n = max(0, cell_w - ansi_visible_len(clipped))
+            return clipped + (" " * pad_n)
+
         for r in range(half):
-            cells = []
-            for idx in (r, r + half):
-                if idx >= len(scenario_names):
-                    continue
-                name = scenario_names[idx]
-                tag = _scenario_tag(SCENARIOS[name])
-                if idx == selected_idx:
-                    cell = f"{_BRIGHT_CYAN}{_BOLD}▸ {name:<18}{_RESET} {_WHITE}{tag}{_RESET}"
-                else:
-                    cell = f"  {name:<18} {_DIM}{tag}{_RESET}"
-                pad = max(1, col_w - len(f"  {name:<18} {tag}"))
-                cells.append(cell + (" " * pad))
-            push(" " + "".join(cells))
+            left_cell = _fmt_grid_cell(r, left_w, left_nw)
+            r_idx = r + half
+            if r_idx < len(scenario_names):
+                right_cell = _fmt_grid_cell(r_idx, right_w, right_nw)
+                push(" " + left_cell + sep_col + right_cell)
+            else:
+                push(" " + left_cell + sep_col)
     else:
-        max_visible = max(4, max_lines - 23)
+        max_visible = max(4, max_lines - 21)
         total_scen = len(scenario_names)
         if total_scen > max_visible:
             win_start = max(0, min(selected_idx - max_visible // 2, total_scen - max_visible))
@@ -552,18 +657,25 @@ def render_launcher_frame(
         else:
             win_start, win_end = 0, total_scen
             nav_hint = "Tab switch · ↑/↓ select · Enter run" if not narrow else "Tab · ↑/↓"
-        push(f" {tab_bar}  {_DIM}{nav_hint}{_RESET}")
+        tab_line = f" {tab_bar}  {_DIM}{nav_hint}{_RESET}"
+        if ansi_visible_len(tab_line) > w:
+            tab_line = f" {tab_bar} {_DIM}Tab/↑/↓{_RESET}"
+        push(tab_line)
+        name_w_1c = min(19, max(12, w - 20))
+        use_compact_1c = w < 64
         for idx in range(win_start, win_end):
             name = scenario_names[idx]
-            tag = _scenario_tag(SCENARIOS[name])
-
+            tag = _scenario_tag(SCENARIOS[name], compact=use_compact_1c)
+            disp_name = name if len(name) <= name_w_1c else (name[: max(1, name_w_1c - 1)] + "…")
+            tag_max = max(0, w - 1 - 2 - name_w_1c - 1)
+            disp_tag = tag if len(tag) <= tag_max else (tag[: max(1, tag_max - 1)] + "…" if tag_max >= 2 else "")
             if idx == selected_idx:
-                pointer = f"{_BRIGHT_CYAN}{_BOLD}▸ {name:<18}{_RESET}"
-                meta_txt = f"{_WHITE}{tag}{_RESET}"
+                pointer = f"{_BRIGHT_CYAN}{_BOLD}▸ {disp_name:<{name_w_1c}}{_RESET}"
+                meta_txt = f"{_WHITE}{disp_tag}{_RESET}"
             else:
-                pointer = f"  {name:<18}"
-                meta_txt = f"{_DIM}{tag}{_RESET}"
-            push(f" {pointer} {meta_txt}")
+                pointer = f"  {disp_name:<{name_w_1c}}"
+                meta_txt = f"{_DIM}{disp_tag}{_RESET}"
+            push(f" {pointer} {meta_txt}" if disp_tag else f" {pointer}")
 
     push(f"{_GRAY}{'─' * w}{_RESET}")
 
@@ -591,16 +703,24 @@ def render_launcher_frame(
         st_names = " → ".join(f"{s['name']}(C={s['concurrency']})" for s in spec["suite_stages"])
         for sl in _wrap_plain("Stages: " + st_names, max(32, w - 4)):
             push(f"  {_CYAN}{sl}{_RESET}")
-        how_str = (
-            f"6 sequential diagnostic stages · ~{format_duration_short(eff_dur_s)}/stage "
-            f"(override with [D]) · outputs Strengths/Weaknesses Scorecard"
-        )
+        n_suite = len(spec["suite_stages"])
+        if spec.get("auto_size_stress"):
+            how_str = (
+                f"{n_suite} auto-sized chaos stages · ~{format_duration_short(eff_dur_s)}/stage "
+                f"(override [C]/[D]) · pre/post canary & Helios leak audit"
+            )
+        else:
+            how_str = (
+                f"{n_suite} sequential diagnostic stages · ~{format_duration_short(eff_dur_s)}/stage "
+                f"(override with [D]) · outputs Strengths/Weaknesses Scorecard"
+            )
     else:
         classes = spec["classes"]
         total_w = sum(c["weight"] for c in classes)
         bar_total = min(36, max(16, w - 26))
         bar_segs: list[str] = []
-        legend_parts: list[str] = []
+        legend_full: list[str] = []
+        legend_compact: list[str] = []
         used_chars = 0
         for ci, c in enumerate(classes):
             tag, _long_lbl, col = _CLASS_META.get(c["name"], (c["name"][:3].upper(), c["name"], _WHITE))
@@ -610,16 +730,22 @@ def render_launcher_frame(
             bar_segs.append(f"{col}{'█' * seg_len}{_RESET}")
             p_lo, p_hi = c["prompt_tokens"]
             o_lo, o_hi = c["output_tokens"]
-            if narrow:
-                legend_parts.append(f"{col}{tag}{_RESET} {frac * 100:.0f}%")
-            else:
-                legend_parts.append(
-                    f"{col}{tag}{_RESET} {frac * 100:.0f}% {_DIM}({p_lo // 1000 if p_lo >= 1000 else p_lo}"
-                    f"{'K' if p_lo >= 1000 else ''}-{p_hi // 1000 if p_hi >= 1000 else p_hi}"
-                    f"{'K' if p_hi >= 1000 else ''}→{o_lo}-{o_hi}){_RESET}"
-                )
+            p_lo_s = f"{p_lo // 1000}K" if p_lo >= 1000 else str(p_lo)
+            p_hi_s = f"{p_hi // 1000}K" if p_hi >= 1000 else str(p_hi)
+            legend_compact.append(f"{col}{tag}{_RESET} {frac * 100:.0f}%")
+            legend_full.append(
+                f"{col}{tag}{_RESET} {frac * 100:.0f}% {_DIM}({p_lo_s}-{p_hi_s}→{o_lo}-{o_hi}){_RESET}"
+            )
         push(f"  {_DIM}Mix:{_RESET} [{''.join(bar_segs)}]")
-        push(f"  " + "  ".join(legend_parts))
+        full_rows = _pack_styled_rows(legend_full, max_w=w, sep="  ", indent="  ")
+        compact_rows = _pack_styled_rows(legend_compact, max_w=w, sep="  ", indent="  ")
+        # Show full token ranges if they fit in 1 line, or in 2 lines when terminal height has comfortable headroom
+        if not narrow and (len(full_rows) == 1 or (len(full_rows) <= 2 and (len(lines) + len(full_rows) + 9 <= max_lines))):
+            for lrow in full_rows:
+                push(lrow)
+        else:
+            for lrow in compact_rows:
+                push(lrow)
 
         if spec["mode"] in ("find-max", "find-knee"):
             lo_r = f"{float(spec.get('knee_start_rps', spec.get('rps', 1.0))):g}"
@@ -707,52 +833,87 @@ def render_launcher_frame(
 
     if narrow:
         auth_flag = "*" if cfg.api_key else ""
-        push(
-            f" {_YELLOW}[U]{_RESET}URL  {_YELLOW}[C]{_RESET}C={c_disp}  "
-            f"{_YELLOW}[D]{_RESET}Dur={format_duration_short(eff_dur_s)}  {_YELLOW}[P]{_RESET}CP={cp_lbl.split()[0]}"
-        )
-        push(
-            f" {_YELLOW}[L]{_RESET}Lbl:{lbl_show[:8]} {_YELLOW}[A]{_RESET}Auth{auth_flag} "
-            f"{_YELLOW}[R]{_RESET}Prb {_YELLOW}[V]{_RESET}Cmp({len(recent_runs)}) {_YELLOW}[G]{_RESET}Graphs"
-        )
-        push(
-            f" {_YELLOW}[K]{_RESET}Canary:{can_txt}  "
-            f"{_YELLOW}[O]{_RESET}Graphs:{grp_txt}  "
-            f"{_YELLOW}[X]{_RESET}Think:{thk_txt}"
-        )
-        push(
-            f" {_YELLOW}[S]{_RESET}Size:{sz_txt}  "
-            f"{_YELLOW}[T]{_RESET}Trans:{tr_txt}  "
-            f"{_YELLOW}[M]{_RESET}Rep:{rep_txt}"
-        )
+        r1_narrow = [
+            f"{_YELLOW}[U]{_RESET}URL",
+            f"{_YELLOW}[C]{_RESET}C={c_disp}",
+            f"{_YELLOW}[D]{_RESET}Dur={format_duration_short(eff_dur_s)}",
+            f"{_YELLOW}[P]{_RESET}CP={cp_lbl.split()[0]}",
+        ]
+        r2_narrow = [
+            f"{_YELLOW}[L]{_RESET}Lbl:{lbl_show[:8]}",
+            f"{_YELLOW}[A]{_RESET}Auth{auth_flag}",
+            f"{_YELLOW}[R]{_RESET}Prb",
+            f"{_YELLOW}[V]{_RESET}Cmp({len(recent_runs)})",
+            f"{_YELLOW}[G]{_RESET}Graphs",
+        ]
+        r3_narrow = [
+            f"{_YELLOW}[K]{_RESET}Canary:{can_txt}",
+            f"{_YELLOW}[O]{_RESET}Graphs:{grp_txt}",
+            f"{_YELLOW}[X]{_RESET}Think:{thk_txt}",
+            f"{_YELLOW}[S]{_RESET}Size:{sz_txt}",
+            f"{_YELLOW}[T]{_RESET}Trans:{tr_txt}",
+            f"{_YELLOW}[M]{_RESET}Rep:{rep_txt}",
+        ]
+        for cr in _pack_styled_rows(r1_narrow, max_w=w, sep="  ", indent=" "):
+            push(cr)
+        for cr in _pack_styled_rows(r2_narrow, max_w=w, sep=" ", indent=" "):
+            push(cr)
+        for cr in _pack_styled_rows(r3_narrow, max_w=w, sep="  ", indent=" "):
+            push(cr)
     else:
         fixed_len = 63 + len(key_show) + len(str(len(recent_runs)))
         lbl_max = max(6, w - fixed_len)
         lbl_wide = lbl_show if len(lbl_show) <= lbl_max else lbl_show[: lbl_max - 1] + "…"
-        push(
+        row1_wide = (
             f" {_YELLOW}[U]{_RESET} URL  {_YELLOW}[C]{_RESET} Concurrency={_WHITE}{c_disp}{_RESET}  "
             f"{_YELLOW}[D]{_RESET} Duration={_WHITE}{format_duration_short(eff_dur_s)}{_RESET}  "
             f"{_YELLOW}[P]{_RESET} Checkpoints={_WHITE}{cp_lbl}{_RESET}"
         )
-        push(
+        row1_med = (
+            f" {_YELLOW}[U]{_RESET} URL  {_YELLOW}[C]{_RESET} Conc={_WHITE}{c_disp}{_RESET}  "
+            f"{_YELLOW}[D]{_RESET} Dur={_WHITE}{format_duration_short(eff_dur_s)}{_RESET}  "
+            f"{_YELLOW}[P]{_RESET} CP={_WHITE}{cp_lbl}{_RESET}"
+        )
+        push(row1_wide if ansi_visible_len(row1_wide) <= w else row1_med)
+        row2_wide = (
             f" {_YELLOW}[L]{_RESET} Label={_WHITE}{lbl_wide}{_RESET}  "
             f"{_YELLOW}[A]{_RESET} Auth={_WHITE}{key_show}{_RESET}  "
             f"{_YELLOW}[R]{_RESET} Re-probe  "
             f"{_YELLOW}[V]{_RESET} Compare({len(recent_runs)})  "
             f"{_YELLOW}[G]{_RESET} Graphs"
         )
-        if w < 100:
-            push(
+        row2_med = (
+            f" {_YELLOW}[L]{_RESET} Lbl={_WHITE}{lbl_wide}{_RESET}  "
+            f"{_YELLOW}[A]{_RESET} Auth={_WHITE}{key_show}{_RESET}  "
+            f"{_YELLOW}[R]{_RESET} Probe  "
+            f"{_YELLOW}[V]{_RESET} Cmp({len(recent_runs)})  "
+            f"{_YELLOW}[G]{_RESET} Graphs"
+        )
+        push(row2_wide if ansi_visible_len(row2_wide) <= w else row2_med)
+        tog_full = [
+            f"{_YELLOW}[K]{_RESET} Canary={can_txt}",
+            f"{_YELLOW}[O]{_RESET} Graphs={grp_txt}",
+            f"{_YELLOW}[X]{_RESET} Think={thk_txt}",
+            f"{_YELLOW}[S]{_RESET} Size={sz_txt}",
+            f"{_YELLOW}[T]{_RESET} Trans={tr_txt}",
+            f"{_YELLOW}[M]{_RESET} Rep={rep_txt}",
+        ]
+        tog_rows = _pack_styled_rows(tog_full, max_w=w, sep="  ", indent=" ")
+        if len(tog_rows) == 1 or (len(lines) + len(tog_rows) + 3 <= max_lines):
+            for tr_ln in tog_rows:
+                push(tr_ln)
+        else:
+            tog_med_1l = (
+                f" {_YELLOW}[K]{_RESET}Can:{can_txt}  {_YELLOW}[O]{_RESET}Graph:{grp_txt}  "
+                f"{_YELLOW}[X]{_RESET}Think:{thk_txt}  {_YELLOW}[S]{_RESET}Size:{sz_txt}  "
+                f"{_YELLOW}[T]{_RESET}Tr:{tr_txt}  {_YELLOW}[M]{_RESET}Rep:{rep_txt}"
+            )
+            tog_tight_1l = (
                 f" {_YELLOW}[K]{_RESET}Can:{can_txt} {_YELLOW}[O]{_RESET}Grph:{grp_txt} "
                 f"{_YELLOW}[X]{_RESET}Thk:{thk_txt} {_YELLOW}[S]{_RESET}Sz:{sz_txt} "
                 f"{_YELLOW}[T]{_RESET}Tr:{tr_txt} {_YELLOW}[M]{_RESET}Rep:{rep_txt}"
             )
-        else:
-            push(
-                f" {_YELLOW}[K]{_RESET} Canary={can_txt}  {_YELLOW}[O]{_RESET} Graphs={grp_txt}  "
-                f"{_YELLOW}[X]{_RESET} Think={thk_txt}  {_YELLOW}[S]{_RESET} Size={sz_txt}  "
-                f"{_YELLOW}[T]{_RESET} Trans={tr_txt}  {_YELLOW}[M]{_RESET} Rep={rep_txt}"
-            )
+            push(tog_med_1l if ansi_visible_len(tog_med_1l) <= w else tog_tight_1l)
 
     # Equivalent CLI command (shell-quoted)
     cli_parts = ["python", "tokbench.pyz", cfg.base_url]
@@ -782,9 +943,31 @@ def render_launcher_frame(
         cli_parts += ["--no-thinking"]
     if sz_val != "strict":
         cli_parts += ["--token-sizing", sz_val]
-    push(f" {_DIM}CLI:{_RESET} {_CYAN}{' '.join(cli_parts)}{_RESET}")
+    cli_str = " ".join(cli_parts)
+    cli_single = f" {_DIM}CLI:{_RESET} {_CYAN}{cli_str}{_RESET}"
     notice_txt = f"  {_YELLOW}{status_notice}{_RESET}" if status_notice else ""
-    push(f" {_GREEN}{_BOLD}[Enter] Launch Benchmark{_RESET}    {_DIM}[Q] Quit{_RESET}{notice_txt}")
+    footer_line = ansi_truncate(
+        f" {_GREEN}{_BOLD}[Enter] Launch Benchmark{_RESET}    {_DIM}[Q] Quit{_RESET}{notice_txt}",
+        w,
+    ) + clr
+
+    # Wrap CLI preview cleanly onto up to 2 lines when height permits, always preserving the Launch footer
+    rem_for_cli = max_lines - len(lines) - 1
+    if ansi_visible_len(cli_single) <= w or rem_for_cli <= 1:
+        if rem_for_cli >= 1:
+            push(cli_single)
+    else:
+        cli_wrapped = _wrap_plain(cli_str, max(24, w - 6))
+        for ci_ln, c_chunk in enumerate(cli_wrapped[: min(2, rem_for_cli)]):
+            if ci_ln == 0:
+                push(f" {_DIM}CLI:{_RESET} {_CYAN}{c_chunk}{_RESET}")
+            else:
+                suffix = " …" if len(cli_wrapped) > 2 else ""
+                push(f"      {_CYAN}{c_chunk}{suffix}{_RESET}")
+
+    if len(lines) >= max_lines:
+        lines = lines[: max_lines - 1]
+    lines.append(footer_line)
 
     return "\n".join(lines[:max_lines])
 
@@ -1006,7 +1189,7 @@ def run_interactive_launcher(
                 status_notice = ""
                 dirty = True
 
-            w = max(44, min(96, int(cols)))
+            w = max(44, min(104, int(cols)))
             narrow = w < 78
             k_low = key.lower()
             if key in ("TAB", "]") or key in ("SHIFT_TAB", "["):
