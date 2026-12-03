@@ -51,6 +51,7 @@ from .tui import LiveMonitor
 
 SLO_TTFT_MS_BY_CLASS: dict[str, float] = {
     "interactive": 2000.0,
+    "chat_multiturn": 2000.0,
     "agentic_multiturn": 3000.0,
     "long_decode": 3000.0,
     "heavy_prefill": 10000.0,
@@ -66,6 +67,7 @@ SLO_MIN_USER_TOK_S = 15.0
 
 _SLO_CLASS_TAGS: dict[str, str] = {
     "interactive": "Chat",
+    "chat_multiturn": "Bot",
     "agentic_multiturn": "Code",
     "heavy_prefill": "Docs",
     "long_decode": "Long",
@@ -2026,7 +2028,7 @@ def _run_closed_loop_stage(
                     if random_class_pool:
                         if (
                             active_cls is not None
-                            and active_cls.get("kind") == "agentic_multiturn"
+                            and active_cls.get("kind") in ("agentic_multiturn", "chat_multiturn")
                             and hasattr(factory, "has_open_session")
                             and factory.has_open_session(lane_id)
                         ):
@@ -2040,7 +2042,7 @@ def _run_closed_loop_stage(
 
                 think_min, think_max = cur_cls.get("think_time_ms", [0, 0])
                 need_echo = (
-                    cur_cls.get("kind") == "agentic_multiturn"
+                    cur_cls.get("kind") in ("agentic_multiturn", "chat_multiturn")
                     and (echo_assistant or bool(cur_cls.get("echo_assistant", False)))
                 )
                 exp_schema = getattr(req, "expected_schema", None)
@@ -2593,7 +2595,7 @@ def _run_open_loop_stage(
                     busy_virtual_lanes.add(virt_lane)
 
                 need_echo = (
-                    cls_spec.get("kind") == "agentic_multiturn"
+                    cls_spec.get("kind") in ("agentic_multiturn", "chat_multiturn")
                     and (echo_assistant or bool(cls_spec.get("echo_assistant", False)))
                 )
                 with factory_lock:

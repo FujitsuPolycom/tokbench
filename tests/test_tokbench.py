@@ -694,13 +694,13 @@ class TestTokbench(unittest.TestCase):
         self.assertFalse(mon_doc.toggle_details())
 
     def test_launcher_menu_and_colored_narrow_summary(self) -> None:
-        cfg = LaunchConfig(action="run", base_url="http://127.0.0.1:8000", scenario="realistic-prod")
+        cfg = LaunchConfig(action="run", base_url="http://127.0.0.1:8000", scenario="chat-bot")
         probe = {"status": "online", "engine": "flare", "model": "DeepSeek-V4.1-Flash"}
         names = list(SCENARIOS.keys())
         for test_w, test_h in ((54, 28), (104, 36)):
             frame = render_launcher_frame(
                 scenario_names=names,
-                selected_idx=names.index("realistic-prod"),
+                selected_idx=names.index("chat-bot"),
                 cfg=cfg,
                 probe_state=probe,
                 recent_runs=[],
@@ -712,7 +712,7 @@ class TestTokbench(unittest.TestCase):
             for ln in f_lines:
                 self.assertLessEqual(ansi_visible_len(ln), test_w)
             plain = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", frame)
-            self.assertIn("realistic-prod", plain)
+            self.assertIn("chat-bot", plain)
             self.assertIn("How it runs:", plain)
             self.assertIn("ONLINE", plain)
 
@@ -1245,15 +1245,15 @@ class TestTokbench(unittest.TestCase):
         from tokbench.scenarios import select_default_mixed_scenario
         from tokbench.telemetry import discover_model
 
-        # 1. Pure ladder mapping checks
+        # 1. Pure ladder mapping checks (2-tier mixed-c8 / mixed-c32 ladder)
         self.assertEqual(select_default_mixed_scenario(None), ("mixed-c32", None))
-        self.assertEqual(select_default_mixed_scenario(4), ("mixed-c4", None))
+        self.assertEqual(select_default_mixed_scenario(4), ("mixed-c8", 4))
         self.assertEqual(select_default_mixed_scenario(8), ("mixed-c8", None))
-        self.assertEqual(select_default_mixed_scenario(16), ("mixed-c16", None))
+        self.assertEqual(select_default_mixed_scenario(16), ("mixed-c32", 16))
         self.assertEqual(select_default_mixed_scenario(24), ("mixed-c32", 24))
         self.assertEqual(select_default_mixed_scenario(32), ("mixed-c32", None))
-        self.assertEqual(select_default_mixed_scenario(64), ("mixed-c64", None))
-        self.assertEqual(select_default_mixed_scenario(512), ("mixed-c64", None))
+        self.assertEqual(select_default_mixed_scenario(64), ("mixed-c32", 64))
+        self.assertEqual(select_default_mixed_scenario(512), ("mixed-c32", 64))
 
         # 2. Probe Flare (/v1/models), llama.cpp (/props), and SGLang (/get_server_info)
         for kind, expected_mc in (("flare", 8), ("llamacpp", 16), ("sglang", 256)):
@@ -4995,6 +4995,102 @@ flare_mixed_grammar_decode_steps_total 40
             self.assertIn("idle:32", plain, f"Missing state summary at {w}x{h}")
             for tag in ("Chat:", "Code:", "Docs:", "Long:", "JSON:", "Tool:"):
                 self.assertIn(tag, plain, f"Missing lane tag {tag} at {w}x{h}")
+
+    def test_tb2_chatbot_multiturn_and_retired_mixed_aliases(self) -> None:
+        from tokbench.scenarios import CORE_SCENARIOS, get_scenario_tab_names
+
+        # 1. Trimmed duplicate mixed-c* clones removed from menu but preserved as hidden CLI aliases
+        retired_expected = {
+            "mixed-c4": 4,
+            "mixed-c16": 16,
+            "mixed-c64": 64,
+            "high-c128": 128,
+            "realistic-prod": 32,
+        }
+        all_tabs = get_scenario_tab_names("all")
+        self.assertIn("chat-bot", SCENARIOS)
+        self.assertIn("chat-bot", CORE_SCENARIOS)
+        self.assertEqual(len(SCENARIOS), 25)
+        for old_name, exp_c in retired_expected.items():
+            self.assertNotIn(old_name, SCENARIOS)
+            self.assertNotIn(old_name, all_tabs)
+            loaded = load_scenario(old_name)
+            self.assertEqual(loaded["concurrency"], exp_c)
+
+        # Alias `chatbot` resolves cleanly to `chat-bot`
+        cb_spec = load_scenario("chatbot")
+        self.assertEqual(cb_spec["name"], "chat-bot")
+        self.assertEqual(cb_spec["concurrency"], 24)
+        self.assertGreaterEqual(float(cb_spec["temperature"]), 0.6)
+
+        # 2. Multi-turn conversational prompt generation: shared persona, no tool/code dumps, real echo
+        cls_spec = cb_spec["classes"][0]
+        self.assertEqual(cls_spec["kind"], "chat_multiturn")
+        fac = DeterministicPromptFactory(
+            seed=42,
+            run_nonce="cbtest",
+            lane_classes=[cls_spec, cls_spec],
+            echo_assistant=True,
+        )
+        r0 = fac.next_request(0, cls_spec)
+        r1_lane1 = fac.next_request(1, cls_spec)
+        self.assertIsNone(r0.tools)
+        self.assertEqual(r0.turn_index, 0)
+        self.assertEqual(len(r0.messages), 2)
+        self.assertEqual(r0.messages[0]["role"], "system")
+        self.assertIn("helpful, friendly", r0.messages[0]["content"].lower())
+        self.assertNotIn("Shared Workspace & Tool Definitions", r0.messages[0]["content"])
+        self.assertNotIn("struct ", r0.messages[1]["content"])
+        # Lane 0 and Lane 1 use slots 0 and 1 of the shared chatbot persona pool
+        self.assertEqual(r1_lane1.messages[0]["role"], "system")
+
+        fac.record_assistant_reply(0, "Here is my custom assistant answer for turn 1!", "")
+        r0_t2 = fac.next_request(0, cls_spec)
+        self.assertEqual(r0_t2.turn_index, 1)
+        self.assertEqual(r0_t2.expected_cache_mode, "prefix_hit")
+        self.assertEqual(len(r0_t2.messages), 4)
+        self.assertEqual(r0_t2.messages[2]["role"], "assistant")
+        self.assertEqual(r0_t2.messages[2]["content"], "Here is my custom assistant answer for turn 1!")
+        self.assertEqual(r0_t2.messages[3]["role"], "user")
+
+        # 3. End-to-end chat-bot benchmark run against mock Flare server enforcing temp >= 0.6
+        fast_cb = load_scenario("chat-bot")
+        fast_cb["classes"][0]["think_time_ms"] = [10, 30]
+        state = _MockServerState(
+            is_flare=True,
+            model_id="ChatBot-Test",
+            ttft_s=0.008,
+            itl_s=0.002,
+            use_reasoning_first=False,
+            enforce_min_temperature=0.6,
+        )
+        srv, url = _start_mock_server(state)
+        try:
+            art = run_benchmark(
+                base_url=url,
+                scenario=fast_cb,
+                concurrency_override=4,
+                warmup_override=0.1,
+                duration_override=0.8,
+                drain_override=0.8,
+                output_scale=0.1,
+            )
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+        self.assertEqual(art["primary"]["comparability"]["errors"], 0)
+        self.assertGreater(art["primary"]["comparability"]["completed_ok"], 4)
+        self.assertTrue(all(t >= 0.6 for t in state.seen_temperatures))
+        self.assertIn("chat_multiturn", art["primary"]["by_class"])
+        # Multi-turn history grew beyond 1 turn (mock server credits cached tokens whenever len(messages) > 2)
+        self.assertGreater(state.reused_tokens, 0)
+
+        txt = format_single_summary(art, color=False, width=76)
+        self.assertIn("chat-bot", txt)
+        self.assertIn("Bot", txt)
+        html_out = render_html_report([art])
+        self.assertIn("chat-bot", html_out)
 
 
 if __name__ == "__main__":

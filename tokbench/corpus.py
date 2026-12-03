@@ -487,6 +487,69 @@ _VISION_TASKS = (
     "Analyze the attached profiling capture image together with the incident context below. Summarize the key color-band gradients, highlighted rectangular regions, and recommended remediation steps.",
 )
 
+_CHATBOT_SYSTEM_PROMPT = (
+    "You are a helpful, friendly, and clear everyday AI assistant chatting directly with a user. "
+    "Answer conversationally in plain language, keep structure easy to scan on a screen, remember "
+    "earlier turns in this conversation, ask a brief clarifying question only when genuinely needed, "
+    "and give practical, grounded advice without unnecessary filler."
+)
+
+_CHATBOT_PERSONA_NOTES = (
+    "Tone guideline: match the user's pacing—concise for quick questions, structured with short bullets for multi-step plans.",
+    "Accuracy guideline: distinguish concrete facts from estimates, call out assumptions briefly, and suggest simple ways to verify.",
+    "Formatting guideline: prefer short paragraphs, clear numbered checklists, and compact side-by-side comparisons when weighing options.",
+    "Continuity guideline: build directly on what the user shared in previous turns instead of repeating background they already know.",
+    "Safety & practicality guideline: favor realistic budgets, standard tools, and safe everyday steps people can follow right away.",
+    "Clarity guideline: explain jargon in plain English when it comes up, and highlight the single highest-impact first step.",
+)
+
+_CHATBOT_OPENERS = (
+    "I'm planning a relaxed 4-day trip to {place} next month with a moderate budget and love good local food and scenic walks. What rough itinerary would you suggest?",
+    "I have about 35 minutes to cook dinner tonight using {ingredient} and pantry staples. Can you suggest two easy, flavorful ideas?",
+    "Our home Wi-Fi drops video calls in the back office whenever someone streams in the living room. What are the simplest things to check before buying new gear?",
+    "I want to build a realistic 3-day-a-week strength routine at home with just dumbbells and a pull-up bar. How should I structure the workouts?",
+    "Can you explain how {topic} works in plain English, like you're chatting with a curious friend over coffee?",
+    "I'm comparing two laptops for everyday work, light photo editing, and travel—one has longer battery life and the other has a brighter screen and more RAM. How should I weigh that trade-off?",
+    "Help me draft a polite, concise message to a small vendor asking for an updated delivery timeline on an order that's three days late.",
+    "I'm trying to organize a messy garage wall into a practical tool and camping-gear zone over one weekend. Where should I start?",
+    "I'm picking up {skill} after work for 30 minutes a day. What's a sensible 2-week mini-project so I actually retain what I learn?",
+    "Recommend three engaging {media} picks that are smart and well-paced without feeling overly bleak—and tell me in one sentence why each stands out.",
+    "We want to save a bit more each month without feeling miserable. What are five practical areas where families usually find easy monthly wins?",
+    "My plants on a bright east-facing windowsill keep getting yellow leaves even though I water them once a week. What are the most likely causes?",
+)
+
+_CHATBOT_DETAILS = (
+    "For context, I'd rather keep things straightforward and low-stress than chase perfection.",
+    "I'm mostly doing this on weekday evenings, so anything that fits into short 20-30 minute blocks helps a lot.",
+    "If there are two good approaches, let me know which one is easier to start with and why.",
+    "I've tried a few generic tips online already, so specific examples or numbers would be really helpful.",
+    "Keep the answer easy to read on my phone—short sections or bullets are great.",
+    "Feel free to point out any common gotchas beginners run into so I don't waste time.",
+)
+
+_CHATBOT_FOLLOWUPS = (
+    "Thanks, that makes sense! Could you zoom in on step {step} and walk me through exactly how to do that part?",
+    "What if I only have half the time and want the simplest version that still gets 80% of the benefit?",
+    "Can you turn the best option from above into a quick checklist I can follow tonight?",
+    "Wait—what's the biggest downside or hidden trade-off of the first idea compared to the second?",
+    "Could you give me a concrete example so I can picture how that plays out in real life?",
+    "Nice! Now rewrite the key takeaway as a short, friendly note I can share with my {audience}.",
+    "What if we tweak the plan slightly for {constraint}? Would you change your main recommendation?",
+    "Out of everything you mentioned, if I only do ONE thing this week, which one gives the biggest payoff?",
+    "That's super helpful. Are there any quick red flags that would tell me it's not working as expected?",
+    "Could you summarize our conversation so far in 4 crisp bullet points I can save to my notes?",
+    "Actually, let's explore the alternative approach you hinted at—how would that look day to day?",
+    "One last question on this: how would I know when it's time to level up or switch approaches later?",
+)
+
+_CHATBOT_PLACES = ("Kyoto", "Lisbon", "Vancouver", "Savannah", "Edinburgh", "San Diego", "Montreal", "Austin")
+_CHATBOT_INGREDIENTS = ("chicken thighs and broccoli", "chickpeas and spinach", "salmon fillets and rice", "pasta, garlic, and cherry tomatoes", "tofu and bell peppers")
+_CHATBOT_TOPICS = ("heat pumps", "index funds", "solid-state batteries", "noise-canceling headphones", "sourdough fermentation", "DNS and HTTPS")
+_CHATBOT_SKILLS = ("Python automation", "SQL queries", "home espresso dialing-in", "basic woodworking", "digital photography")
+_CHATBOT_MEDIA = ("sci-fi novels", "mystery series", "history podcasts", "co-op board games", "documentary films")
+_CHATBOT_AUDIENCES = ("partner", "teammate", "neighbor", "family group chat", "study group")
+_CHATBOT_CONSTRAINTS = ("a tighter budget", "bad weather", "a busy travel week", "complete beginners", "limited space")
+
 
 def estimate_tokens(text: str, chars_per_token: float = CHARS_PER_TOKEN) -> int:
     cpt = _clamp_chars_per_token(chars_per_token)
@@ -866,8 +929,43 @@ class DeterministicPromptFactory:
         self._shared_prefixes[key] = text
         return text
 
+    def _get_chatbot_shared_prefix(
+        self,
+        pool_name: str,
+        slot_idx: int,
+        target_tokens: int,
+        *,
+        chars_per_token: float | None = None,
+    ) -> str:
+        cpt = self.chars_per_token if chars_per_token is None else _clamp_chars_per_token(chars_per_token)
+        key = (f"chat:{pool_name}", slot_idx, target_tokens, round(cpt, 2))
+        cached = self._shared_prefixes.get(key)
+        if cached is not None:
+            return cached
+        h = hashlib.blake2b(f"{self.seed}:chat_shared:{pool_name}:{slot_idx}".encode("utf-8"), digest_size=8).digest()
+        srng = random.Random(int.from_bytes(h, "little"))
+        parts: list[str] = [
+            _CHATBOT_SYSTEM_PROMPT,
+            f"Assistant profile: {self.run_nonce}-{pool_name}-v{slot_idx + 1}.",
+        ]
+        target_chars = max(160, int(round(target_tokens * cpt)))
+        idx = 0
+        while sum(len(p) + 1 for p in parts) < target_chars:
+            note = _CHATBOT_PERSONA_NOTES[(slot_idx + idx) % len(_CHATBOT_PERSONA_NOTES)]
+            if idx < len(_CHATBOT_PERSONA_NOTES):
+                parts.append(note)
+            else:
+                parts.append(f"{note} (Ref #{srng.randint(100, 999)})")
+            idx += 1
+        text = "\n".join(parts)[:target_chars].rstrip()
+        self._shared_prefixes[key] = text
+        return text
+
     def _scale_prompt(self, n: int) -> int:
         return max(64, int(round(n * self.prompt_scale)))
+
+    def _scale_chat_prompt(self, n: int) -> int:
+        return max(16, int(round(n * self.prompt_scale)))
 
     def _scale_output(self, n: int) -> int:
         return max(16, int(round(n * self.output_scale)))
@@ -888,6 +986,8 @@ class DeterministicPromptFactory:
 
         if kind == "agentic_multiturn":
             return self._next_agentic(lane_id, seq, rng, class_spec, max_tokens, req_id)
+        if kind == "chat_multiturn":
+            return self._next_chatbot(lane_id, seq, rng, class_spec, max_tokens, req_id)
         if kind == "structured_json":
             return self._next_structured_json(lane_id, seq, rng, class_spec, max_tokens, req_id)
         if kind == "tool_calling":
@@ -1357,4 +1457,131 @@ class DeterministicPromptFactory:
             max_tokens=max_tokens,
             messages=[dict(m) for m in sess.messages],
             tools=tools_payload,
+        )
+
+    def _next_chatbot(
+        self,
+        lane_id: int,
+        seq: int,
+        rng: random.Random,
+        class_spec: dict[str, Any],
+        max_tokens: int,
+        req_id: str,
+    ) -> GeneratedRequest:
+        """Generate natural multi-turn human chatbot sessions with shared persona prefix and assistant echo."""
+        cls_name = class_spec["name"]
+        p_min, p_max = class_spec["prompt_tokens"]
+        turn_delta_min, turn_delta_max = class_spec.get("turn_delta_tokens", (25, 220))
+        turns_min, turns_max = class_spec.get("turns_per_session", (4, 10))
+        skew = class_spec.get("length_skew", "log")
+        cpt = self.chars_per_token
+
+        def _pad_chat_turn(lead: str, target_toks: int) -> str:
+            target_chars = max(len(lead), int(round(target_toks * cpt)))
+            if len(lead) >= target_chars:
+                return lead
+            chunks = [lead]
+            cur_len = len(lead)
+            detail_order = list(_CHATBOT_DETAILS)
+            rng.shuffle(detail_order)
+            idx = 0
+            while cur_len < target_chars:
+                sent = detail_order[idx % len(detail_order)]
+                if idx >= len(detail_order):
+                    sent = f"{sent} (Note {rng.randint(1, 99)}.)"
+                chunks.append(sent)
+                cur_len += len(sent) + 1
+                idx += 1
+            return " ".join(chunks)[:target_chars].rstrip()
+
+        sess = self._sessions.get(lane_id)
+        if sess is None or sess.turn >= sess.max_turns:
+            user_target = self._scale_chat_prompt(self._sample_range(rng, p_min, p_max, skew=skew))
+            max_turns = rng.randint(turns_min, turns_max)
+            session_id = f"{self.run_nonce}-chat-l{lane_id}-s{seq}"
+
+            shared_pool = class_spec.get("shared_prefix_pool")
+            shared_toks = self._scale_chat_prompt(int(class_spec.get("shared_prefix_tokens", 0))) if shared_pool else 0
+            if shared_pool and shared_toks > 0:
+                pool_slots = max(1, int(class_spec.get("shared_prefix_slots", 2)))
+                slot_idx = self._class_rank(cls_name, lane_id) % pool_slots
+                sys_content = self._get_chatbot_shared_prefix(str(shared_pool), slot_idx, shared_toks, chars_per_token=cpt)
+                cache_mode = "shared_prefix"
+            else:
+                sys_content = _CHATBOT_SYSTEM_PROMPT
+                cache_mode = "cold"
+
+            opener_tmpl = rng.choice(_CHATBOT_OPENERS)
+            opener = opener_tmpl.format(
+                place=rng.choice(_CHATBOT_PLACES),
+                ingredient=rng.choice(_CHATBOT_INGREDIENTS),
+                topic=rng.choice(_CHATBOT_TOPICS),
+                skill=rng.choice(_CHATBOT_SKILLS),
+                media=rng.choice(_CHATBOT_MEDIA),
+            )
+            user_text = _pad_chat_turn(f"[Chat {session_id}] {opener}", user_target)
+            messages = [
+                {"role": "system", "content": sys_content},
+                {"role": "user", "content": user_text},
+            ]
+            total_est = sum(estimate_tokens(str(m.get("content", "")), cpt) for m in messages)
+            sess = AgenticSessionState(
+                session_id=session_id,
+                messages=messages,
+                turn=1,
+                max_turns=max_turns,
+                base_prefix_tokens=total_est,
+            )
+            self._sessions[lane_id] = sess
+            return GeneratedRequest(
+                request_id=req_id,
+                traffic_class=cls_name,
+                lane_id=lane_id,
+                turn_index=0,
+                session_id=session_id,
+                expected_cache_mode=cache_mode,
+                target_prompt_tokens=total_est,
+                max_tokens=max_tokens,
+                messages=[dict(m) for m in sess.messages],
+            )
+
+        # Follow-up turn: echo the server's actual prior assistant reply so KV prefix reuse hits real chat history
+        turn_num = sess.turn + 1
+        delta_tokens = self._scale_chat_prompt(self._sample_range(rng, turn_delta_min, turn_delta_max, skew=skew))
+        use_echo = self.echo_assistant or bool(class_spec.get("echo_assistant", False))
+        if use_echo and (sess.last_assistant_content or sess.last_assistant_reasoning):
+            asst_msg: dict[str, Any] = {"role": "assistant", "content": sess.last_assistant_content or ""}
+            if sess.last_assistant_reasoning:
+                asst_msg["reasoning_content"] = sess.last_assistant_reasoning
+            sess.last_assistant_content = None
+            sess.last_assistant_reasoning = None
+        else:
+            asst_stub = (
+                f"Here is a clear breakdown for turn {sess.turn}: start with the simplest option first, "
+                "test it for a couple of days, and adjust once you see what feels natural."
+            )
+            asst_msg = {"role": "assistant", "content": asst_stub}
+
+        f_tmpl = rng.choice(_CHATBOT_FOLLOWUPS)
+        followup_lead = f_tmpl.format(
+            step=rng.randint(1, 3),
+            audience=rng.choice(_CHATBOT_AUDIENCES),
+            constraint=rng.choice(_CHATBOT_CONSTRAINTS),
+        )
+        followup_text = _pad_chat_turn(followup_lead, delta_tokens)
+        sess.messages.append(asst_msg)
+        sess.messages.append({"role": "user", "content": followup_text})
+        sess.turn = turn_num
+
+        total_est = sum(estimate_tokens(str(m.get("content", "")), cpt) for m in sess.messages)
+        return GeneratedRequest(
+            request_id=req_id,
+            traffic_class=cls_name,
+            lane_id=lane_id,
+            turn_index=turn_num - 1,
+            session_id=sess.session_id,
+            expected_cache_mode="prefix_hit",
+            target_prompt_tokens=total_est,
+            max_tokens=max_tokens,
+            messages=[dict(m) for m in sess.messages],
         )

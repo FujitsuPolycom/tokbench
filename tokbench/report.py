@@ -22,12 +22,14 @@ _PALETTE = ("#38bdf8", "#f97316", "#a78bfa", "#34d399", "#fb7185", "#facc15")
 
 _DEFAULT_SLO_TTFT_MS: dict[str, float] = {
     "interactive": 2000.0,
+    "chat_multiturn": 2000.0,
     "agentic_multiturn": 3000.0,
     "long_decode": 3000.0,
     "heavy_prefill": 10000.0,
 }
 _SLO_CLASS_LABELS: dict[str, str] = {
     "interactive": "Chat",
+    "chat_multiturn": "Bot",
     "agentic_multiturn": "Code",
     "long_decode": "Long",
     "heavy_prefill": "Docs",

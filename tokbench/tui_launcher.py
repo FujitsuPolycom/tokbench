@@ -50,14 +50,11 @@ from .tui import (
 
 # Concise plain-English "What it catches" blurb for each built-in scenario
 _SCENARIO_CATCHES: dict[str, str] = {
-    "mixed-c32": "Realistic C=32 mixed load: shared-prefix coding agents, heavy-prefill HoL decode stalls, KV & admission pressure.",
-    "realistic-prod": "Full production simulation with 2K org-wide shared tool prefixes, real assistant echo, log-skewed prompts & tool think times.",
+    "mixed-c32": "Realistic C=32 mixed load: shared-prefix coding agents, heavy-prefill HoL decode stalls, KV & admission pressure (pass -c N for other widths).",
+    "chat-bot": "Realistic C=24 human chatbot (4-10 turns, shared persona prefix, real assistant echo, 40-350 tok prompts, 0.5-2s pauses) — tests conversational TTFT & multi-turn prefix reuse.",
     "soak-5m": "5-min all-in-one proving ground (30s warmup + 5m soak w/ 1m checkpoints): mixes Chat, Code, Long & 24K-96K Docs to prove speed + thermal/KV stability.",
     "full-diagnostic": "7-stage dev-regression gauntlet: C=4 chat, C=32 decode, prefix reuse, prefill storm, mixed C=32, KV pressure & 32K-96K long context.",
-    "mixed-c4": "Low-concurrency C=4 mixed check (1 per class) — ideal for single-GPU, GB10/Spark, and snappy interactive dev validation.",
-    "mixed-c8": "Moderate C=8 mixed workload (3 interactive, 3 agents, 1 heavy prefill, 1 long decode) — great for TP1/TP2/Spark dev builds.",
-    "mixed-c16": "Same 4-class mixed serving profile scaled to C=16 for single-GPU or smaller KV pools.",
-    "mixed-c64": "Heavy C=64 saturation to expose admission queueing, KV page exhaustion, and scheduler fairness.",
+    "mixed-c8": "Moderate C=8 mixed workload (3 interactive, 3 agents, 1 heavy prefill, 1 long decode) — great for single-GPU and TP1/TP2/Spark dev builds.",
     "decode-saturation": "Pure C=32 decode ceiling without heavy prefills — isolates raw decode/speculation speed from prefill interference.",
     "prefill-storm": "12 decode lanes hammered by 4 cold 14K-28K prefills — immediately exposes chunked-prefill decode freezes.",
     "agentic-coding": "24 multi-turn coding agents with real assistant echo & 2K shared tool prefix — tests KV prefix caching & eviction.",
@@ -71,7 +68,6 @@ _SCENARIO_CATCHES: dict[str, str] = {
     "structured-json": "C=24 constrained decoding (16 strict JSON Schema lanes + 8 Chat canaries) — exposes CPU grammar-mask overhead & JSON validity rate.",
     "vision-mixed": "C=8 multimodal mix (4 synthetic-PNG Vision lanes up to 1024x768 + 4 Chat canaries) — exposes vision encoder HoL decode stalls.",
     "doc-analysis": "C=16 pure one-shot cold document/TTP/report analysis (1.2K-64K docs, 0% prefix reuse) — exposes bimodal prefill HoL & sustained summary decode.",
-    "high-c128": "High-concurrency C=128 mixed load (40 Chat, 48 Code, 12 Docs, 28 Long) built for large multi-GPU clusters via asyncio client.",
     "tool-calling": "C=24 OpenAI function-calling mix (16 required tool-call lanes + 8 Chat canaries) — exposes streaming delta.tool_calls parser bugs, argument JSON corruption & raw tool-tag leaks.",
     "find-max": "Adaptive max-goodput finder: ramps open-loop RPS up (or steps down on smaller GPUs) to bracket target SLO (default 90%), then bisects max sustainable goodput.",
     "abort-storm": "C=24 disconnect resilience stress (20% intentional mid-prefill/decode TCP aborts) — catches KV page leaks, orphaned slots & collateral stalls.",
@@ -83,6 +79,7 @@ _SCENARIO_CATCHES: dict[str, str] = {
 
 _CLASS_META = {
     "interactive": ("Chat", "Interactive Chat", _BRIGHT_CYAN),
+    "chat_multiturn": ("Bot", "Multi-Turn Chatbot", _BRIGHT_CYAN),
     "agentic_multiturn": ("Code", "Multi-Turn Coding Agent", _MAGENTA),
     "heavy_prefill": ("Docs", "Heavy Prefill", _YELLOW),
     "long_decode": ("Long", "Long Output", _BLUE),

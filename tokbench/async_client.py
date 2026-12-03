@@ -1268,7 +1268,7 @@ def run_async_closed_loop_records(
                 if random_class_pool:
                     if (
                         active_cls is not None
-                        and active_cls.get("kind") == "agentic_multiturn"
+                        and active_cls.get("kind") in ("agentic_multiturn", "chat_multiturn")
                         and hasattr(factory, "has_open_session")
                         and factory.has_open_session(lane_id)
                     ):
@@ -1280,7 +1280,7 @@ def run_async_closed_loop_records(
                     cur_cls = cls_spec
 
                 think_min, think_max = cur_cls.get("think_time_ms", [0, 0])
-                need_echo = cur_cls.get("kind") == "agentic_multiturn" and (
+                need_echo = cur_cls.get("kind") in ("agentic_multiturn", "chat_multiturn") and (
                     echo_assistant or bool(cur_cls.get("echo_assistant", False))
                 )
                 do_capture = bool(capture_text or need_echo)
@@ -1719,7 +1719,7 @@ def run_async_open_loop_records(
                     next_ephemeral_lane += 1
                 busy_virtual_lanes.add(virt_lane)
 
-                need_echo = cls_spec.get("kind") == "agentic_multiturn" and (
+                need_echo = cls_spec.get("kind") in ("agentic_multiturn", "chat_multiturn") and (
                     echo_assistant or bool(cls_spec.get("echo_assistant", False))
                 )
                 req = factory.next_request(virt_lane, cls_spec)

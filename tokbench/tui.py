@@ -53,6 +53,7 @@ _SPARK_CHARS = " ▁▂▃▄▅▆▇█"
 
 _CLASS_TAG = {
     "interactive": ("Chat", _BRIGHT_CYAN),
+    "chat_multiturn": ("Bot", _BRIGHT_CYAN),
     "agentic_multiturn": ("Code", _MAGENTA),
     "heavy_prefill": ("Docs", _YELLOW),
     "long_decode": ("Long", _BLUE),
@@ -67,6 +68,7 @@ _CLASS_TAG = {
 
 _CLASS_SHORT_LEGEND = {
     "interactive": "Q&A",
+    "chat_multiturn": "chat",
     "agentic_multiturn": "agent",
     "heavy_prefill": "prefill",
     "long_decode": "gen",
@@ -81,6 +83,7 @@ _CLASS_SHORT_LEGEND = {
 
 _CLASS_DETAIL_DESC = {
     "interactive": "short Q&A chat prompts",
+    "chat_multiturn": "multi-turn human chat sessions with assistant echo",
     "agentic_multiturn": "multi-turn coding agents reusing prefixes",
     "heavy_prefill": "large cold prompts (heavy prefill load)",
     "long_decode": "sustained long-output decode streams",
@@ -1071,7 +1074,7 @@ class LiveMonitor:
         active_class_order: list[str] = []
         type_pills: list[str] = []
         for tc_key in (
-            "interactive", "agentic_multiturn", "heavy_prefill", "long_decode",
+            "interactive", "chat_multiturn", "agentic_multiturn", "heavy_prefill", "long_decode",
             "structured_json", "tool_calling", "vision", "doc_small", "doc_medium", "doc_large", "replay",
         ):
             tot_tc = type_total.get(tc_key, 0)

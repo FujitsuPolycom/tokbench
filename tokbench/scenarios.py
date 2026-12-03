@@ -199,21 +199,37 @@ SCENARIOS: dict[str, dict[str, Any]] = {
         "temperature": 0.0,
         "classes": _mixed_classes(10, 12, 4, 6),
     },
-    "realistic-prod": {
-        "name": "realistic-prod",
+    "chat-bot": {
+        "name": "chat-bot",
         "description": (
-            "True production-like C=32 traffic mix: org-wide shared coding-agent tool schemas "
-            "(2K shared prefix + real assistant echo), log-skewed prompt lengths, realistic tool-exec "
-            "think times, sporadic 12K-26K RAG/repo prefills, and deep reasoning streams."
+            "Realistic multi-turn human chatbot (C=24, 4-10 turns/session, shared assistant persona prefix, "
+            "real assistant reply echo, short 40-350 tok human prompts, 0.5-2s reading/typing pauses). "
+            "Measures conversational TTFT, user reading speed, and real multi-turn KV prefix reuse."
         ),
         "mode": "closed-loop",
-        "concurrency": 32,
-        "warmup_seconds": 15.0,
-        "duration_seconds": 120.0,
-        "drain_seconds": 25.0,
-        "stagger_seconds": 5.0,
-        "temperature": 0.0,
-        "classes": _mixed_classes(9, 14, 4, 5, prod=True),
+        "concurrency": 24,
+        "warmup_seconds": 12.0,
+        "duration_seconds": 90.0,
+        "drain_seconds": 20.0,
+        "stagger_seconds": 4.0,
+        "temperature": 0.6,
+        "classes": [
+            {
+                "name": "chat_multiturn",
+                "weight": 24,
+                "kind": "chat_multiturn",
+                "echo_assistant": True,
+                "shared_prefix_pool": "chatbot_persona_v1",
+                "shared_prefix_slots": 2,
+                "shared_prefix_tokens": 384,
+                "prompt_tokens": [40, 350],
+                "turn_delta_tokens": [25, 220],
+                "turns_per_session": [4, 10],
+                "output_tokens": [120, 420],
+                "think_time_ms": [500, 2000],
+                "slo_ttft_ms": 2000.0,
+            },
+        ],
     },
     "soak-5m": {
         "name": "soak-5m",
@@ -455,26 +471,11 @@ SCENARIOS: dict[str, dict[str, Any]] = {
             },
         ],
     },
-    "mixed-c4": {
-        "name": "mixed-c4",
-        "description": (
-            "Low-concurrency C=4 mixed workload (1 interactive, 1 multi-turn agent, 1 heavy prefill, "
-            "1 long decode). Ideal for single-GPU, GB10/Spark, and fast interactive dev checks."
-        ),
-        "mode": "closed-loop",
-        "concurrency": 4,
-        "warmup_seconds": 10.0,
-        "duration_seconds": 75.0,
-        "drain_seconds": 15.0,
-        "stagger_seconds": 2.0,
-        "temperature": 0.0,
-        "classes": _mixed_classes(1, 1, 1, 1),
-    },
     "mixed-c8": {
         "name": "mixed-c8",
         "description": (
             "Moderate C=8 mixed workload (3 interactive, 3 multi-turn agents, 1 heavy prefill, "
-            "1 long decode). Great sweet spot for small teams and TP1/TP2/Spark testing."
+            "1 long decode). Great sweet spot for small teams and TP1/TP2/Spark testing (pass -c N for other widths)."
         ),
         "mode": "closed-loop",
         "concurrency": 8,
@@ -484,36 +485,6 @@ SCENARIOS: dict[str, dict[str, Any]] = {
         "stagger_seconds": 2.5,
         "temperature": 0.0,
         "classes": _mixed_classes(3, 3, 1, 1),
-    },
-    "mixed-c16": {
-        "name": "mixed-c16",
-        "description": (
-            "Same realistic 4-class mixed workload scaled to C=16 "
-            "(ideal for single-GPU / smaller KV pool comparisons)."
-        ),
-        "mode": "closed-loop",
-        "concurrency": 16,
-        "warmup_seconds": 12.0,
-        "duration_seconds": 75.0,
-        "drain_seconds": 18.0,
-        "stagger_seconds": 3.0,
-        "temperature": 0.0,
-        "classes": _mixed_classes(5, 6, 2, 3),
-    },
-    "mixed-c64": {
-        "name": "mixed-c64",
-        "description": (
-            "High-concurrency C=64 mixed load to stress admission queueing, "
-            "KV page limits, and scheduler fairness."
-        ),
-        "mode": "closed-loop",
-        "concurrency": 64,
-        "warmup_seconds": 15.0,
-        "duration_seconds": 75.0,
-        "drain_seconds": 25.0,
-        "stagger_seconds": 5.0,
-        "temperature": 0.0,
-        "classes": _mixed_classes(20, 24, 8, 12),
     },
     "decode-saturation": {
         "name": "decode-saturation",
@@ -898,21 +869,6 @@ SCENARIOS: dict[str, dict[str, Any]] = {
             },
         ],
     },
-    "high-c128": {
-        "name": "high-c128",
-        "description": (
-            "High-concurrency C=128 mixed workload (40 interactive, 48 multi-turn agents, 12 heavy prefill, "
-            "28 long decode) built for large multi-GPU clusters using the asyncio high-concurrency client."
-        ),
-        "mode": "closed-loop",
-        "concurrency": 128,
-        "warmup_seconds": 15.0,
-        "duration_seconds": 75.0,
-        "drain_seconds": 25.0,
-        "stagger_seconds": 6.0,
-        "temperature": 0.0,
-        "classes": _mixed_classes(40, 48, 12, 28),
-    },
     "tool-calling": {
         "name": "tool-calling",
         "description": (
@@ -1200,12 +1156,73 @@ SCENARIOS: dict[str, dict[str, Any]] = {
 
 SCENARIO_ALIASES: dict[str, str] = {
     "find-knee": "find-max",
+    "chatbot": "chat-bot",
+}
+
+# Hidden backward-compatible CLI aliases for trimmed duplicate mixed-c* presets so
+# existing scripts and commands (`--scenario mixed-c4`, `mixed-c64`, `realistic-prod`, etc.)
+# continue to load with their exact concurrency & mix without cluttering the menu.
+_RETIRED_MIXED_ALIASES: dict[str, dict[str, Any]] = {
+    "mixed-c4": {
+        "base": "mixed-c8",
+        "overrides": {
+            "name": "mixed-c4",
+            "concurrency": 4,
+            "stagger_seconds": 2.0,
+            "classes": _mixed_classes(1, 1, 1, 1),
+        },
+    },
+    "mixed-c16": {
+        "base": "mixed-c32",
+        "overrides": {
+            "name": "mixed-c16",
+            "concurrency": 16,
+            "warmup_seconds": 12.0,
+            "duration_seconds": 75.0,
+            "drain_seconds": 18.0,
+            "stagger_seconds": 3.0,
+            "classes": _mixed_classes(5, 6, 2, 3),
+        },
+    },
+    "mixed-c64": {
+        "base": "mixed-c32",
+        "overrides": {
+            "name": "mixed-c64",
+            "concurrency": 64,
+            "duration_seconds": 75.0,
+            "drain_seconds": 25.0,
+            "stagger_seconds": 5.0,
+            "classes": _mixed_classes(20, 24, 8, 12),
+        },
+    },
+    "high-c128": {
+        "base": "mixed-c32",
+        "overrides": {
+            "name": "high-c128",
+            "concurrency": 128,
+            "duration_seconds": 75.0,
+            "drain_seconds": 25.0,
+            "stagger_seconds": 6.0,
+            "classes": _mixed_classes(40, 48, 12, 28),
+        },
+    },
+    "realistic-prod": {
+        "base": "mixed-c32",
+        "overrides": {
+            "name": "realistic-prod",
+            "duration_seconds": 120.0,
+            "drain_seconds": 25.0,
+            "stagger_seconds": 5.0,
+            "classes": _mixed_classes(9, 14, 4, 5, prod=True),
+        },
+    },
 }
 
 
 VALID_CLASS_KINDS: tuple[str, ...] = (
     "cold",
     "agentic_multiturn",
+    "chat_multiturn",
     "vision",
     "structured_json",
     "tool_calling",
@@ -1218,6 +1235,11 @@ def load_scenario(name_or_path: str) -> dict[str, Any]:
     resolved = SCENARIO_ALIASES.get(name_or_path, name_or_path)
     if resolved in SCENARIOS:
         return copy.deepcopy(SCENARIOS[resolved])
+    if resolved in _RETIRED_MIXED_ALIASES:
+        entry = _RETIRED_MIXED_ALIASES[resolved]
+        spec = copy.deepcopy(SCENARIOS[entry["base"]])
+        spec.update(copy.deepcopy(entry["overrides"]))
+        return spec
     path = Path(name_or_path)
     if path.is_file():
         data = json.loads(path.read_text(encoding="utf-8"))
@@ -1357,8 +1379,8 @@ def validate_scenario(spec: dict[str, Any]) -> None:
 CORE_SCENARIOS: tuple[str, ...] = (
     "mixed-c32",
     "mixed-c8",
+    "chat-bot",
     "random-mix",
-    "realistic-prod",
     "agentic-coding",
     "cold-heavy-mix",
     "find-max",
@@ -1491,11 +1513,8 @@ def assign_lanes(classes: list[dict[str, Any]], concurrency: int) -> list[dict[s
 
 
 _MIXED_CONCURRENCY_LADDER: tuple[tuple[int, str], ...] = (
-    (4, "mixed-c4"),
     (8, "mixed-c8"),
-    (16, "mixed-c16"),
     (32, "mixed-c32"),
-    (64, "mixed-c64"),
 )
 
 
@@ -1504,16 +1523,14 @@ def select_default_mixed_scenario(max_concurrency: int | None) -> tuple[str, int
 
     Returns ``(scenario_name, concurrency_override)``:
     - Unknown / invalid ``max_concurrency`` -> ``("mixed-c32", None)``.
-    - Caps auto-selection at ``64`` (``mixed-c64``) so huge server limits (e.g. 256/1024)
-      don't spawn hundreds of client threads on a zero-flag run.
-    - Exact powers of two (4, 8, 16, 32, 64) select the matching ``mixed-cN`` with no override.
-    - Non-ladder values (e.g. 24 or 12) select the smallest ladder template ``>= C`` with
-      ``concurrency_override = C`` so lane weights preserve balanced traffic proportions at exact C.
+    - Caps auto-selection at ``64`` (``mixed-c32`` with ``concurrency_override=64``) so huge
+      server limits (e.g. 256/1024) don't spawn hundreds of client threads on a zero-flag run.
+    - ``max_concurrency <= 8`` -> ``mixed-c8`` (override only when ``< 8``).
+    - ``max_concurrency > 8`` -> ``mixed-c32`` (override when ``!= 32``).
     """
     if max_concurrency is None or max_concurrency <= 0:
         return "mixed-c32", None
     capped = min(int(max_concurrency), 64)
-    for tier_c, name in _MIXED_CONCURRENCY_LADDER:
-        if capped <= tier_c:
-            return name, (None if capped == tier_c else capped)
-    return "mixed-c64", None
+    if capped <= 8:
+        return "mixed-c8", (None if capped == 8 else capped)
+    return "mixed-c32", (None if capped == 32 else capped)

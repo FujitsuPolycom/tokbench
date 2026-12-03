@@ -33,6 +33,7 @@ _WHITE = "\x1b[97m"
 
 _CLASS_COLOR = {
     "interactive": _BRIGHT_CYAN,
+    "chat_multiturn": _BRIGHT_CYAN,
     "agentic_multiturn": _MAGENTA,
     "heavy_prefill": _YELLOW,
     "long_decode": _BLUE,
@@ -53,6 +54,7 @@ _NON_FLARE_INTERNALS_TITLES = {
 
 _SLO_CLASS_LABELS = {
     "interactive": "Chat",
+    "chat_multiturn": "Bot",
     "agentic_multiturn": "Code",
     "long_decode": "Long",
     "heavy_prefill": "Docs",
@@ -66,6 +68,7 @@ _SLO_CLASS_LABELS = {
 
 _SLO_DEFAULT_TTFT_MS_BY_CLASS: dict[str, float] = {
     "interactive": 2000.0,
+    "chat_multiturn": 2000.0,
     "agentic_multiturn": 3000.0,
     "long_decode": 3000.0,
     "heavy_prefill": 10000.0,
