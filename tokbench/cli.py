@@ -610,17 +610,26 @@ def cmd_run(args: argparse.Namespace) -> int:
 
     use_col = should_use_color(force_no_color=getattr(args, "no_color", False))
     print(format_single_summary(artifact, color=use_col))
+
+    opened_html: bool | None = None
+    if want_open and html_path is not None:
+        opened_html = _open_in_browser(html_path)
+
     if out_path is not None or html_path is not None:
         dim = "\x1b[90m" if use_col else ""
         cyn = "\x1b[36m" if use_col else ""
         rst = "\x1b[0m" if use_col else ""
         if out_path is not None:
-            print(f"  {dim}Saved JSON{rst}  {cyn}{out_path}{rst}")
+            print(f"  {dim}Saved JSON {rst} {cyn}{out_path}{rst}")
         if html_path is not None:
             html_disp = _osc8_link(html_path, str(html_path), enabled=use_col)
-            print(f"  {dim}Saved HTML{rst}  {cyn}{html_disp}{rst}")
-            if not want_open:
-                print(f"  {dim}Open graphs:{rst} tokbench open")
+            if opened_html is True:
+                print(f"  {dim}Saved HTML {rst} {cyn}{html_disp}{rst} {dim}(opened in browser){rst}")
+            elif opened_html is False:
+                print(f"  {dim}Saved HTML {rst} {cyn}{html_disp}{rst} {dim}(open manually){rst}")
+            else:
+                print(f"  {dim}Saved HTML {rst} {cyn}{html_disp}{rst}")
+                print(f"  {dim}Open graphs{rst} tokbench open")
 
     exit_code = 0
     if baseline_artifact is not None:
@@ -634,14 +643,6 @@ def cmd_run(args: argparse.Namespace) -> int:
         print(delta_txt)
         if not passed:
             exit_code = 1
-
-    if want_open and html_path is not None:
-        opened = _open_in_browser(html_path)
-        html_disp = _osc8_link(html_path, str(html_path), enabled=use_col)
-        if opened:
-            print(f"  Opened HTML graphs in browser: {html_disp}")
-        else:
-            print(f"  HTML graphs ready (open manually): {html_disp}")
 
     return exit_code
 

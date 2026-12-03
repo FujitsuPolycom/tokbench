@@ -136,6 +136,14 @@ class _Style:
         col = _RED if val >= bad else (_YELLOW if val >= warn else _GREEN)
         return self.wrap(padded, col)
 
+    def grade_compact_ms(self, val: float | None, *, warn: float, bad: float, width: int = 0) -> str:
+        raw = _fmt_compact_ms(val)
+        padded = f"{raw:>{width}}" if width > 0 else raw
+        if val is None:
+            return self.wrap(padded, _DIM)
+        col = _RED if val >= bad else (_YELLOW if val >= warn else _GREEN)
+        return self.wrap(padded, col)
+
     def grade_pct_low_good(self, val: float | None, *, warn: float, bad: float, width: int = 0) -> str:
         raw = _fmt_num(val, suffix="%")
         padded = f"{raw:>{width}}" if width > 0 else raw
@@ -187,6 +195,23 @@ def _fmt_num(val: float | int | None, *, digits: int = 1, suffix: str = "") -> s
     if isinstance(val, int) and digits == 0:
         return f"{val:,}{suffix}"
     return f"{val:,.{digits}f}{suffix}"
+
+
+def _fmt_compact_ms(val: float | None) -> str:
+    """Format latency crisply in <=6 chars (e.g. 42.5ms, 597ms, 3.09s, 20.6s)."""
+    if val is None:
+        return "-"
+    v = float(val)
+    if v < 100.0:
+        return f"{v:.1f}ms"
+    if v < 1000.0:
+        return f"{v:.0f}ms"
+    sec = v / 1000.0
+    if sec < 10.0:
+        return f"{sec:.2f}s"
+    if sec < 100.0:
+        return f"{sec:.1f}s"
+    return f"{sec:.0f}s"
 
 
 def _fmt_delta(
@@ -1035,7 +1060,7 @@ def format_single_summary(
             s_parts = [
                 f"Out {st_c.wrap(_fmt_num(stp['in_window_output_tok_s']), _BOLD, _GREEN)}/s",
                 f"Usr50 {st_c.wrap(_fmt_num(s_usr), _BRIGHT_CYAN)}",
-                f"TTFT {st_c.grade_ms(slat['ttft_ms']['p50'], warn=1000, bad=3000)}/{st_c.grade_ms(slat['ttft_ms']['p99'], warn=2500, bad=6000)}",
+                f"TTFT {st_c.grade_compact_ms(slat['ttft_ms']['p50'], warn=1000, bad=3000)}/{st_c.grade_compact_ms(slat['ttft_ms']['p99'], warn=2500, bad=6000)}",
                 f"SLO {st_c.grade_pct_high_good(stp.get('slo_goodput_pct'), good=85, warn=65)}",
             ]
             if scmp["error_rate_pct"] > 0:
@@ -1612,6 +1637,9 @@ def _format_share_card(
         pad = max(0, inner - ansi_visible_len(clipped))
         return f"{st_c.dim('│')} {clipped}{' ' * pad} {st_c.dim('│')}"
 
+    def _box_sep() -> str:
+        return st_c.dim("├" + "─" * (card_w - 2) + "┤")
+
     model_s = str(meta.get("model") or "")
     label_s = str(meta.get("label") or "")
     eng_s = str(meta.get("engine_detected") or "unknown").upper()
@@ -1797,42 +1825,125 @@ def _format_share_card(
 
         if card_w >= 68:
             if has_grades:
-                out.append(
-                    _box_row(
-                        st_c.dim(f"{'Stage':<15} {'Out/s':>7} {'Usr50':>6} {'TTFT50':>8} {'Stall%':>7} {'SLO%':>6} {'Grade':>7}")
-                    )
-                )
+                col_hdrs = ["Stage", "Out/s", "Usr50", "TTFT50", "Stall%", "SLO%", "Grade"]
             else:
-                out.append(
-                    _box_row(
-                        st_c.dim(f"{'Stage':<15} {'Out/s':>7} {'Usr50':>6} {'TTFT50':>8} {'TTFT99':>8} {'Stall%':>7} {'SLO%':>6}")
-                    )
-                )
+                col_hdrs = ["Stage", "Out/s", "Usr50", "TTFT50", "TTFT99", "Stall%", "SLO%"]
+
+            raw_rows: list[list[str]] = []
             for sg in stages:
                 stp, slat = sg["throughput"], sg["latency"]
-                sname = f"{sg['stage_name']:<15}"[:15]
-                sout = f"{_fmt_num(stp['in_window_output_tok_s']):>7}"
-                susr = f"{_fmt_num((stp.get('user_decode_tok_s') or {}).get('p50')):>6}"
-                st50 = st_c.grade_ms(slat["ttft_ms"]["p50"], warn=1000, bad=3000, width=8)
-                sstl = st_c.grade_pct_low_good(slat["stalls"].get("pct_decode_time_stalled_gt_250ms"), warn=5, bad=15, width=7)
-                sslo = st_c.grade_pct_high_good(stp.get("slo_goodput_pct"), good=85, warn=65, width=6)
+                r_stage = str(sg.get("stage_name") or "")
+                r_out = _fmt_num(stp["in_window_output_tok_s"])
+                r_usr = _fmt_num((stp.get("user_decode_tok_s") or {}).get("p50"))
+                r_t50 = _fmt_compact_ms(slat["ttft_ms"]["p50"])
+                r_stl = _fmt_num(slat["stalls"].get("pct_decode_time_stalled_gt_250ms"), suffix="%")
+                r_slo = _fmt_num(stp.get("slo_goodput_pct"), suffix="%")
                 if has_grades:
-                    g = grade_by_stage.get(sg["stage_name"], "-")
-                    g_col = _GREEN if g == "STRONG" else (_YELLOW if g == "OK" else (_RED if g == "WEAK" else _GRAY))
-                    g_txt = st_c.wrap(f"{g:>7}", _BOLD, g_col)
-                    out.append(_box_row(f"{st_c.bold(sname)} {st_c.wrap(sout, _BOLD, _GREEN)} {st_c.wrap(susr, _BRIGHT_CYAN)} {st50} {sstl} {sslo} {g_txt}"))
+                    r_last = str(grade_by_stage.get(sg["stage_name"], "-"))
+                    raw_rows.append([r_stage, r_out, r_usr, r_t50, r_stl, r_slo, r_last])
                 else:
-                    st99 = st_c.grade_ms(slat["ttft_ms"]["p99"], warn=2500, bad=6000, width=8)
-                    out.append(_box_row(f"{st_c.bold(sname)} {st_c.wrap(sout, _BOLD, _GREEN)} {st_c.wrap(susr, _BRIGHT_CYAN)} {st50} {st99} {sstl} {sslo}"))
+                    r_t99 = _fmt_compact_ms(slat["ttft_ms"]["p99"])
+                    raw_rows.append([r_stage, r_out, r_usr, r_t50, r_t99, r_stl, r_slo])
+
+            # Compute exact per-column widths from actual content so numbers NEVER drift columns
+            col_ws = [
+                max(len(col_hdrs[ci]), *(len(r[ci]) for r in raw_rows))
+                for ci in range(len(col_hdrs))
+            ]
+            # Keep Stage readable (min 6) and clamp only if total exceeds inner
+            col_ws[0] = max(6, min(15, col_ws[0]))
+            n_gaps = len(col_hdrs) - 1
+            gap_w = 2 if (sum(col_ws) + 2 * n_gaps <= inner) else 1
+            if sum(col_ws) + gap_w * n_gaps > inner:
+                overflow = (sum(col_ws) + gap_w * n_gaps) - inner
+                col_ws[0] = max(5, col_ws[0] - overflow)
+            # Distribute remaining interior space cleanly across numeric columns so the table fills the box edge-to-edge
+            extra = inner - (sum(col_ws) + gap_w * n_gaps)
+            if extra > 0:
+                n_num = len(col_ws) - 1
+                base_add = min(4, extra // n_num)
+                rem = min(n_num, extra - base_add * n_num) if base_add < 4 else 0
+                for ci in range(1, len(col_ws)):
+                    col_ws[ci] += base_add + (1 if (ci - 1) < rem else 0)
+            sep_s = " " * gap_w
+
+            hdr_cells = [f"{col_hdrs[0]:<{col_ws[0]}}"] + [
+                f"{col_hdrs[ci]:>{col_ws[ci]}}" for ci in range(1, len(col_hdrs))
+            ]
+            out.append(_box_row(st_c.dim(sep_s.join(hdr_cells))))
+
+            for sg, raw_r in zip(stages, raw_rows):
+                stp, slat = sg["throughput"], sg["latency"]
+                sname_raw = raw_r[0]
+                if len(sname_raw) > col_ws[0]:
+                    sname_raw = sname_raw[: max(1, col_ws[0] - 1)] + "…"
+                sname = f"{sname_raw:<{col_ws[0]}}"
+                sout = f"{raw_r[1]:>{col_ws[1]}}"
+                susr = f"{raw_r[2]:>{col_ws[2]}}"
+                st50 = st_c.grade_compact_ms(slat["ttft_ms"]["p50"], warn=1000, bad=3000, width=col_ws[3])
+                if has_grades:
+                    sstl = st_c.grade_pct_low_good(slat["stalls"].get("pct_decode_time_stalled_gt_250ms"), warn=5, bad=15, width=col_ws[4])
+                    sslo = st_c.grade_pct_high_good(stp.get("slo_goodput_pct"), good=85, warn=65, width=col_ws[5])
+                    g = raw_r[6]
+                    g_col = _GREEN if g == "STRONG" else (_YELLOW if g == "OK" else (_RED if g == "WEAK" else _GRAY))
+                    g_txt = st_c.wrap(f"{g:>{col_ws[6]}}", _BOLD, g_col)
+                    row_cells = [
+                        st_c.bold(sname),
+                        st_c.wrap(sout, _BOLD, _GREEN),
+                        st_c.wrap(susr, _BRIGHT_CYAN),
+                        st50,
+                        sstl,
+                        sslo,
+                        g_txt,
+                    ]
+                else:
+                    st99 = st_c.grade_compact_ms(slat["ttft_ms"]["p99"], warn=2500, bad=6000, width=col_ws[4])
+                    sstl = st_c.grade_pct_low_good(slat["stalls"].get("pct_decode_time_stalled_gt_250ms"), warn=5, bad=15, width=col_ws[5])
+                    sslo = st_c.grade_pct_high_good(stp.get("slo_goodput_pct"), good=85, warn=65, width=col_ws[6])
+                    row_cells = [
+                        st_c.bold(sname),
+                        st_c.wrap(sout, _BOLD, _GREEN),
+                        st_c.wrap(susr, _BRIGHT_CYAN),
+                        st50,
+                        st99,
+                        sstl,
+                        sslo,
+                    ]
+                out.append(_box_row(sep_s.join(row_cells)))
         else:
-            out.append(_box_row(st_c.dim(f"{'Stage':<14} {'Out/s':>7} {'TTFT50':>8} {'SLO%':>6}")))
+            col_hdrs = ["Stage", "Out/s", "TTFT50", "SLO%"]
+            raw_rows = []
             for sg in stages:
                 stp, slat = sg["throughput"], sg["latency"]
-                sname = f"{sg['stage_name']:<14}"[:14]
-                sout = f"{_fmt_num(stp['in_window_output_tok_s']):>7}"
-                st50 = st_c.grade_ms(slat["ttft_ms"]["p50"], warn=1000, bad=3000, width=8)
-                sslo = st_c.grade_pct_high_good(stp.get("slo_goodput_pct"), good=85, warn=65, width=6)
-                out.append(_box_row(f"{st_c.bold(sname)} {st_c.wrap(sout, _BOLD, _GREEN)} {st50} {sslo}"))
+                raw_rows.append([
+                    str(sg.get("stage_name") or ""),
+                    _fmt_num(stp["in_window_output_tok_s"]),
+                    _fmt_compact_ms(slat["ttft_ms"]["p50"]),
+                    _fmt_num(stp.get("slo_goodput_pct"), suffix="%"),
+                ])
+            col_ws = [
+                max(len(col_hdrs[ci]), *(len(r[ci]) for r in raw_rows))
+                for ci in range(len(col_hdrs))
+            ]
+            gap_w = 2 if (sum(col_ws) + 6 <= inner) else 1
+            max_st_w = max(5, inner - sum(col_ws[1:]) - gap_w * 3)
+            col_ws[0] = min(max_st_w, max(5, col_ws[0]))
+            sep_s = " " * gap_w
+            hdr_cells = [f"{col_hdrs[0]:<{col_ws[0]}}"] + [
+                f"{col_hdrs[ci]:>{col_ws[ci]}}" for ci in range(1, len(col_hdrs))
+            ]
+            out.append(_box_row(st_c.dim(sep_s.join(hdr_cells))))
+            for sg, raw_r in zip(stages, raw_rows):
+                stp, slat = sg["throughput"], sg["latency"]
+                sname_raw = raw_r[0]
+                if len(sname_raw) > col_ws[0]:
+                    sname_raw = sname_raw[: max(1, col_ws[0] - 1)] + "…"
+                sname = f"{sname_raw:<{col_ws[0]}}"
+                sout = f"{raw_r[1]:>{col_ws[1]}}"
+                st50 = st_c.grade_compact_ms(slat["ttft_ms"]["p50"], warn=1000, bad=3000, width=col_ws[2])
+                sslo = st_c.grade_pct_high_good(stp.get("slo_goodput_pct"), good=85, warn=65, width=col_ws[3])
+                out.append(_box_row(sep_s.join([st_c.bold(sname), st_c.wrap(sout, _BOLD, _GREEN), st50, sslo])))
+        out.append(_box_sep())
     else:
         dec_s = f"{tp['in_window_output_tok_s']:,.1f} tok/s"
         pf_s = f"{tp['in_window_prefill_tok_s']:,.0f} tok/s"
