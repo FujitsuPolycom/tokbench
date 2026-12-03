@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import concurrent.futures
+import copy
 import hashlib
 import json
 import math
@@ -17,14 +18,20 @@ import threading
 import time
 import uuid
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Callable
 
 from . import SCHEMA_VERSION, __version__
 from .client import OpenAISSEClient, RequestRecord
-from .corpus import DeterministicPromptFactory, GeneratedRequest
+from .corpus import (
+    CHARS_PER_TOKEN,
+    DeterministicPromptFactory,
+    GeneratedRequest,
+    make_calibration_request,
+    measure_request_prompt_chars,
+)
 from .sanity import evaluate_canary_pair, run_canary_suite, summarize_sanity
-from .scenarios import assign_lanes
-from .telemetry import TelemetrySidecar, discover_model, flare_kv_stats
+from .scenarios import assign_lanes, format_context_label
+from .telemetry import TelemetrySidecar, discover_model, flare_kv_stats, parse_prometheus_text
 from .tui import LiveMonitor
 
 SLO_TTFT_MS_BY_CLASS: dict[str, float] = {
@@ -185,6 +192,7 @@ def build_client_diagnostics(
     window_seconds: float = 0.0,
     stopped_early: bool = False,
     sanity: dict[str, Any] | None = None,
+    abort_resilience: dict[str, Any] | None = None,
 ) -> list[dict[str, str]]:
     """Engine-agnostic bottleneck findings derived purely from client SSE observations."""
     findings: list[dict[str, str]] = []
@@ -399,6 +407,18 @@ def build_client_diagnostics(
                     "Raise --output-scale (e.g. 2.0) or disable thinking via --extra-body."
                 ),
             })
+
+    if isinstance(abort_resilience, dict) and abort_resilience.get("leak_suspected"):
+        post_slots = abort_resilience.get("post_drain_active_slots")
+        aborted_cnt = int(abort_resilience.get("aborted_count") or 0)
+        findings.append({
+            "severity": "high",
+            "area": "kv_slot_leak",
+            "message": (
+                f"Post-drain active slots remained at {post_slots} after {aborted_cnt} client aborts — "
+                "possible KV page or active slot leak!"
+            ),
+        })
 
     if not findings:
         slo_txt = f"{slo_goodput_pct:.1f}%" if slo_goodput_pct is not None else "n/a"
@@ -795,6 +815,8 @@ def compute_workload_fingerprint(
     duration_seconds: float = 0.0,
     prompts_file_hash: str | None = None,
     replay_timing: bool = False,
+    token_sizing: str = "strict",
+    cancel_rate: float = 0.0,
 ) -> str:
     """Stable hash of the workload shape + options for apples-to-apples comparability."""
     canonical = {
@@ -814,7 +836,16 @@ def compute_workload_fingerprint(
         "echo_assistant": echo_assistant,
         "warmup_seconds": round(warmup_seconds, 2),
         "duration_seconds": round(duration_seconds, 2),
+        "token_sizing": token_sizing,
     }
+    if cancel_rate > 0.0:
+        canonical["cancel_rate"] = round(cancel_rate, 3)
+    if scenario.get("min_concurrency_ratio") is not None:
+        canonical["min_concurrency_ratio"] = round(float(scenario["min_concurrency_ratio"]), 4)
+    if scenario.get("fluctuate_dwell_seconds") is not None:
+        canonical["fluctuate_dwell_seconds"] = [round(float(x), 3) for x in scenario["fluctuate_dwell_seconds"]]
+    if scenario.get("random_class_per_request"):
+        canonical["random_class_per_request"] = True
     if scenario.get("rps_stages") is not None:
         canonical["rps_stages"] = scenario.get("rps_stages")
     if scenario.get("mode") in ("find-max", "find-knee"):
@@ -822,12 +853,230 @@ def compute_workload_fingerprint(
         canonical["knee_max_rps"] = scenario.get("knee_max_rps")
         canonical["knee_target_slo_pct"] = scenario.get("knee_target_slo_pct")
         canonical["knee_max_steps"] = scenario.get("knee_max_steps")
+    if scenario.get("mode") == "matrix":
+        canonical["matrix_concurrencies"] = scenario.get("matrix_concurrencies")
+        canonical["matrix_contexts"] = scenario.get("matrix_contexts")
+        canonical["matrix_max_tokens"] = scenario.get("matrix_max_tokens")
+        if scenario.get("matrix_prefill_only"):
+            canonical["matrix_prefill_only"] = True
+        if scenario.get("matrix_decode_only"):
+            canonical["matrix_decode_only"] = True
     if prompts_file_hash is not None:
         canonical["prompts_file_hash"] = prompts_file_hash
     if replay_timing:
         canonical["replay_timing"] = True
     raw = json.dumps(canonical, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(raw).hexdigest()[:16]
+
+
+_VALID_REASONING_EFFORTS = ("none", "low", "medium", "high", "xhigh")
+
+
+def _merge_thinking_extra_body(
+    extra_body: dict[str, Any] | None,
+    *,
+    no_thinking: bool = False,
+    reasoning_effort: str | None = None,
+) -> dict[str, Any] | None:
+    """Merge --no-thinking and --reasoning-effort into extra_body without clobbering user fields."""
+    if extra_body is None and not no_thinking and not reasoning_effort:
+        return None
+    merged: dict[str, Any] = copy.deepcopy(extra_body) if extra_body else {}
+    if no_thinking:
+        raw_ctk = merged.get("chat_template_kwargs")
+        ctk = dict(raw_ctk) if isinstance(raw_ctk, dict) else {}
+        if "enable_thinking" not in ctk:
+            ctk["enable_thinking"] = False
+        merged["chat_template_kwargs"] = ctk
+    if reasoning_effort:
+        merged.setdefault("reasoning_effort", reasoning_effort)
+        raw_ctk = merged.get("chat_template_kwargs")
+        ctk = dict(raw_ctk) if isinstance(raw_ctk, dict) else {}
+        ctk.setdefault("reasoning_effort", reasoning_effort)
+        merged["chat_template_kwargs"] = ctk
+    return merged
+
+
+def _make_abort_spec_fn(
+    cancel_rate: float,
+    seed: int,
+) -> Callable[[GeneratedRequest], tuple[float | None, int | None]] | None:
+    """Return a deterministic per-request abort spec function, or None when cancel_rate <= 0."""
+    if cancel_rate <= 0.0:
+        return None
+
+    def _spec(req: GeneratedRequest) -> tuple[float | None, int | None]:
+        digest = hashlib.blake2b(f"{seed}:{req.request_id}".encode("utf-8"), digest_size=24).digest()
+        u = int.from_bytes(digest[:8], "little") / float(1 << 64)
+        if u >= cancel_rate:
+            return (None, None)
+        u2 = int.from_bytes(digest[8:16], "little") / float(1 << 64)
+        if (digest[16] & 1) == 0:
+            return (round(40.0 + u2 * 220.0, 1), None)
+        return (None, 3 + int(u2 * 18))
+
+    return _spec
+
+
+def _probe_post_drain_metrics(
+    client: OpenAISSEClient,
+    engine_detected: str,
+) -> tuple[int | None, float | None]:
+    """Poll /metrics once after drain settles to detect leaked active slots or KV allocation."""
+    try:
+        if engine_detected == "flare":
+            status, snap = client.get_json(f"{client.metrics_path}?format=json", timeout=2.0)
+            if status == 200 and isinstance(snap, dict):
+                active_val = snap.get("active")
+                post_active = int(round(float(active_val))) if active_val is not None else None
+                post_kv = flare_kv_stats(snap)["allocated_pct"]
+                return post_active, post_kv
+        elif engine_detected in ("vllm", "sglang", "llamacpp", "flare-prom", "prometheus"):
+            status, text = client.get_text(client.metrics_path, timeout=2.0)
+            if status == 200 and text:
+                snap = TelemetrySidecar._extract_generic_prom(parse_prometheus_text(text))
+                run_val = snap.get("running")
+                post_active = int(round(float(run_val))) if run_val is not None else None
+                kv_ratio = snap.get("kv_cache_usage_ratio")
+                post_kv = round(float(kv_ratio) * 100.0, 1) if kv_ratio is not None else None
+                return post_active, post_kv
+    except Exception:
+        pass
+    return None, None
+
+
+def _fetch_flare_metrics_json(client: OpenAISSEClient, *, timeout: float = 2.0) -> dict[str, Any] | None:
+    """Fetch a single Flare JSON /metrics snapshot if exposed, else None."""
+    try:
+        status, payload = client.get_json(f"{client.metrics_path}?format=json", timeout=timeout)
+        if status == 200 and isinstance(payload, dict) and all(
+            k in payload for k in ("prefill_tokens", "generated_tokens", "replay_gpu_ns", "total_pages")
+        ):
+            return payload
+    except Exception:
+        pass
+    return None
+
+
+def _compute_flare_prefill_tok_s(
+    before: dict[str, Any] | None,
+    after: dict[str, Any] | None,
+) -> float | None:
+    """Compute server-side prefill tok/s from before/after Flare JSON metrics snapshots."""
+    if not isinstance(before, dict) or not isinstance(after, dict):
+        return None
+    try:
+        d_pf = int(after.get("prefill_tokens") or 0) - int(before.get("prefill_tokens") or 0)
+        if d_pf <= 0:
+            return None
+        d_sec = 0.0
+        if "gpu_prefill_seconds" in after and "gpu_prefill_seconds" in before:
+            d_sec = float(after["gpu_prefill_seconds"]) - float(before["gpu_prefill_seconds"])
+        elif "prefill_gpu_ns" in after and "prefill_gpu_ns" in before:
+            d_sec = (float(after["prefill_gpu_ns"]) - float(before["prefill_gpu_ns"])) / 1e9
+        elif "gpu_replay_seconds" in after and "gpu_replay_seconds" in before:
+            d_sec = float(after["gpu_replay_seconds"]) - float(before["gpu_replay_seconds"])
+        elif "replay_gpu_ns" in after and "replay_gpu_ns" in before:
+            d_sec = (float(after["replay_gpu_ns"]) - float(before["replay_gpu_ns"])) / 1e9
+        if d_sec > 0.0:
+            return round(d_pf / d_sec, 1)
+    except (TypeError, ValueError):
+        pass
+    return None
+
+
+def _make_matrix_fallback_stage(
+    *,
+    stage_name: str,
+    prefill_rows: list[dict[str, Any]],
+    slo_policy: dict[str, Any],
+    engine_detected: str,
+    stopped_early: bool = False,
+) -> dict[str, Any]:
+    """Synthesize a valid primary stage dict when matrix mode runs no decode cells (e.g. --prefill-only)."""
+    ok_rows = [r for r in prefill_rows if r.get("status") == "ok" and r.get("ttft_ms") is not None]
+    err_rows = [r for r in prefill_rows if r.get("status") == "error"]
+    disp_n = len(ok_rows) + len(err_rows)
+    ttfts = [float(r["ttft_ms"]) for r in ok_rows]
+    ptoks = [int(r["actual_prompt_tokens"]) for r in ok_rows if r.get("actual_prompt_tokens")]
+    pf_rates = [float(r["prefill_tok_s"]) for r in ok_rows if r.get("prefill_tok_s") is not None]
+    meas_s = round(max(0.01, sum(ttfts) / 1000.0), 2) if ttfts else 0.01
+    peak_pf = round(max(pf_rates), 2) if pf_rates else 0.0
+    empty_hist = {
+        "lt_20ms": 0, "20_50ms": 0, "50_100ms": 0, "100_250ms": 0,
+        "250_500ms": 0, "500_1000ms": 0, "gt_1000ms": 0,
+    }
+    stage: dict[str, Any] = {
+        "stage_name": stage_name,
+        "concurrency": 1,
+        "warmup_seconds": 0.0,
+        "measure_seconds": meas_s,
+        "checkpoint_seconds": None,
+        "slo_policy": slo_policy,
+        "throughput": {
+            "in_window_output_tok_s": 0.0,
+            "in_window_prefill_tok_s": peak_pf,
+            "in_window_uncached_prefill_tok_s": peak_pf if ok_rows else None,
+            "in_window_combined_tok_s": peak_pf,
+            "completed_requests_per_min": round(len(ok_rows) / meas_s * 60.0, 2) if ok_rows else 0.0,
+            "completed_output_tok_s_check": 0.0,
+            "user_decode_tok_s": summarize_dist([]),
+            "slo_goodput_pct": None,
+            "in_window_output_tokens": 0.0,
+            "in_window_prefill_tokens": sum(ptoks),
+            "in_window_cached_tokens": None,
+            "in_window_sse_events": 0,
+        },
+        "latency": {
+            "ttft_ms": summarize_dist(ttfts),
+            "tpot_ms": summarize_dist([]),
+            "median_tpot_ms": None,
+            "avg_tpot_ms": None,
+            "itl_ms": summarize_dist([]),
+            "burst_gap_ms": summarize_dist([]),
+            "e2e_ms": summarize_dist(ttfts),
+            "stalls": {
+                "gt_100ms": 0,
+                "gt_250ms": 0,
+                "gt_500ms": 0,
+                "gt_1000ms": 0,
+                "pct_decode_time_stalled_gt_250ms": 0.0,
+            },
+            "itl_histogram": dict(empty_hist),
+            "burst_gap_histogram": dict(empty_hist),
+        },
+        "reasoning": None,
+        "comparability": {
+            "dispatched_in_window": disp_n,
+            "completed_ok": len(ok_rows),
+            "errors": len(err_rows),
+            "cancelled_at_shutdown": 0,
+            "error_rate_pct": round(len(err_rows) / disp_n * 100.0, 2) if disp_n > 0 else 0.0,
+            "avg_prompt_tokens": round(sum(ptoks) / len(ptoks), 1) if ptoks else None,
+            "avg_completion_tokens": None,
+            "reported_cache_hit_pct": None,
+            "early_eos_count": 0,
+            "early_eos_pct": 0.0,
+            "token_count_sources": {},
+            "prompt_token_sources": {},
+            "sample_errors": [str(r["error"]) for r in err_rows if r.get("error")][:5],
+            "half_window_drift": {},
+        },
+        "sanity": summarize_sanity([], None),
+        "client_diagnostics": [],
+        "by_class": {},
+        "checkpoints": [],
+        "timeline": [],
+        "telemetry": {
+            "engine_detected": engine_detected,
+            "sample_count": 0,
+            "samples": [],
+        },
+        "requests": [],
+    }
+    if stopped_early:
+        stage["stopped_early"] = True
+    return stage
 
 
 def _bucket_gap(hist: dict[str, int], gap_ms: float) -> None:
@@ -862,6 +1111,9 @@ def aggregate_stage(
     planned_measure_seconds: float | None = None,
     expected_schemas: dict[str, dict[str, Any]] | None = None,
     expected_tools: dict[str, list[dict[str, Any]]] | None = None,
+    cancel_rate: float = 0.0,
+    post_drain_active_slots: int | None = None,
+    post_drain_kv_alloc_pct: float | None = None,
 ) -> dict[str, Any]:
     """Compute unbiased steady-state metrics, per-class stats, stalls, and 1s time-series."""
     measure_s = max(0.001, window_end_perf - window_start_perf)
@@ -997,6 +1249,14 @@ def aggregate_stage(
         r for r in records
         if not r.is_cooldown and window_start_perf <= r.sent_perf < window_end_perf
     ]
+    aborted_recs = [
+        r for r in dispatched_in_window
+        if r.status == "client_aborted" or getattr(r, "client_aborted", False)
+    ]
+    surviving_dispatched = [
+        r for r in dispatched_in_window
+        if r.status != "client_aborted" and not getattr(r, "client_aborted", False)
+    ]
     completed_ok = [r for r in dispatched_in_window if r.status == "ok"]
     errors = [r for r in dispatched_in_window if r.status in ("http_error", "client_error")]
     cancelled = [r for r in dispatched_in_window if r.status == "cancelled_shutdown"]
@@ -1024,13 +1284,10 @@ def aggregate_stage(
     )
     slo_ttft_map = stage_slo_policy.get("ttft_ms_by_class")
 
-    # SLO Goodput denominator includes errors and drain-cancellations!
-    slo_denom = len(dispatched_in_window) if dispatched_in_window else len(completed_ok)
-    slo_pass = (
-        sum(1 for r in dispatched_in_window if _passes_slo(r, slo_ttft_map))
-        if dispatched_in_window
-        else sum(1 for r in completed_ok if _passes_slo(r, slo_ttft_map))
-    )
+    # SLO Goodput denominator includes errors and drain-cancellations, but excludes intentional client aborts!
+    slo_pool = surviving_dispatched if surviving_dispatched else completed_ok
+    slo_denom = len(slo_pool)
+    slo_pass = sum(1 for r in slo_pool if _passes_slo(r, slo_ttft_map))
     slo_goodput_pct = round(slo_pass / slo_denom * 100.0, 1) if slo_denom > 0 else None
 
     prompt_toks = [r.prompt_tokens for r in completed_ok if r.prompt_tokens is not None]
@@ -1049,14 +1306,16 @@ def aggregate_stage(
     by_class: dict[str, Any] = {}
     for cname in class_names:
         c_disp = [r for r in dispatched_in_window if r.traffic_class == cname]
+        c_surv = [r for r in surviving_dispatched if r.traffic_class == cname]
         c_ok = [r for r in completed_ok if r.traffic_class == cname]
         c_err = [r for r in errors if r.traffic_class == cname]
         c_ttft = [r.ttft_ms for r in c_disp if r.ttft_ms is not None] or [r.ttft_ms for r in c_ok if r.ttft_ms is not None]
         c_e2e = [r.e2e_ms for r in c_ok]
         c_usr = [r.user_decode_tok_s for r in c_ok if r.user_decode_tok_s is not None]
         c_tpot = [r.tpot_ms for r in c_ok if r.tpot_ms is not None]
-        c_denom = len(c_disp) if c_disp else len(c_ok)
-        c_slo = sum(1 for r in (c_disp if c_disp else c_ok) if _passes_slo(r, slo_ttft_map))
+        c_pool = c_surv if c_surv else c_ok
+        c_denom = len(c_pool)
+        c_slo = sum(1 for r in c_pool if _passes_slo(r, slo_ttft_map))
         c_ptok = [r.prompt_tokens for r in c_ok if r.prompt_tokens is not None]
         c_otok = [r.effective_completion_tokens for r in c_ok]
         c_cached = [r.cached_tokens for r in c_ok if r.cached_tokens is not None]
@@ -1104,7 +1363,8 @@ def aggregate_stage(
     completed_span_tok_s = sum(comp_toks) / measure_s
 
     total_dispatched = len(dispatched_in_window)
-    error_rate_pct = (len(errors) / total_dispatched * 100.0) if total_dispatched > 0 else 0.0
+    err_denom = len(surviving_dispatched) if aborted_recs else total_dispatched
+    error_rate_pct = (len(errors) / err_denom * 100.0) if err_denom > 0 else 0.0
 
     compact_requests = [
         {
@@ -1234,6 +1494,21 @@ def aggregate_stage(
             "ttfa_ms": summarize_dist(ttfa_vals),
             "think_pct": summarize_dist(think_vals),
         }
+    abort_resilience: dict[str, Any] | None = None
+    if cancel_rate > 0.0 or aborted_recs:
+        abort_resilience = {
+            "cancel_rate": round(float(cancel_rate), 3),
+            "aborted_count": len(aborted_recs),
+            "prefill_aborts": sum(1 for r in aborted_recs if getattr(r, "abort_phase", None) == "prefill"),
+            "decode_aborts": sum(1 for r in aborted_recs if getattr(r, "abort_phase", None) == "decode"),
+            "surviving_completed_ok": len(completed_ok),
+            "surviving_errors": len(errors),
+            "surviving_error_rate_pct": round(error_rate_pct, 2),
+            "post_drain_active_slots": post_drain_active_slots,
+            "post_drain_kv_alloc_pct": post_drain_kv_alloc_pct,
+            "leak_suspected": bool(post_drain_active_slots is not None and post_drain_active_slots > 0),
+        }
+
     client_diags = build_client_diagnostics(
         by_class=by_class,
         stalls=stalls_dict,
@@ -1244,6 +1519,7 @@ def aggregate_stage(
         window_seconds=measure_s,
         stopped_early=stopped_early,
         sanity=sanity,
+        abort_resilience=abort_resilience,
     )
 
     out: dict[str, Any] = {
@@ -1290,6 +1566,8 @@ def aggregate_stage(
     }
     if open_loop_info:
         out["open_loop"] = open_loop_info
+    if abort_resilience is not None:
+        out["abort_resilience"] = abort_resilience
     if stability is not None:
         out["stability"] = stability
     if stopped_early:
@@ -1417,6 +1695,64 @@ class _LiveCheckpointTracker:
             self._emit_one(measure_s, time.perf_counter(), telemetry)
 
 
+class ConcurrencyWave:
+    """Deterministic seeded time-schedule fluctuating target concurrency in [min_c, max_c]."""
+
+    def __init__(
+        self,
+        *,
+        min_c: int,
+        max_c: int,
+        seed: int,
+        dwell_seconds: tuple[float, float] = (4.0, 9.0),
+    ) -> None:
+        self.max_c = max(1, int(max_c))
+        self.min_c = max(1, min(self.max_c, int(min_c)))
+        self.seed = int(seed)
+        self._dwell_lo = max(0.15, float(dwell_seconds[0]))
+        self._dwell_hi = max(self._dwell_lo, float(dwell_seconds[1]))
+        self._rng = random.Random(self.seed ^ 0x51A7E123)
+        self._steps: list[tuple[float, int]] = []
+        self._horizon: float = 0.0
+        self._last_level: int | None = None
+        self._lock = threading.Lock()
+        self._extend_to(120.0)
+
+    def _extend_to(self, t_s: float) -> None:
+        while self._horizon <= t_s + 30.0:
+            if self.min_c >= self.max_c:
+                lvl = self.max_c
+            else:
+                choices = [c for c in range(self.min_c, self.max_c + 1) if c != self._last_level]
+                lvl = self._rng.choice(choices) if choices else self.max_c
+            dwell = self._rng.uniform(self._dwell_lo, self._dwell_hi)
+            self._horizon += dwell
+            self._steps.append((self._horizon, lvl))
+            self._last_level = lvl
+
+    def target_at(self, elapsed_s: float) -> int:
+        t = max(0.0, float(elapsed_s))
+        with self._lock:
+            if t >= self._horizon:
+                self._extend_to(t)
+            for end_t, lvl in self._steps:
+                if t < end_t:
+                    return lvl
+            return self._steps[-1][1]
+
+
+def _pick_weighted_class(rng: random.Random, class_pool: list[dict[str, Any]]) -> dict[str, Any]:
+    """Deterministically sample a traffic class spec by weight."""
+    total_w = sum(max(1, int(c.get("weight", 1))) for c in class_pool)
+    pick = rng.uniform(0.0, float(total_w))
+    acc = 0.0
+    for cspec in class_pool:
+        acc += float(max(1, int(cspec.get("weight", 1))))
+        if pick <= acc:
+            return cspec
+    return class_pool[-1]
+
+
 class _ToolTrackingFactoryProxy:
     """Thin proxy around a prompt factory to capture req.expected_tools on async paths."""
 
@@ -1459,8 +1795,28 @@ def _run_closed_loop_stage(
     transport: str = "threads",
     insecure_tls: bool = False,
     trace_entries: list[dict[str, Any]] | None = None,
+    cancel_rate: float = 0.0,
+    initial_chars_per_token: float = CHARS_PER_TOKEN,
+    calibrate_during_warmup: bool = False,
+    calibrated_cpt_out: list[float | None] | None = None,
 ) -> dict[str, Any]:
     lane_classes = assign_lanes(scenario["classes"], concurrency)
+    min_c_ratio = scenario.get("min_concurrency_ratio")
+    concurrency_wave: ConcurrencyWave | None = None
+    if min_c_ratio is not None and float(min_c_ratio) < 1.0 and concurrency > 1:
+        wave_min_c = max(1, int(concurrency * float(min_c_ratio)))
+        raw_dwell = scenario.get("fluctuate_dwell_seconds") or [4.0, 9.0]
+        concurrency_wave = ConcurrencyWave(
+            min_c=wave_min_c,
+            max_c=concurrency,
+            seed=seed,
+            dwell_seconds=(float(raw_dwell[0]), float(raw_dwell[1])),
+        )
+    random_class_pool: list[dict[str, Any]] | None = (
+        list(scenario["classes"])
+        if (bool(scenario.get("random_class_per_request")) and trace_entries is None and scenario.get("classes"))
+        else None
+    )
     if trace_entries is not None:
         from .replay import TracePromptFactory
 
@@ -1480,7 +1836,13 @@ def _run_closed_loop_stage(
             output_scale=output_scale,
             echo_assistant=echo_assistant,
             lane_classes=lane_classes,
+            chars_per_token=initial_chars_per_token,
         )
+
+    abort_spec_fn = _make_abort_spec_fn(cancel_rate, seed)
+    warmup_calibrated = [False]
+    post_drain_active_slots: int | None = None
+    post_drain_kv_alloc_pct: float | None = None
 
     telemetry = TelemetrySidecar(
         client,
@@ -1490,8 +1852,14 @@ def _run_closed_loop_stage(
     detected_engine = telemetry.probe()
     if monitor:
         monitor.set_engine(detected_engine)
-        monitor.set_stage(stage_prefix.strip() or f"C={concurrency}", concurrency)
+        default_st_lbl = (
+            f"C={concurrency_wave.min_c}-{concurrency}"
+            if concurrency_wave is not None
+            else f"C={concurrency}"
+        )
+        monitor.set_stage(stage_prefix.strip() or default_st_lbl, concurrency)
         monitor.set_lane_classes([c["name"] for c in lane_classes])
+        monitor.set_class_specs(scenario.get("classes"))
 
     stage_start_perf = time.perf_counter()
     window_start_perf = stage_start_perf + warmup_seconds
@@ -1509,6 +1877,7 @@ def _run_closed_loop_stage(
     if transport == "async":
         from .async_client import run_async_closed_loop_records
 
+        interrupted = False
         try:
             (
                 records,
@@ -1542,8 +1911,22 @@ def _run_closed_loop_stage(
                 monitor=monitor,
                 stage_prefix=stage_prefix,
                 stop_early=stop_early,
+                abort_spec_fn=abort_spec_fn,
+                concurrency_wave=concurrency_wave,
+                random_class_pool=random_class_pool,
             )
+        except KeyboardInterrupt:
+            interrupted = True
+            raise
         finally:
+            if cancel_rate > 0.0 and not interrupted:
+                if stop_early is not None:
+                    stop_early.wait(0.35)
+                else:
+                    time.sleep(0.35)
+                post_drain_active_slots, post_drain_kv_alloc_pct = _probe_post_drain_metrics(
+                    client, detected_engine
+                )
             telemetry.stop()
     else:
         factory_lock = threading.Lock()
@@ -1564,12 +1947,9 @@ def _run_closed_loop_stage(
                 if drain_stop.wait(delay):
                     return
 
-            think_min, think_max = cls_spec.get("think_time_ms", [0, 0])
             think_rng = random.Random(seed ^ (lane_id * 0x9E3779B1))
-            need_echo = (
-                cls_spec.get("kind") == "agentic_multiturn"
-                and (echo_assistant or bool(cls_spec.get("echo_assistant", False)))
-            )
+            cls_rng = random.Random(seed ^ (lane_id * 0x517CC1B7) ^ 0xA5A5A5A5)
+            active_cls: dict[str, Any] | None = None
 
             while not drain_stop.is_set() and not hard_cancel.is_set():
                 now_dispatch = time.perf_counter()
@@ -1579,9 +1959,32 @@ def _run_closed_loop_stage(
                     with inflight_lock:
                         if in_window_active[0] <= 0:
                             break
+                elif concurrency_wave is not None and lane_id >= concurrency_wave.target_at(now_dispatch - stage_start_perf):
+                    if drain_stop.wait(0.05):
+                        return
+                    continue
 
                 with factory_lock:
-                    req = factory.next_request(lane_id, cls_spec)
+                    if random_class_pool:
+                        if (
+                            active_cls is not None
+                            and active_cls.get("kind") == "agentic_multiturn"
+                            and hasattr(factory, "has_open_session")
+                            and factory.has_open_session(lane_id)
+                        ):
+                            cur_cls = active_cls
+                        else:
+                            cur_cls = _pick_weighted_class(cls_rng, random_class_pool)
+                            active_cls = cur_cls
+                    else:
+                        cur_cls = cls_spec
+                    req = factory.next_request(lane_id, cur_cls)
+
+                think_min, think_max = cur_cls.get("think_time_ms", [0, 0])
+                need_echo = (
+                    cur_cls.get("kind") == "agentic_multiturn"
+                    and (echo_assistant or bool(cur_cls.get("echo_assistant", False)))
+                )
                 exp_schema = getattr(req, "expected_schema", None)
                 exp_tools = getattr(req, "expected_tools", None)
                 if exp_schema is not None or exp_tools:
@@ -1616,6 +2019,18 @@ def _run_closed_loop_stage(
                             cp_tracker.on_token(scaled_cnt, gap_ms=(now_t - _st[0]) * 1000.0)
                         _st[0] = now_t
 
+                req_chars = (
+                    measure_request_prompt_chars(req)
+                    if (calibrate_during_warmup and req_sent < window_start_perf)
+                    else 0
+                )
+                abort_ms: float | None = None
+                abort_chunks: int | None = None
+                if abort_spec_fn is not None:
+                    spec = abort_spec_fn(req)
+                    if spec is not None:
+                        abort_ms, abort_chunks = spec
+
                 try:
                     tok_cb = _on_tok if (monitor or checkpoint_seconds > 0) else None
                     rec = client.send_streaming(
@@ -1625,6 +2040,8 @@ def _run_closed_loop_stage(
                         on_token=tok_cb,
                         capture_text=True,
                         is_cooldown=is_cooldown,
+                        abort_after_ms=abort_ms,
+                        abort_after_chunks=abort_chunks,
                     )
                 finally:
                     with inflight_lock:
@@ -1633,12 +2050,24 @@ def _run_closed_loop_stage(
                             in_window_active[0] = max(0, in_window_active[0] - 1)
 
                 scale_est.observe(rec)
+                if (
+                    calibrate_during_warmup
+                    and req_chars > 0
+                    and rec.status == "ok"
+                    and rec.token_count_source == "usage"
+                    and rec.prompt_tokens
+                    and rec.sent_perf < window_start_perf
+                    and hasattr(factory, "calibrate_chars_per_token")
+                ):
+                    factory.calibrate_chars_per_token(req_chars, rec.prompt_tokens)
+                    warmup_calibrated[0] = True
                 if need_echo and rec.status == "ok":
                     with factory_lock:
                         factory.record_assistant_reply(lane_id, rec.assistant_content, rec.assistant_reasoning)
 
                 if monitor:
-                    monitor.observe_prompt_tokens(rec.prompt_tokens, req.target_prompt_tokens, rec.cached_tokens)
+                    if rec.status != "client_aborted":
+                        monitor.observe_prompt_tokens(rec.prompt_tokens, req.target_prompt_tokens, rec.cached_tokens)
                     monitor.on_request_end(lane_id, rec.status)
                 if not is_cooldown:
                     cp_tracker.on_request_end(rec.status)
@@ -1663,6 +2092,7 @@ def _run_closed_loop_stage(
         pool = concurrent.futures.ThreadPoolExecutor(max_workers=concurrency)
         futures = [pool.submit(lane_worker, i, lane_classes[i]) for i in range(concurrency)]
         stopped_early = False
+        interrupted = False
         effective_start_perf = window_start_perf
         effective_end_perf = window_end_perf
         effective_warmup_s = warmup_seconds
@@ -1714,6 +2144,7 @@ def _run_closed_loop_stage(
                 effective_warmup_s = 0.0
                 telemetry.mark_window_end()
         except KeyboardInterrupt:
+            interrupted = True
             drain_stop.set()
             hard_cancel.set()
             client.abort_all_inflight()
@@ -1724,7 +2155,23 @@ def _run_closed_loop_stage(
             client.abort_all_inflight()
             concurrent.futures.wait(futures, timeout=3.0)
             pool.shutdown(wait=False, cancel_futures=True)
+            if cancel_rate > 0.0 and not interrupted:
+                if stop_early is not None:
+                    stop_early.wait(0.35)
+                else:
+                    time.sleep(0.35)
+                post_drain_active_slots, post_drain_kv_alloc_pct = _probe_post_drain_metrics(
+                    client, detected_engine
+                )
             telemetry.stop()
+
+    if (
+        calibrated_cpt_out is not None
+        and calibrate_during_warmup
+        and warmup_calibrated[0]
+        and hasattr(factory, "chars_per_token")
+    ):
+        calibrated_cpt_out[0] = round(float(factory.chars_per_token), 3)
 
     actual_window_s = max(0.1, effective_end_perf - effective_start_perf)
     tel_summary = telemetry.summarize(window_seconds=actual_window_s, target_concurrency=concurrency)
@@ -1741,6 +2188,9 @@ def _run_closed_loop_stage(
         planned_measure_seconds=duration_seconds if stopped_early else None,
         expected_schemas=expected_schemas,
         expected_tools=expected_tools,
+        cancel_rate=cancel_rate,
+        post_drain_active_slots=post_drain_active_slots,
+        post_drain_kv_alloc_pct=post_drain_kv_alloc_pct,
     )
 
 
@@ -1769,6 +2219,10 @@ def _run_open_loop_stage(
     insecure_tls: bool = False,
     trace_entries: list[dict[str, Any]] | None = None,
     replay_timing: bool = False,
+    cancel_rate: float = 0.0,
+    initial_chars_per_token: float = CHARS_PER_TOKEN,
+    calibrate_during_warmup: bool = False,
+    calibrated_cpt_out: list[float | None] | None = None,
 ) -> dict[str, Any]:
     if not replay_timing and rps <= 0:
         raise ValueError("open-loop --rps must be > 0")
@@ -1799,7 +2253,13 @@ def _run_open_loop_stage(
             output_scale=output_scale,
             echo_assistant=echo_assistant,
             lane_classes=lane_classes,
+            chars_per_token=initial_chars_per_token,
         )
+
+    abort_spec_fn = _make_abort_spec_fn(cancel_rate, seed)
+    warmup_calibrated = [False]
+    post_drain_active_slots: int | None = None
+    post_drain_kv_alloc_pct: float | None = None
 
     arrival_rng = random.Random(seed ^ 0x51A7BEEF)
     if replay_timing:
@@ -1831,6 +2291,7 @@ def _run_open_loop_stage(
         monitor.set_engine(detected_engine)
         default_stage_lbl = f"replay@{effective_rps:.1f}rps" if replay_timing else f"open@{effective_rps:.1f}rps"
         monitor.set_stage(stage_prefix.strip() or default_stage_lbl, max_inflight)
+        monitor.set_class_specs(scenario.get("classes"))
 
     stage_start_perf = time.perf_counter()
     window_start_perf = stage_start_perf + warmup_seconds
@@ -1847,6 +2308,7 @@ def _run_open_loop_stage(
     if transport == "async":
         from .async_client import run_async_open_loop_records
 
+        interrupted = False
         try:
             (
                 records,
@@ -1882,8 +2344,20 @@ def _run_open_loop_stage(
                 monitor=monitor,
                 stage_prefix=stage_prefix,
                 stop_early=stop_early,
+                abort_spec_fn=abort_spec_fn,
             )
+        except KeyboardInterrupt:
+            interrupted = True
+            raise
         finally:
+            if cancel_rate > 0.0 and not interrupted:
+                if stop_early is not None:
+                    stop_early.wait(0.35)
+                else:
+                    time.sleep(0.35)
+                post_drain_active_slots, post_drain_kv_alloc_pct = _probe_post_drain_metrics(
+                    client, detected_engine
+                )
             telemetry.stop()
         in_window_dispatched = int(open_loop_extra.get("in_window_dispatched", 0))
         cap_blocked_count = int(open_loop_extra.get("cap_blocked_count", 0))
@@ -1925,6 +2399,18 @@ def _run_open_loop_stage(
                         cp_tracker.on_token(scaled_cnt, gap_ms=(now_t - _st[0]) * 1000.0)
                     _st[0] = now_t
 
+            req_chars = (
+                measure_request_prompt_chars(req)
+                if (calibrate_during_warmup and req_sent < window_start_perf)
+                else 0
+            )
+            abort_ms: float | None = None
+            abort_chunks: int | None = None
+            if abort_spec_fn is not None:
+                spec = abort_spec_fn(req)
+                if spec is not None:
+                    abort_ms, abort_chunks = spec
+
             rec_status = "client_error"
             try:
                 tok_cb = _on_tok if (monitor or checkpoint_seconds > 0) else None
@@ -1935,10 +2421,23 @@ def _run_open_loop_stage(
                     on_token=tok_cb,
                     capture_text=True,
                     scheduled_perf=sched_perf,
+                    abort_after_ms=abort_ms,
+                    abort_after_chunks=abort_chunks,
                 )
                 rec_status = rec.status
                 scale_est.observe(rec)
-                if monitor:
+                if (
+                    calibrate_during_warmup
+                    and req_chars > 0
+                    and rec.status == "ok"
+                    and rec.token_count_source == "usage"
+                    and rec.prompt_tokens
+                    and rec.sent_perf < window_start_perf
+                    and hasattr(factory, "calibrate_chars_per_token")
+                ):
+                    factory.calibrate_chars_per_token(req_chars, rec.prompt_tokens)
+                    warmup_calibrated[0] = True
+                if monitor and rec.status != "client_aborted":
                     monitor.observe_prompt_tokens(rec.prompt_tokens, req.target_prompt_tokens, rec.cached_tokens)
                 if need_echo and rec.status == "ok":
                     with factory_lock:
@@ -1966,6 +2465,7 @@ def _run_open_loop_stage(
         futures: list[concurrent.futures.Future[Any]] = []
         window_started_marked = False
         stopped_early = False
+        interrupted = False
         effective_start_perf = window_start_perf
         effective_end_perf = window_end_perf
         effective_warmup_s = warmup_seconds
@@ -2081,6 +2581,7 @@ def _run_open_loop_stage(
                     _emit_phase("drain", time.perf_counter() - window_end_perf, drain_seconds)
                     time.sleep(0.15)
         except KeyboardInterrupt:
+            interrupted = True
             hard_cancel.set()
             client.abort_all_inflight()
             raise
@@ -2089,7 +2590,23 @@ def _run_open_loop_stage(
             client.abort_all_inflight()
             concurrent.futures.wait(futures, timeout=3.0)
             pool.shutdown(wait=False, cancel_futures=True)
+            if cancel_rate > 0.0 and not interrupted:
+                if stop_early is not None:
+                    stop_early.wait(0.35)
+                else:
+                    time.sleep(0.35)
+                post_drain_active_slots, post_drain_kv_alloc_pct = _probe_post_drain_metrics(
+                    client, detected_engine
+                )
             telemetry.stop()
+
+    if (
+        calibrated_cpt_out is not None
+        and calibrate_during_warmup
+        and warmup_calibrated[0]
+        and hasattr(factory, "chars_per_token")
+    ):
+        calibrated_cpt_out[0] = round(float(factory.chars_per_token), 3)
 
     actual_window_s = max(0.1, effective_end_perf - effective_start_perf)
     q_waits = [
@@ -2123,6 +2640,9 @@ def _run_open_loop_stage(
         planned_measure_seconds=duration_seconds if stopped_early else None,
         expected_schemas=expected_schemas,
         expected_tools=expected_tools,
+        cancel_rate=cancel_rate,
+        post_drain_active_slots=post_drain_active_slots,
+        post_drain_kv_alloc_pct=post_drain_kv_alloc_pct,
     )
     stage["target_rps"] = effective_rps
     return stage
@@ -2223,14 +2743,44 @@ def _run_benchmark_once(
     target_slo_pct: float | None = None,
     knee_max_rps: float | None = None,
     knee_max_steps: int | None = None,
+    cancel_rate: float | None = None,
+    token_sizing: str = "strict",
+    no_thinking: bool = False,
+    reasoning_effort: str | None = None,
+    matrix_concurrencies: list[int] | None = None,
+    matrix_contexts: list[int] | None = None,
+    matrix_max_tokens: int | None = None,
+    matrix_prefill_only: bool = False,
+    matrix_decode_only: bool = False,
+    kv_budget_tokens: int | None = None,
+    matrix_no_skip: bool = False,
 ) -> dict[str, Any]:
-    """Execute a single benchmark trial (closed-loop, open-loop, sweep, find-max, or suite)."""
+    """Execute a single benchmark trial (closed-loop, open-loop, sweep, find-max, matrix, or suite)."""
     if transport not in ("auto", "async", "threads"):
         raise ValueError(f"transport must be 'auto', 'async', or 'threads', got {transport!r}")
+    if token_sizing not in ("strict", "approx"):
+        raise ValueError(f"token_sizing must be 'strict' or 'approx', got {token_sizing!r}")
+    if reasoning_effort is not None and reasoning_effort not in _VALID_REASONING_EFFORTS:
+        raise ValueError(
+            f"reasoning_effort must be None or one of {_VALID_REASONING_EFFORTS}, got {reasoning_effort!r}"
+        )
+    if matrix_prefill_only and matrix_decode_only:
+        raise ValueError("matrix_prefill_only and matrix_decode_only cannot be combined")
+    resolved_cancel_rate = (
+        float(cancel_rate) if cancel_rate is not None else float(scenario.get("cancel_rate") or 0.0)
+    )
+    if not math.isfinite(resolved_cancel_rate) or not (0.0 <= resolved_cancel_rate < 0.9):
+        raise ValueError(f"cancel_rate must be in [0.0, 0.9), got {resolved_cancel_rate!r}")
     if corpus_dir and prompts_file:
         raise ValueError("corpus_dir cannot be combined with prompts_file")
     if replay_timing and not prompts_file:
         raise ValueError("replay_timing=True requires prompts_file")
+
+    merged_extra_body = _merge_thinking_extra_body(
+        extra_body,
+        no_thinking=bool(no_thinking),
+        reasoning_effort=reasoning_effort,
+    )
 
     mode = mode_override or scenario["mode"]
     if mode == "find-knee":
@@ -2274,7 +2824,7 @@ def _run_benchmark_once(
         )
 
     if checkpoint_seconds is None:
-        resolved_cp_s = 60.0 if (mode not in ("sweep", "suite", "find-max") and duration_s >= 90.0) else 0.0
+        resolved_cp_s = 60.0 if (mode not in ("sweep", "suite", "find-max", "matrix") and duration_s >= 90.0) else 0.0
     else:
         resolved_cp_s = max(0.0, float(checkpoint_seconds))
 
@@ -2286,7 +2836,7 @@ def _run_benchmark_once(
         include_stream_options=include_stream_options,
         temperature=temperature,
         seed=seed,
-        extra_body=extra_body,
+        extra_body=merged_extra_body,
     )
 
     discovered_model, available_models, server_caps = discover_model(client)
@@ -2295,6 +2845,36 @@ def _run_benchmark_once(
         raise RuntimeError(
             f"Could not auto-detect model from {client.origin}{client.models_path}; please pass --model <MODEL_ID>."
         )
+
+    stop_event = stop_early if stop_early is not None else threading.Event()
+    calibrated_cpt: float | None = None
+    initial_cpt = CHARS_PER_TOKEN
+    allow_calibration = (
+        token_sizing == "strict"
+        and prompts_file is None
+        and corpus_dir is None
+    )
+    if allow_calibration and not stop_event.is_set():
+        try:
+            cal_req = make_calibration_request(resolved_nonce)
+            cal_rec = client.send_streaming(
+                resolved_model,
+                cal_req,
+                cancel_event=stop_event,
+                capture_text=False,
+            )
+            if (
+                cal_rec.status == "ok"
+                and cal_rec.token_count_source == "usage"
+                and cal_rec.prompt_tokens
+                and cal_rec.prompt_tokens >= 40
+            ):
+                cal_chars = measure_request_prompt_chars(cal_req)
+                initial_cpt = max(1.8, min(7.5, cal_chars / float(cal_rec.prompt_tokens)))
+                calibrated_cpt = round(initial_cpt, 3)
+        except Exception:
+            pass
+    cal_cpt_box: list[float | None] = [calibrated_cpt]
 
     effective_scenario = dict(scenario)
     effective_scenario["mode"] = mode
@@ -2343,6 +2923,41 @@ def _run_benchmark_once(
         effective_scenario["knee_target_slo_pct"] = resolved_knee_target_slo
         effective_scenario["knee_max_steps"] = resolved_knee_max_steps
 
+    m_cs: list[int] = []
+    m_ctxs: list[int] = []
+    m_max_tok: int = 512
+    if mode == "matrix":
+        raw_m_cs = (
+            matrix_concurrencies
+            if matrix_concurrencies is not None
+            else (effective_scenario.get("matrix_concurrencies") or [1, 4, 8])
+        )
+        m_cs = sorted({int(c) for c in raw_m_cs if int(c) > 0})
+        if not m_cs:
+            raise ValueError(f"matrix_concurrencies must contain at least one positive integer, got {raw_m_cs!r}")
+        raw_m_ctxs = (
+            matrix_contexts
+            if matrix_contexts is not None
+            else (effective_scenario.get("matrix_contexts") or [0, 8192, 32768])
+        )
+        m_ctxs = sorted({int(x) for x in raw_m_ctxs if int(x) >= 0})
+        if not m_ctxs:
+            raise ValueError(f"matrix_contexts must contain at least one non-negative integer, got {raw_m_ctxs!r}")
+        raw_m_max = (
+            matrix_max_tokens
+            if matrix_max_tokens is not None
+            else effective_scenario.get("matrix_max_tokens", 512)
+        )
+        m_max_tok = max(16, int(raw_m_max))
+        effective_scenario["matrix_concurrencies"] = m_cs
+        effective_scenario["matrix_contexts"] = m_ctxs
+        effective_scenario["matrix_max_tokens"] = m_max_tok
+        effective_scenario["concurrency"] = max(m_cs)
+        if matrix_prefill_only:
+            effective_scenario["matrix_prefill_only"] = True
+        if matrix_decode_only:
+            effective_scenario["matrix_decode_only"] = True
+
     raw_rps_stages = (
         rps_stages_override
         if rps_stages_override is not None
@@ -2374,13 +2989,15 @@ def _run_benchmark_once(
         seed,
         prompt_scale,
         output_scale,
-        extra_body=extra_body,
+        extra_body=merged_extra_body,
         run_nonce_mode=nonce_mode,
         echo_assistant=echo_assistant,
         warmup_seconds=warmup_s,
         duration_seconds=duration_s,
         prompts_file_hash=prompts_file_hash,
         replay_timing=replay_timing,
+        token_sizing=token_sizing,
+        cancel_rate=resolved_cancel_rate,
     )
     started_utc = datetime.now(timezone.utc).isoformat()
     wall_t0 = time.perf_counter()
@@ -2403,6 +3020,9 @@ def _run_benchmark_once(
         default_c = 96 if mode == "find-max" else 64
         init_c = int(concurrency_override or effective_scenario.get("concurrency", default_c))
         eff_max_c = init_c
+    elif mode == "matrix":
+        init_c = max(m_cs)
+        eff_max_c = max(m_cs)
     else:
         init_c = int(concurrency_override or effective_scenario.get("concurrency", 32))
         eff_max_c = init_c
@@ -2421,7 +3041,6 @@ def _run_benchmark_once(
 
         eff_progress_cb = _tagged_progress_cb
 
-    stop_event = stop_early if stop_early is not None else threading.Event()
     monitor: LiveMonitor | None = None
     if use_tui:
         tui_title = label or resolved_model
@@ -2436,12 +3055,17 @@ def _run_benchmark_once(
             endpoint=base_url,
             enable_render=True,
             stop_event=stop_event,
+            scenario_description=str(effective_scenario.get("description") or ""),
+            class_specs=effective_scenario.get("classes"),
         )
         monitor.start()
 
     stages: list[dict[str, Any]] = []
     knee_summary: dict[str, Any] | None = None
     knee_primary_stage: dict[str, Any] | None = None
+    matrix_dict: dict[str, Any] | None = None
+    matrix_fallback_stage: dict[str, Any] | None = None
+    matrix_engine_detected: str = "generic"
     pre_canary: list[dict[str, Any]] | None = None
     post_canary: list[dict[str, Any]] | None = None
     try:
@@ -2483,6 +3107,10 @@ def _run_benchmark_once(
                     transport=effective_transport,
                     insecure_tls=insecure_tls,
                     trace_entries=trace_entries,
+                    cancel_rate=resolved_cancel_rate,
+                    initial_chars_per_token=(cal_cpt_box[0] if cal_cpt_box[0] is not None else initial_cpt),
+                    calibrate_during_warmup=allow_calibration,
+                    calibrated_cpt_out=cal_cpt_box,
                 )
                 res["stage_name"] = st_spec["name"]
                 res["axis"] = st_spec.get("axis", st_spec["name"])
@@ -2523,6 +3151,10 @@ def _run_benchmark_once(
                         transport=effective_transport,
                         insecure_tls=insecure_tls,
                         trace_entries=trace_entries,
+                        cancel_rate=resolved_cancel_rate,
+                        initial_chars_per_token=(cal_cpt_box[0] if cal_cpt_box[0] is not None else initial_cpt),
+                        calibrate_during_warmup=allow_calibration,
+                        calibrated_cpt_out=cal_cpt_box,
                     )
                     res["stage_name"] = stage_label
                     stages.append(res)
@@ -2559,6 +3191,10 @@ def _run_benchmark_once(
                         transport=effective_transport,
                         insecure_tls=insecure_tls,
                         trace_entries=trace_entries,
+                        cancel_rate=resolved_cancel_rate,
+                        initial_chars_per_token=(cal_cpt_box[0] if cal_cpt_box[0] is not None else initial_cpt),
+                        calibrate_during_warmup=allow_calibration,
+                        calibrated_cpt_out=cal_cpt_box,
                     )
                     res["stage_name"] = f"C={c}"
                     stages.append(res)
@@ -2590,6 +3226,10 @@ def _run_benchmark_once(
                 insecure_tls=insecure_tls,
                 trace_entries=trace_entries,
                 replay_timing=replay_timing,
+                cancel_rate=resolved_cancel_rate,
+                initial_chars_per_token=(cal_cpt_box[0] if cal_cpt_box[0] is not None else initial_cpt),
+                calibrate_during_warmup=allow_calibration,
+                calibrated_cpt_out=cal_cpt_box,
             )
             eff_stage_rps = float(res.get("target_rps", rps))
             res["stage_name"] = f"replay@{eff_stage_rps:.2f}rps" if replay_timing else f"open-loop@{rps:.2f}rps"
@@ -2636,6 +3276,10 @@ def _run_benchmark_once(
                     transport=effective_transport,
                     insecure_tls=insecure_tls,
                     trace_entries=trace_entries,
+                    cancel_rate=resolved_cancel_rate,
+                    initial_chars_per_token=(cal_cpt_box[0] if cal_cpt_box[0] is not None else initial_cpt),
+                    calibrate_during_warmup=allow_calibration,
+                    calibrated_cpt_out=cal_cpt_box,
                 )
                 probe_res["stage_name"] = stage_label
                 return probe_res
@@ -2728,6 +3372,328 @@ def _run_benchmark_once(
                     "stages_tested": len(stages),
                 }
                 knee_primary_stage = ref_stage
+        elif mode == "matrix":
+            raw_mml = server_caps.get("max_model_len") if isinstance(server_caps, dict) else None
+            srv_max_model_len = int(raw_mml) if isinstance(raw_mml, int) and raw_mml > 0 else None
+            raw_mc = server_caps.get("max_concurrency") if isinstance(server_caps, dict) else None
+            srv_max_c = int(raw_mc) if isinstance(raw_mc, int) and raw_mc > 0 else None
+            resolved_kv_budget = (
+                int(kv_budget_tokens)
+                if (kv_budget_tokens is not None and int(kv_budget_tokens) > 0)
+                else None
+            )
+
+            init_flare_snap = _fetch_flare_metrics_json(client, timeout=2.0)
+            if init_flare_snap is not None:
+                matrix_engine_detected = "flare"
+                if resolved_kv_budget is None:
+                    cap_tok = init_flare_snap.get("capacity_tokens")
+                    if isinstance(cap_tok, int) and cap_tok > 0:
+                        resolved_kv_budget = cap_tok
+                    else:
+                        tp_n = int(init_flare_snap.get("total_pages") or 0)
+                        pt_n = int(init_flare_snap.get("page_tokens") or 0)
+                        if tp_n > 0 and pt_n > 0:
+                            resolved_kv_budget = tp_n * pt_n
+            else:
+                probe_sidecar = TelemetrySidecar(client, poll_interval_s=1.0)
+                matrix_engine_detected = probe_sidecar.probe()
+
+            if monitor:
+                monitor.set_engine(matrix_engine_detected)
+
+            prefill_rows: list[dict[str, Any]] = []
+            decode_cells: list[dict[str, Any]] = []
+
+            # Phase 1 — Pure Cold Prefill Sweep (C=1)
+            if not matrix_decode_only:
+                pf_factory = DeterministicPromptFactory(
+                    seed=seed,
+                    run_nonce=f"{resolved_nonce}-pf",
+                    prompt_scale=1.0,
+                    output_scale=1.0,
+                    chars_per_token=(cal_cpt_box[0] if cal_cpt_box[0] is not None else initial_cpt),
+                )
+                for ctx_idx, ctx_tok in enumerate(m_ctxs):
+                    if stop_event.is_set():
+                        break
+                    ctx_lbl = format_context_label(ctx_tok)
+                    eff_prompt = max(64, int(round((ctx_tok if ctx_tok > 0 else 256) * prompt_scale)))
+                    if (not matrix_no_skip) and srv_max_model_len and (eff_prompt + 32 > srv_max_model_len):
+                        prefill_rows.append({
+                            "context_tokens": ctx_tok,
+                            "context_label": ctx_lbl,
+                            "status": "skipped",
+                            "skip_reason": "max_model_len",
+                            "actual_prompt_tokens": None,
+                            "ttft_ms": None,
+                            "prefill_tok_s": None,
+                            "server_prefill_tok_s": None,
+                            "error": None,
+                        })
+                        continue
+
+                    pf_cls = {
+                        "name": "interactive",
+                        "weight": 1,
+                        "kind": "cold",
+                        "prompt_tokens": [eff_prompt, eff_prompt],
+                        "output_tokens": [16, 16],
+                        "think_time_ms": [0, 0],
+                    }
+                    pf_req = pf_factory.next_request(ctx_idx, pf_cls)
+                    pf_req.max_tokens = 16
+                    req_chars = measure_request_prompt_chars(pf_req)
+
+                    if monitor:
+                        monitor.set_stage(f"prefill:{ctx_lbl}", 1)
+                        monitor.set_phase(f"prefill:{ctx_lbl}", float(ctx_idx), float(len(m_ctxs)))
+                    if not use_tui and eff_progress_cb is not None:
+                        eff_progress_cb(f"prefill:{ctx_lbl}", float(ctx_idx), float(len(m_ctxs)), 1, len(prefill_rows))
+
+                    pf_before = _fetch_flare_metrics_json(client, timeout=1.5) if matrix_engine_detected == "flare" else None
+                    rec = client.send_streaming(
+                        resolved_model,
+                        pf_req,
+                        cancel_event=stop_event,
+                        capture_text=False,
+                    )
+                    pf_after = (
+                        _fetch_flare_metrics_json(client, timeout=1.5)
+                        if (matrix_engine_detected == "flare" and rec.status == "ok")
+                        else None
+                    )
+
+                    if (
+                        allow_calibration
+                        and rec.status == "ok"
+                        and rec.token_count_source == "usage"
+                        and rec.prompt_tokens
+                        and rec.prompt_tokens >= 40
+                    ):
+                        initial_cpt = pf_factory.calibrate_chars_per_token(req_chars, rec.prompt_tokens)
+                        cal_cpt_box[0] = round(initial_cpt, 3)
+
+                    actual_ptok = (
+                        int(rec.prompt_tokens)
+                        if (rec.prompt_tokens is not None and rec.prompt_tokens > 0)
+                        else eff_prompt
+                    )
+                    ttft_ms = round(rec.ttft_ms, 2) if rec.ttft_ms is not None else None
+                    pf_tok_s = (
+                        round(actual_ptok / (rec.ttft_ms / 1000.0), 1)
+                        if (rec.ttft_ms is not None and rec.ttft_ms > 0)
+                        else None
+                    )
+                    srv_pf_tok_s = _compute_flare_prefill_tok_s(pf_before, pf_after)
+                    row_ok = rec.status == "ok" and ttft_ms is not None
+                    prefill_rows.append({
+                        "context_tokens": ctx_tok,
+                        "context_label": ctx_lbl,
+                        "status": "ok" if row_ok else "error",
+                        "skip_reason": None,
+                        "actual_prompt_tokens": actual_ptok,
+                        "ttft_ms": ttft_ms,
+                        "prefill_tok_s": pf_tok_s,
+                        "server_prefill_tok_s": srv_pf_tok_s,
+                        "error": None if row_ok else (rec.error_message or rec.status),
+                    })
+
+            # Phase 2 — Pure Sustained Decode Matrix (Concurrency x Context Length)
+            if not matrix_prefill_only:
+                cell_idx = 0
+                total_cells = len(m_ctxs) * len(m_cs)
+                for ctx_tok in m_ctxs:
+                    if stop_event.is_set():
+                        break
+                    ctx_lbl = format_context_label(ctx_tok)
+                    eff_prompt = max(64, int(round((ctx_tok if ctx_tok > 0 else 256) * prompt_scale)))
+                    eff_out = max(16, int(round(m_max_tok * output_scale)))
+                    for c in m_cs:
+                        if stop_event.is_set():
+                            break
+                        cell_idx += 1
+
+                        skip_reason: str | None = None
+                        if not matrix_no_skip:
+                            if srv_max_model_len and (eff_prompt + eff_out > srv_max_model_len):
+                                skip_reason = "max_model_len"
+                            elif srv_max_c and (c > srv_max_c):
+                                skip_reason = "max_concurrency"
+                            elif resolved_kv_budget and (c * (eff_prompt + eff_out) > resolved_kv_budget * 0.92):
+                                skip_reason = "kv_cap"
+                        if skip_reason is not None:
+                            decode_cells.append({
+                                "context_tokens": ctx_tok,
+                                "context_label": ctx_lbl,
+                                "concurrency": c,
+                                "status": "skipped",
+                                "skip_reason": skip_reason,
+                                "output_tok_s": None,
+                                "user_p50_tok_s": None,
+                                "ttft_p50_ms": None,
+                                "tpot_ms": None,
+                                "stalled_pct": None,
+                                "kv_peak_pct": None,
+                                "sanity_clean_pct": None,
+                                "loop_count": 0,
+                                "completed_ok": 0,
+                                "errors": 0,
+                                "actual_prompt_tokens": None,
+                            })
+                            continue
+
+                        if stages and stop_event.wait(0.5):
+                            break
+
+                        cell_scen = {
+                            "name": f"{ctx_lbl}@C={c}",
+                            "mode": "closed-loop",
+                            "concurrency": c,
+                            "temperature": temperature,
+                            "classes": [{
+                                "name": "interactive",
+                                "weight": 1,
+                                "kind": "cold",
+                                "prompt_tokens": [eff_prompt, eff_prompt],
+                                "output_tokens": [eff_out, eff_out],
+                                "think_time_ms": [0, 0],
+                                "slo_ttft_ms": max(3000.0, eff_prompt * 0.5),
+                            }],
+                        }
+                        res = _run_closed_loop_stage(
+                            client,
+                            resolved_model,
+                            cell_scen,
+                            concurrency=c,
+                            warmup_seconds=warmup_s,
+                            duration_seconds=duration_s,
+                            drain_seconds=drain_s,
+                            stagger_seconds=min(stagger_s, warmup_s * 0.4),
+                            seed=seed + cell_idx * 1009,
+                            run_nonce=f"{resolved_nonce}-m-{ctx_lbl}-c{c}",
+                            prompt_scale=1.0,
+                            output_scale=1.0,
+                            echo_assistant=echo_assistant,
+                            progress_cb=None if use_tui else eff_progress_cb,
+                            monitor=monitor,
+                            stage_prefix=f"[{cell_idx}/{total_cells} {ctx_lbl} C={c}] ",
+                            checkpoint_seconds=resolved_cp_s,
+                            checkpoint_cb=None if use_tui else checkpoint_cb,
+                            stop_early=stop_event,
+                            transport=effective_transport,
+                            insecure_tls=insecure_tls,
+                            trace_entries=trace_entries,
+                            cancel_rate=resolved_cancel_rate,
+                            initial_chars_per_token=(cal_cpt_box[0] if cal_cpt_box[0] is not None else initial_cpt),
+                            calibrate_during_warmup=False,
+                            calibrated_cpt_out=cal_cpt_box,
+                        )
+                        res["stage_name"] = f"{ctx_lbl}@C={c}"
+                        stages.append(res)
+
+                        tp_c = res["throughput"]
+                        lat_c = res["latency"]
+                        cmp_c = res["comparability"]
+                        san_c = res.get("sanity") or {}
+                        tel_c = (res.get("telemetry") or {}).get("summary") or {}
+                        kv_peak = (
+                            tel_c.get("peak_kv_allocated_pct")
+                            if tel_c.get("peak_kv_allocated_pct") is not None
+                            else tel_c.get("peak_kv_usage_pct")
+                        )
+                        usr_p50_c = (tp_c.get("user_decode_tok_s") or {}).get("p50")
+                        tpot_c = lat_c.get("median_tpot_ms")
+                        if tpot_c is None:
+                            tpot_c = lat_c.get("avg_tpot_ms")
+                        if tpot_c is None and usr_p50_c and usr_p50_c > 0:
+                            tpot_c = round(1000.0 / float(usr_p50_c), 2)
+                        cell_ok = int(cmp_c.get("completed_ok") or 0) > 0
+                        avg_ptok_c = cmp_c.get("avg_prompt_tokens")
+                        decode_cells.append({
+                            "context_tokens": ctx_tok,
+                            "context_label": ctx_lbl,
+                            "concurrency": c,
+                            "status": "ok" if cell_ok else "error",
+                            "skip_reason": None,
+                            "output_tok_s": tp_c.get("in_window_output_tok_s"),
+                            "user_p50_tok_s": usr_p50_c,
+                            "ttft_p50_ms": (lat_c.get("ttft_ms") or {}).get("p50"),
+                            "tpot_ms": tpot_c,
+                            "stalled_pct": (lat_c.get("stalls") or {}).get("pct_decode_time_stalled_gt_250ms"),
+                            "kv_peak_pct": kv_peak,
+                            "sanity_clean_pct": (
+                                san_c.get("clean_pct")
+                                if int(san_c.get("checked_count") or 0) > 0
+                                else 100.0
+                            ),
+                            "loop_count": int(san_c.get("loop_count") or 0),
+                            "completed_ok": int(cmp_c.get("completed_ok") or 0),
+                            "errors": int(cmp_c.get("errors") or 0),
+                            "actual_prompt_tokens": int(round(float(avg_ptok_c))) if avg_ptok_c is not None else eff_prompt,
+                        })
+
+            ok_decode = [
+                d for d in decode_cells
+                if d.get("status") == "ok" and d.get("output_tok_s") is not None
+            ]
+            ok_prefill = [
+                p for p in prefill_rows
+                if p.get("status") == "ok" and p.get("prefill_tok_s") is not None
+            ]
+            c1_cells = [d for d in ok_decode if int(d["concurrency"]) == 1]
+            if not c1_cells and ok_decode:
+                min_c = min(int(d["concurrency"]) for d in ok_decode)
+                c1_cells = [d for d in ok_decode if int(d["concurrency"]) == min_c]
+
+            def _single_metric(cell: dict[str, Any]) -> float:
+                v = cell.get("user_p50_tok_s")
+                return float(v if v is not None else (cell.get("output_tok_s") or 0.0))
+
+            best_single = max(c1_cells, key=_single_metric) if c1_cells else None
+            best_agg = max(ok_decode, key=lambda d: float(d["output_tok_s"])) if ok_decode else None
+            best_pf = max(ok_prefill, key=lambda p: float(p["prefill_tok_s"])) if ok_prefill else None
+
+            peaks = {
+                "single_user_decode_tok_s": (
+                    round(_single_metric(best_single), 1) if best_single is not None else None
+                ),
+                "single_user_context": best_single["context_label"] if best_single is not None else None,
+                "aggregate_decode_tok_s": (
+                    round(float(best_agg["output_tok_s"]), 1) if best_agg is not None else None
+                ),
+                "aggregate_cell": (
+                    f"{best_agg['context_label']} @ C={best_agg['concurrency']}"
+                    if best_agg is not None
+                    else None
+                ),
+                "cold_prefill_tok_s": (
+                    round(float(best_pf["prefill_tok_s"]), 1) if best_pf is not None else None
+                ),
+                "cold_prefill_context": best_pf["context_label"] if best_pf is not None else None,
+            }
+            matrix_dict = {
+                "concurrencies": m_cs,
+                "contexts": m_ctxs,
+                "context_labels": [format_context_label(x) for x in m_ctxs],
+                "max_tokens": m_max_tok,
+                "prefill_only": bool(matrix_prefill_only),
+                "decode_only": bool(matrix_decode_only),
+                "kv_budget_tokens": resolved_kv_budget,
+                "max_model_len": srv_max_model_len,
+                "prefill_rows": prefill_rows,
+                "decode_cells": decode_cells,
+                "peaks": peaks,
+            }
+            if not stages:
+                fb_name = "prefill-only" if matrix_prefill_only else "matrix-skipped"
+                matrix_fallback_stage = _make_matrix_fallback_stage(
+                    stage_name=fb_name,
+                    prefill_rows=prefill_rows,
+                    slo_policy=slo_policy,
+                    engine_detected=matrix_engine_detected,
+                    stopped_early=stop_event.is_set(),
+                )
         else:
             c = int(concurrency_override or effective_scenario.get("concurrency", 32))
             res = _run_closed_loop_stage(
@@ -2752,8 +3718,16 @@ def _run_benchmark_once(
                 transport=effective_transport,
                 insecure_tls=insecure_tls,
                 trace_entries=trace_entries,
+                cancel_rate=resolved_cancel_rate,
+                initial_chars_per_token=(cal_cpt_box[0] if cal_cpt_box[0] is not None else initial_cpt),
+                calibrate_during_warmup=allow_calibration,
+                calibrated_cpt_out=cal_cpt_box,
             )
-            res["stage_name"] = f"C={c}"
+            min_r = effective_scenario.get("min_concurrency_ratio")
+            if min_r is not None and float(min_r) < 1.0 and c > 1:
+                res["stage_name"] = f"C={max(1, int(c * float(min_r)))}-{c}"
+            else:
+                res["stage_name"] = f"C={c}"
             stages.append(res)
 
         if run_canary and not stop_event.is_set():
@@ -2764,16 +3738,27 @@ def _run_benchmark_once(
         client.close()
 
     wall_elapsed_s = round(time.perf_counter() - wall_t0, 2)
-    engine_detected = stages[-1]["telemetry"].get("engine_detected", "generic") if stages else "generic"
+    engine_detected = (
+        stages[-1]["telemetry"].get("engine_detected", "generic")
+        if stages
+        else matrix_engine_detected
+    )
     resolved_label = label or f"{engine_detected}:{resolved_model}"
     scorecard = build_suite_scorecard(stages) if mode == "suite" else None
     was_stopped_early = stop_event.is_set() or any(bool(s.get("stopped_early")) for s in stages)
 
-    primary_stage = (
-        knee_primary_stage
-        if (mode == "find-max" and knee_primary_stage is not None)
-        else stages[-1]
-    )
+    if mode == "find-max" and knee_primary_stage is not None:
+        primary_stage = knee_primary_stage
+    elif mode == "matrix":
+        if stages:
+            primary_stage = max(
+                stages,
+                key=lambda s: float((s.get("throughput") or {}).get("in_window_output_tok_s") or 0.0),
+            )
+        else:
+            primary_stage = matrix_fallback_stage
+    else:
+        primary_stage = stages[-1]
     art_config: dict[str, Any] = {
         "scenario_name": effective_scenario.get("name", "custom"),
         "scenario_description": effective_scenario.get("description", ""),
@@ -2793,7 +3778,7 @@ def _run_benchmark_once(
         "output_scale": output_scale,
         "temperature": temperature,
         "echo_assistant": echo_assistant,
-        "extra_body": extra_body or {},
+        "extra_body": merged_extra_body or {},
         "workload_fingerprint": workload_fp,
         "slo_policy": slo_policy,
         "classes": effective_scenario.get("classes"),
@@ -2803,7 +3788,18 @@ def _run_benchmark_once(
         "corpus_dir": corpus_dir,
         "prompt_template": prompt_template,
         "canary_enabled": bool(run_canary),
+        "token_sizing": token_sizing,
+        "calibrated_chars_per_token": cal_cpt_box[0],
+        "no_thinking": bool(no_thinking),
+        "reasoning_effort": reasoning_effort,
+        "cancel_rate": round(resolved_cancel_rate, 3),
     }
+    if effective_scenario.get("min_concurrency_ratio") is not None:
+        eff_c_cfg = int(effective_scenario.get("concurrency") or 1)
+        art_config["min_concurrency_ratio"] = round(float(effective_scenario["min_concurrency_ratio"]), 4)
+        art_config["min_concurrency"] = max(1, int(eff_c_cfg * float(effective_scenario["min_concurrency_ratio"])))
+    if effective_scenario.get("random_class_per_request"):
+        art_config["random_class_per_request"] = True
     if mode == "find-max" or target_slo_pct is not None:
         art_config["target_slo_pct"] = round(
             float(
@@ -2813,6 +3809,12 @@ def _run_benchmark_once(
             ),
             1,
         )
+    if mode == "matrix":
+        art_config["matrix_concurrencies"] = m_cs
+        art_config["matrix_contexts"] = m_ctxs
+        art_config["matrix_max_tokens"] = m_max_tok
+        art_config["matrix_prefill_only"] = bool(matrix_prefill_only)
+        art_config["matrix_decode_only"] = bool(matrix_decode_only)
 
     art: dict[str, Any] = {
         "schema": SCHEMA_VERSION,
@@ -2840,6 +3842,8 @@ def _run_benchmark_once(
     }
     if knee_summary is not None:
         art["knee_summary"] = knee_summary
+    if matrix_dict is not None:
+        art["matrix"] = matrix_dict
     if run_canary and pre_canary is not None:
         if post_canary is not None:
             art["canary"] = evaluate_canary_pair(pre_canary, post_canary)
@@ -2894,8 +3898,19 @@ def run_benchmark(
     target_slo_pct: float | None = None,
     knee_max_rps: float | None = None,
     knee_max_steps: int | None = None,
+    cancel_rate: float | None = None,
+    token_sizing: str = "strict",
+    no_thinking: bool = False,
+    reasoning_effort: str | None = None,
+    matrix_concurrencies: list[int] | None = None,
+    matrix_contexts: list[int] | None = None,
+    matrix_max_tokens: int | None = None,
+    matrix_prefill_only: bool = False,
+    matrix_decode_only: bool = False,
+    kv_budget_tokens: int | None = None,
+    matrix_no_skip: bool = False,
 ) -> dict[str, Any]:
-    """Run a single-stage, sweep, open-loop, find-knee, or full-diagnostic suite benchmark."""
+    """Run a single-stage, sweep, open-loop, find-knee, matrix, or full-diagnostic suite benchmark."""
     if repeats < 1:
         raise ValueError(f"repeats must be >= 1, got {repeats!r}")
 
@@ -2939,6 +3954,17 @@ def run_benchmark(
         "target_slo_pct": target_slo_pct,
         "knee_max_rps": knee_max_rps,
         "knee_max_steps": knee_max_steps,
+        "cancel_rate": cancel_rate,
+        "token_sizing": token_sizing,
+        "no_thinking": no_thinking,
+        "reasoning_effort": reasoning_effort,
+        "matrix_concurrencies": matrix_concurrencies,
+        "matrix_contexts": matrix_contexts,
+        "matrix_max_tokens": matrix_max_tokens,
+        "matrix_prefill_only": matrix_prefill_only,
+        "matrix_decode_only": matrix_decode_only,
+        "kv_budget_tokens": kv_budget_tokens,
+        "matrix_no_skip": matrix_no_skip,
     }
 
     if repeats == 1 and not discard_first:

@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import html
 import json
 from pathlib import Path
 from typing import Any
 
 from .compare import audit_comparability
+from .scenarios import format_context_label
 from .telemetry import flare_kv_stats
 from .tui import format_endpoint_host
 
@@ -579,6 +581,97 @@ def _render_sanity_canary_section(artifact: dict[str, Any]) -> str:
         f'<h2>Output Sanity &amp; Canary Integrity — {_esc(artifact["meta"]["label"])}</h2>'
         f'<div class="kpi-grid kpi-grid-sm">{"".join(tiles)}</div>'
         f"{issues_html}{canary_table_html}</section>"
+    )
+
+
+def _render_abort_resilience_section(artifact: dict[str, Any]) -> str:
+    """Render compact Disconnect / Abort Resilience & Leak Check card when aborts occurred."""
+    primary = artifact.get("primary") or {}
+    ar = primary.get("abort_resilience")
+    if not isinstance(ar, dict):
+        return ""
+    aborted_count = int(ar.get("aborted_count") or 0)
+    if aborted_count <= 0:
+        return ""
+
+    cancel_rate = ar.get("cancel_rate")
+    prefill_aborts = int(ar.get("prefill_aborts") or 0)
+    decode_aborts = int(ar.get("decode_aborts") or 0)
+    surviving_ok = ar.get("surviving_completed_ok")
+    surviving_err = int(ar.get("surviving_errors") or 0)
+    surviving_err_pct = ar.get("surviving_error_rate_pct")
+    post_slots = ar.get("post_drain_active_slots")
+    post_kv_pct = ar.get("post_drain_kv_alloc_pct")
+    leak_suspected = bool(ar.get("leak_suspected"))
+
+    rate_badge = ""
+    if cancel_rate is not None:
+        rate_pct = float(cancel_rate) * 100.0
+        rate_badge = f' <span class="delta-badge badge-neutral">{_fmt(rate_pct, 0, "%")} rate</span>'
+
+    abort_sub = f"prefill {prefill_aborts:,} · decode {decode_aborts:,}"
+    err_cls = "badge-good" if surviving_err == 0 else "badge-bad"
+    err_badge = f'<span class="delta-badge {err_cls}">{surviving_err:,} err</span>'
+    ok_sub = (
+        f'<div class="muted" style="font-size:11px;margin-top:4px">{int(surviving_ok):,} surviving ok</div>'
+        if surviving_ok is not None
+        else ""
+    )
+
+    is_leak = leak_suspected or (post_slots is not None and int(post_slots) > 0)
+    if post_slots is not None:
+        slots_val = _fmt(int(post_slots), 0)
+        slots_badge = (
+            '<span class="delta-badge badge-bad">LEAK SUSPECTED</span>'
+            if is_leak
+            else '<span class="delta-badge badge-good">NO LEAK</span>'
+        )
+        slots_sub = ""
+    elif is_leak:
+        slots_val = "n/a"
+        slots_badge = '<span class="delta-badge badge-bad">LEAK SUSPECTED</span>'
+        slots_sub = '<div class="muted" style="font-size:11px;margin-top:4px">engine telemetry unavailable</div>'
+    else:
+        slots_val = "n/a"
+        slots_badge = '<span class="delta-badge badge-neutral">N/A</span>'
+        slots_sub = '<div class="muted" style="font-size:11px;margin-top:4px">engine telemetry unavailable</div>'
+
+    tiles = [
+        (
+            f'<div class="kpi"><div class="kpi-label">Intentional Aborts{rate_badge}</div>'
+            f'<div class="kpi-val">{_fmt(aborted_count, 0)}</div>'
+            f'<div class="muted" style="font-size:11px;margin-top:4px">{_esc(abort_sub)}</div></div>'
+        ),
+        (
+            f'<div class="kpi"><div class="kpi-label">Surviving Error Rate {err_badge}</div>'
+            f'<div class="kpi-val">{_fmt(surviving_err_pct, 1, "%")}</div>{ok_sub}</div>'
+        ),
+        (
+            f'<div class="kpi"><div class="kpi-label">Post-Drain Active Slots {slots_badge}</div>'
+            f'<div class="kpi-val">{_esc(slots_val)}</div>{slots_sub}</div>'
+        ),
+    ]
+
+    if post_kv_pct is not None:
+        tiles.append(
+            f'<div class="kpi"><div class="kpi-label">Post-Drain KV Pool %</div>'
+            f'<div class="kpi-val">{_fmt(float(post_kv_pct), 1, "%")}</div></div>'
+        )
+
+    warn_html = ""
+    if is_leak:
+        warn_html = (
+            '<div class="audit-row audit-fail" style="margin-top:10px;margin-bottom:0">'
+            '<span class="audit-tag">LEAK SUSPECTED</span>'
+            '<strong>Post-drain telemetry indicates retained active slots or KV allocations after client disconnects.</strong></div>'
+        )
+
+    lbl = str((artifact.get("meta") or {}).get("label") or "Run")
+    return (
+        f'<section class="card">'
+        f'<h2>Disconnect / Abort Resilience &amp; Leak Check — {_esc(lbl)}</h2>'
+        f'<div class="kpi-grid kpi-grid-sm" style="margin-bottom:0">{"".join(tiles)}</div>'
+        f"{warn_html}</section>"
     )
 
 
@@ -1476,6 +1569,723 @@ def _render_pareto_svg(artifacts: list[dict[str, Any]]) -> str:
     )
 
 
+_MATRIX_CTX_PALETTE = (
+    "#38bdf8",
+    "#34d399",
+    "#f97316",
+    "#a78bfa",
+    "#fb7185",
+    "#facc15",
+    "#2dd4bf",
+    "#e879f9",
+)
+
+
+def _matrix_context_pairs(mat: dict[str, Any]) -> list[tuple[int, str]]:
+    """Return ordered (context_tokens, context_label) pairs for a matrix payload."""
+    ctxs = mat.get("contexts")
+    lbls = mat.get("context_labels")
+    pairs: list[tuple[int, str]] = []
+    if isinstance(ctxs, list) and ctxs:
+        for i, raw_tok in enumerate(ctxs):
+            try:
+                tok = int(raw_tok)
+            except (TypeError, ValueError):
+                continue
+            lbl = (
+                str(lbls[i]).strip()
+                if isinstance(lbls, list) and i < len(lbls) and str(lbls[i]).strip()
+                else format_context_label(tok)
+            )
+            pairs.append((tok, lbl))
+        if pairs:
+            return pairs
+    seen: set[tuple[int, str]] = set()
+    for src_key in ("decode_cells", "prefill_rows"):
+        for item in mat.get(src_key) or []:
+            if not isinstance(item, dict):
+                continue
+            try:
+                tok = int(item.get("context_tokens", 0))
+            except (TypeError, ValueError):
+                tok = 0
+            lbl = str(item.get("context_label") or format_context_label(tok)).strip()
+            pair = (tok, lbl)
+            if pair not in seen:
+                seen.add(pair)
+                pairs.append(pair)
+    return pairs
+
+
+def _matrix_decode_lookups(
+    mat: dict[str, Any],
+) -> tuple[dict[tuple[int, int], dict[str, Any]], dict[tuple[str, int], dict[str, Any]]]:
+    by_tok: dict[tuple[int, int], dict[str, Any]] = {}
+    by_lbl: dict[tuple[str, int], dict[str, Any]] = {}
+    for cell in mat.get("decode_cells") or []:
+        if not isinstance(cell, dict):
+            continue
+        try:
+            conc = int(cell.get("concurrency", 0))
+        except (TypeError, ValueError):
+            continue
+        if cell.get("context_tokens") is not None:
+            try:
+                by_tok[(int(cell["context_tokens"]), conc)] = cell
+            except (TypeError, ValueError):
+                pass
+        lbl = str(cell.get("context_label") or "").strip()
+        if lbl:
+            by_lbl[(lbl, conc)] = cell
+    return by_tok, by_lbl
+
+
+def _matrix_prefill_lookups(
+    mat: dict[str, Any],
+) -> tuple[dict[int, dict[str, Any]], dict[str, dict[str, Any]]]:
+    by_tok: dict[int, dict[str, Any]] = {}
+    by_lbl: dict[str, dict[str, Any]] = {}
+    for row in mat.get("prefill_rows") or []:
+        if not isinstance(row, dict):
+            continue
+        if row.get("context_tokens") is not None:
+            try:
+                by_tok[int(row["context_tokens"])] = row
+            except (TypeError, ValueError):
+                pass
+        lbl = str(row.get("context_label") or "").strip()
+        if lbl:
+            by_lbl[lbl] = row
+    return by_tok, by_lbl
+
+
+def _svg_matrix_prefill_chart(
+    matrix_arts: list[tuple[int, dict[str, Any], dict[str, Any]]],
+) -> str:
+    """Grouped bar chart of pure cold prefill tok/s & TTFT ms across context lengths."""
+    has_ok = False
+    ctx_pairs: list[tuple[int, str]] = []
+    seen_ctxs: set[int] = set()
+    lookups: list[tuple[dict[int, dict[str, Any]], dict[str, dict[str, Any]]]] = []
+
+    for _orig_idx, _art, mat in matrix_arts:
+        p_tok, p_lbl = _matrix_prefill_lookups(mat)
+        lookups.append((p_tok, p_lbl))
+        for row in mat.get("prefill_rows") or []:
+            if not isinstance(row, dict):
+                continue
+            try:
+                tok = int(row.get("context_tokens", 0))
+            except (TypeError, ValueError):
+                tok = 0
+            lbl = str(row.get("context_label") or format_context_label(tok)).strip()
+            if tok not in seen_ctxs:
+                seen_ctxs.add(tok)
+                ctx_pairs.append((tok, lbl))
+            if str(row.get("status") or "").lower() == "ok" and _opt_float(row.get("prefill_tok_s")) is not None:
+                has_ok = True
+
+    if not has_ok or not ctx_pairs:
+        return ""
+
+    max_pf = 10.0
+    max_ttft = 10.0
+    for p_tok, p_lbl in lookups:
+        for tok, lbl in ctx_pairs:
+            row = p_tok.get(tok) or p_lbl.get(lbl)
+            if not isinstance(row, dict) or str(row.get("status") or "").lower() != "ok":
+                continue
+            pf = _opt_float(row.get("prefill_tok_s"))
+            ttft = _opt_float(row.get("ttft_ms"))
+            if pf is not None:
+                max_pf = max(max_pf, pf)
+            if ttft is not None:
+                max_ttft = max(max_ttft, ttft)
+    max_pf *= 1.18
+    max_ttft *= 1.22
+
+    w, h = 920, 275
+    pad_l, pad_r, pad_t, pad_b = 70, 68, 30, 44
+    pw, ph = w - pad_l - pad_r, h - pad_t - pad_b
+
+    def sy_pf(v: float) -> float:
+        return pad_t + ph - (max(0.0, v) / max(1e-6, max_pf)) * ph
+
+    def sy_ttft(v: float) -> float:
+        return pad_t + ph - (max(0.0, v) / max(1e-6, max_ttft)) * ph
+
+    parts = [
+        f'<svg viewBox="0 0 {w} {h}" class="chart-svg" role="img" aria-label="Cold Prefill Throughput and TTFT">'
+    ]
+    for i in range(5):
+        frac = i / 4.0
+        yy = pad_t + ph * (1.0 - frac)
+        pf_v = max_pf * frac
+        tt_v = max_ttft * frac
+        parts.append(
+            f'<line x1="{pad_l}" y1="{yy:.1f}" x2="{w - pad_r}" y2="{yy:.1f}" stroke="#263144" stroke-width="1"/>'
+        )
+        parts.append(
+            f'<text x="{pad_l - 8}" y="{yy + 4:.1f}" text-anchor="end" fill="#94a3b8" font-size="11">{pf_v:,.0f}</text>'
+        )
+        parts.append(
+            f'<text x="{w - pad_r + 8}" y="{yy + 4:.1f}" text-anchor="start" fill="#facc15" font-size="10">{tt_v:,.0f}ms</text>'
+        )
+
+    n_arts = len(matrix_arts)
+    group_w = pw / max(1, len(ctx_pairs))
+    bar_slot = min(56.0, (group_w * 0.76) / max(1, n_arts))
+    single_ttft_pts: list[tuple[float, float]] = []
+
+    for ci, (tok, ctx_lbl) in enumerate(ctx_pairs):
+        gx = pad_l + ci * group_w
+        cx = gx + group_w / 2.0
+        parts.append(
+            f'<text x="{cx:.1f}" y="{h - 14}" text-anchor="middle" fill="#e2e8f0" font-size="12" font-weight="600">'
+            f'{_esc(ctx_lbl)}</text>'
+        )
+        start_x = cx - (bar_slot * n_arts) / 2.0
+        for ai, ((orig_idx, art, _mat), (p_tok, p_lbl)) in enumerate(zip(matrix_arts, lookups)):
+            color = _PALETTE[orig_idx % len(_PALETTE)]
+            art_lbl = str((art.get("meta") or {}).get("label") or f"Run {orig_idx + 1}")
+            row = p_tok.get(tok) or p_lbl.get(ctx_lbl)
+            bx = start_x + ai * bar_slot + 3.0
+            bw = max(8.0, bar_slot - 6.0)
+            bar_cx = bx + bw / 2.0
+            if not isinstance(row, dict):
+                continue
+            st = str(row.get("status") or "ok").lower()
+            hdr = f"Context: {ctx_lbl}" if n_arts == 1 else f"Context: {ctx_lbl} — {art_lbl}"
+            if st == "ok":
+                pf_val = _opt_float(row.get("prefill_tok_s"))
+                srv_pf = _opt_float(row.get("server_prefill_tok_s"))
+                ttft_ms = _opt_float(row.get("ttft_ms"))
+                tip = _tip_attr([
+                    hdr,
+                    f"Prompt Tok: {_fmt_count(row.get('actual_prompt_tokens'))}",
+                    f"TTFT: {_fmt(ttft_ms, 1, ' ms')}",
+                    f"Client Prefill: {_fmt(pf_val, 1, ' tok/s')}",
+                    f"Server Prefill: {_fmt(srv_pf, 1, ' tok/s')}",
+                ])
+                if pf_val is not None:
+                    yy = sy_pf(pf_val)
+                    bh = max(2.0, (pad_t + ph) - yy)
+                    parts.append(
+                        f'<rect x="{bx:.1f}" y="{yy:.1f}" width="{bw:.1f}" height="{bh:.1f}" rx="3" '
+                        f'fill="{color}" fill-opacity="0.80" stroke="{color}" stroke-width="1" data-tip="{tip}"/>'
+                    )
+                    pf_short = f"{pf_val / 1000.0:.1f}k" if pf_val >= 1000.0 else f"{pf_val:.0f}"
+                    parts.append(
+                        f'<text x="{bar_cx:.1f}" y="{max(pad_t + 11, yy - 5):.1f}" text-anchor="middle" '
+                        f'fill="#e2e8f0" font-size="9.5" font-weight="600">{_esc(pf_short)}</text>'
+                    )
+                if ttft_ms is not None:
+                    ty = sy_ttft(ttft_ms)
+                    if n_arts == 1:
+                        single_ttft_pts.append((bar_cx, ty))
+                    d_pts = (
+                        f"{bar_cx:.1f},{ty - 5.0:.1f} {bar_cx + 5.0:.1f},{ty:.1f} "
+                        f"{bar_cx:.1f},{ty + 5.0:.1f} {bar_cx - 5.0:.1f},{ty:.1f}"
+                    )
+                    parts.append(
+                        f'<polygon class="chart-pt" points="{d_pts}" fill="#facc15" stroke="#0b1120" '
+                        f'stroke-width="1.3" data-tip="{tip}"/>'
+                    )
+                    if n_arts <= 2:
+                        tt_short = f"{ttft_ms / 1000.0:.2f}s" if ttft_ms >= 1000.0 else f"{ttft_ms:.0f}ms"
+                        ty_lbl = ty - 9.0 if ty > pad_t + 22 else ty + 14.0
+                        parts.append(
+                            f'<text x="{bar_cx:.1f}" y="{ty_lbl:.1f}" text-anchor="middle" '
+                            f'fill="#fde047" font-size="9">{_esc(tt_short)}</text>'
+                        )
+                parts.append(
+                    f'<rect class="hover-band" x="{bx:.1f}" y="{pad_t}" width="{bw:.1f}" height="{ph}" rx="3" '
+                    f'fill="{color}" fill-opacity="0" data-tip="{tip}"/>'
+                )
+            elif st == "skipped":
+                reason = str(row.get("skip_reason") or "").strip()
+                skip_txt = f"SKIP ({reason})" if reason else "SKIP"
+                tip = _tip_attr([hdr, f"Status: {skip_txt}"])
+                parts.append(
+                    f'<text x="{bar_cx:.1f}" y="{pad_t + ph - 6:.1f}" text-anchor="middle" '
+                    f'fill="#fbbf24" font-size="9.5" font-weight="600" data-tip="{tip}">SKIP</text>'
+                )
+            else:
+                err_msg = str(row.get("error") or "").strip()
+                tip_parts = [hdr, "Status: ERROR"]
+                if err_msg:
+                    tip_parts.append(f"Error: {err_msg}")
+                tip = _tip_attr(tip_parts)
+                parts.append(
+                    f'<text x="{bar_cx:.1f}" y="{pad_t + ph - 6:.1f}" text-anchor="middle" '
+                    f'fill="#fca5a5" font-size="9.5" font-weight="600" data-tip="{tip}">ERR</text>'
+                )
+
+    if len(single_ttft_pts) >= 2:
+        poly = " ".join(f"{x:.1f},{y:.1f}" for x, y in single_ttft_pts)
+        parts.append(
+            f'<polyline fill="none" stroke="#facc15" stroke-width="1.8" stroke-dasharray="4 3" '
+            f'stroke-opacity="0.75" points="{poly}" pointer-events="none"/>'
+        )
+
+    parts.append(
+        f'<text x="{pad_l}" y="16" fill="#cbd5e1" font-size="11" font-weight="600">'
+        f'Pure Cold Prefill Speed (bars, tok/s, left) &amp; TTFT (amber diamonds, ms, right)</text>'
+    )
+    parts.append("</svg>")
+    svg_html = "\n".join(parts)
+
+    legend_html = ""
+    if n_arts >= 2:
+        pills = [
+            f'<span class="legend-pill"><span class="swatch" style="background:{_PALETTE[orig_idx % len(_PALETTE)]}"></span>'
+            f'{_esc((art.get("meta") or {}).get("label") or f"Run {orig_idx + 1}")}</span>'
+            for orig_idx, art, _mat in matrix_arts
+        ]
+        pills.append(
+            '<span class="legend-pill"><span class="swatch" style="background:#facc15"></span>TTFT (ms)</span>'
+        )
+        legend_html = f'<div class="legend pareto-legend">{"".join(pills)}</div>'
+
+    return (
+        f'<div class="matrix-subhead">Pure Cold Prefill Speed &amp; TTFT</div>'
+        f"{legend_html}{svg_html}"
+    )
+
+
+def _render_matrix_heatmap_table(
+    mat: dict[str, Any],
+    *,
+    heading: str,
+    color: str | None = None,
+) -> str:
+    """Render an interactive color-coded Context x Concurrency decode throughput heatmap."""
+    concs = [int(c) for c in (mat.get("concurrencies") or []) if isinstance(c, (int, float)) and int(c) > 0]
+    ctx_pairs = _matrix_context_pairs(mat)
+    if not concs or not ctx_pairs:
+        return ""
+
+    by_tok, by_lbl = _matrix_decode_lookups(mat)
+    ok_vals = [
+        v
+        for cell in (mat.get("decode_cells") or [])
+        if isinstance(cell, dict)
+        and str(cell.get("status") or "ok").lower() == "ok"
+        and (v := _opt_float(cell.get("output_tok_s"))) is not None
+        and v > 0.0
+    ]
+    max_tok_s = max(ok_vals) if ok_vals else 1.0
+
+    th_cells = "".join(f"<th>C={c}</th>" for c in concs)
+    rows_html: list[str] = []
+    for ctx_tok, ctx_lbl in ctx_pairs:
+        tds = [f"<td><strong>{_esc(ctx_lbl)}</strong></td>"]
+        for conc in concs:
+            cell = by_tok.get((ctx_tok, conc)) or by_lbl.get((ctx_lbl, conc))
+            if not isinstance(cell, dict):
+                tds.append('<td class="muted">-</td>')
+                continue
+            st = str(cell.get("status") or "ok").lower()
+            if st == "skipped":
+                reason = str(cell.get("skip_reason") or "").strip()
+                skip_txt = f"SKIP ({reason})" if reason else "SKIP"
+                tip = _tip_attr([f"{ctx_lbl} @ C={conc}", f"Status: {skip_txt}"])
+                tds.append(
+                    f'<td class="matrix-cell" style="background:rgba(245,158,11,0.09)" data-tip="{tip}">'
+                    f'<span class="matrix-skip">{_esc(skip_txt)}</span></td>'
+                )
+            elif st == "error":
+                err_cnt = int(cell.get("errors") or 0)
+                tip_parts = [f"{ctx_lbl} @ C={conc}", "Status: ERROR"]
+                if err_cnt > 0:
+                    tip_parts.append(f"Errors: {err_cnt:,}")
+                tip = _tip_attr(tip_parts)
+                tds.append(
+                    f'<td class="matrix-cell" style="background:rgba(239,68,68,0.12)" data-tip="{tip}">'
+                    f'<span class="delta-badge badge-bad">ERR</span></td>'
+                )
+            else:
+                out_val = _opt_float(cell.get("output_tok_s"))
+                usr_val = _opt_float(cell.get("user_p50_tok_s"))
+                ttft_val = _opt_float(cell.get("ttft_p50_ms"))
+                tpot_val = _opt_float(cell.get("tpot_ms"))
+                stall_val = _opt_float(cell.get("stalled_pct"))
+                kv_val = _opt_float(cell.get("kv_peak_pct"))
+                san_val = _opt_float(cell.get("sanity_clean_pct"))
+                loop_cnt = int(cell.get("loop_count") or 0)
+
+                ratio = max(0.0, min(1.0, (out_val or 0.0) / max(1e-6, max_tok_s)))
+                alpha = 0.06 + 0.28 * ratio
+
+                if loop_cnt > 0:
+                    warn_badge = ' <span class="delta-badge badge-bad">LOOP</span>'
+                elif san_val is not None and san_val < 98.0:
+                    warn_badge = ' <span class="delta-badge badge-bad">WARN</span>'
+                else:
+                    warn_badge = ""
+
+                tip_parts = [
+                    f"{ctx_lbl} @ C={conc}",
+                    f"Output: {_fmt(out_val, 1, ' tok/s')}",
+                    f"User p50: {_fmt(usr_val, 1, ' tok/s')}",
+                    f"TTFT p50: {_fmt(ttft_val, 1, ' ms')}",
+                    f"TPOT: {_fmt(tpot_val, 1, ' ms')}",
+                    f"Stalls: {_fmt(stall_val, 1, '%')}",
+                    f"KV peak: {_fmt(kv_val, 1, '%')}",
+                    f"Sanity: {_fmt(san_val, 1, '%')}",
+                ]
+                if loop_cnt > 0:
+                    tip_parts.append(f"Loops: {loop_cnt:,}")
+                tip = _tip_attr(tip_parts)
+
+                tds.append(
+                    f'<td class="matrix-cell" style="background:rgba(20,184,166,{alpha:.3f})" data-tip="{tip}">'
+                    f'<div><strong>{_fmt(out_val, 1)} tok/s</strong>{warn_badge}</div>'
+                    f'<div class="muted matrix-sub">({_fmt(usr_val, 1)} tok/s)</div></td>'
+                )
+        rows_html.append(f"<tr>{''.join(tds)}</tr>")
+
+    dot_html = f'<span class="dot" style="background:{color}"></span>' if color else ""
+    return (
+        f'<div class="matrix-subhead">{dot_html}{_esc(heading)} '
+        f'<span class="muted" style="font-weight:400">(bold = total output tok/s, muted = per-user p50 tok/s)</span></div>'
+        f'<div class="table-scroll"><table class="matrix-table">'
+        f'<thead><tr><th>Context</th>{th_cells}</tr></thead>'
+        f'<tbody>{"".join(rows_html)}</tbody></table></div>'
+    )
+
+
+def _render_matrix_delta_table(
+    art_a: dict[str, Any],
+    mat_a: dict[str, Any],
+    art_b: dict[str, Any],
+    mat_b: dict[str, Any],
+) -> str:
+    """Render a cell-by-cell B vs A percentage delta table for 2 matrix artifacts."""
+    concs = sorted({
+        int(c)
+        for m in (mat_a, mat_b)
+        for c in (m.get("concurrencies") or [])
+        if isinstance(c, (int, float)) and int(c) > 0
+    })
+    ctx_pairs: list[tuple[int, str]] = []
+    seen_ctxs: set[int] = set()
+    for m in (mat_a, mat_b):
+        for tok, lbl in _matrix_context_pairs(m):
+            if tok not in seen_ctxs:
+                seen_ctxs.add(tok)
+                ctx_pairs.append((tok, lbl))
+    if not concs or not ctx_pairs:
+        return ""
+
+    a_tok, a_lbl = _matrix_decode_lookups(mat_a)
+    b_tok, b_lbl = _matrix_decode_lookups(mat_b)
+    lbl_a = str((art_a.get("meta") or {}).get("label") or "Run A")
+    lbl_b = str((art_b.get("meta") or {}).get("label") or "Run B")
+
+    th_cells = "".join(f"<th>C={c}</th>" for c in concs)
+    rows_html: list[str] = []
+    for ctx_tok, ctx_lbl in ctx_pairs:
+        tds = [f"<td><strong>{_esc(ctx_lbl)}</strong></td>"]
+        for conc in concs:
+            ca = a_tok.get((ctx_tok, conc)) or a_lbl.get((ctx_lbl, conc))
+            cb = b_tok.get((ctx_tok, conc)) or b_lbl.get((ctx_lbl, conc))
+            st_a = str(ca.get("status") or "ok").lower() if isinstance(ca, dict) else "missing"
+            st_b = str(cb.get("status") or "ok").lower() if isinstance(cb, dict) else "missing"
+
+            if st_a == "ok" and st_b == "ok":
+                a_out = _opt_float(ca.get("output_tok_s"))
+                b_out = _opt_float(cb.get("output_tok_s"))
+                a_usr = _opt_float(ca.get("user_p50_tok_s"))
+                b_usr = _opt_float(cb.get("user_p50_tok_s"))
+                a_ttft = _opt_float(ca.get("ttft_p50_ms"))
+                b_ttft = _opt_float(cb.get("ttft_p50_ms"))
+                badge = _delta_badge(a_out, b_out, lower_is_better=False) or '<span class="muted">-</span>'
+                bg_style = ""
+                if a_out and b_out is not None:
+                    pct = (b_out - a_out) / abs(a_out) * 100.0
+                    if pct >= 1.0:
+                        bg_style = ' style="background:rgba(34,197,94,0.08)"'
+                    elif pct <= -1.0:
+                        bg_style = ' style="background:rgba(239,68,68,0.08)"'
+                tip = _tip_attr([
+                    f"{ctx_lbl} @ C={conc} ({lbl_b} vs {lbl_a})",
+                    f"Output: {_fmt(a_out, 1)} -> {_fmt(b_out, 1)} tok/s ({_delta_text(a_out, b_out)})",
+                    f"User p50: {_fmt(a_usr, 1)} -> {_fmt(b_usr, 1)} tok/s ({_delta_text(a_usr, b_usr)})",
+                    f"TTFT p50: {_fmt(a_ttft, 1)} -> {_fmt(b_ttft, 1)} ms ({_delta_text(a_ttft, b_ttft)})",
+                ])
+                tds.append(
+                    f'<td class="matrix-cell"{bg_style} data-tip="{tip}">'
+                    f"<div>{badge}</div>"
+                    f'<div class="muted matrix-sub">{_fmt(a_out, 1)} &rarr; {_fmt(b_out, 1)}</div></td>'
+                )
+            elif st_a == "skipped" and st_b == "skipped":
+                tip = _tip_attr([f"{ctx_lbl} @ C={conc}", "Both runs skipped"])
+                tds.append(
+                    f'<td class="matrix-cell" data-tip="{tip}"><span class="matrix-skip">SKIP</span></td>'
+                )
+            else:
+                tip = _tip_attr([f"{ctx_lbl} @ C={conc}", f"{lbl_a}: {st_a}", f"{lbl_b}: {st_b}"])
+                tds.append(
+                    f'<td class="matrix-cell muted" data-tip="{tip}">{_esc(st_a)} / {_esc(st_b)}</td>'
+                )
+        rows_html.append(f"<tr>{''.join(tds)}</tr>")
+
+    return (
+        f'<div class="matrix-subhead">Cell-by-Cell Decode Matrix Delta (B vs A: {_esc(lbl_b)} vs {_esc(lbl_a)})</div>'
+        f'<div class="table-scroll"><table class="matrix-table">'
+        f'<thead><tr><th>Context</th>{th_cells}</tr></thead>'
+        f'<tbody>{"".join(rows_html)}</tbody></table></div>'
+    )
+
+
+def _svg_matrix_scaling_chart(
+    mat: dict[str, Any],
+    *,
+    title_suffix: str = "",
+) -> str:
+    """Line chart of decode output tok/s vs concurrency, one curve per context length."""
+    concs = [int(c) for c in (mat.get("concurrencies") or []) if isinstance(c, (int, float)) and int(c) > 0]
+    ctx_pairs = _matrix_context_pairs(mat)
+    if len(concs) < 2 or not ctx_pairs:
+        return ""
+
+    by_tok, by_lbl = _matrix_decode_lookups(mat)
+    series: list[dict[str, Any]] = []
+    max_y = 10.0
+
+    for ci, (ctx_tok, ctx_lbl) in enumerate(ctx_pairs):
+        vals: list[float | None] = []
+        cells: list[dict[str, Any] | None] = []
+        has_any = False
+        for conc in concs:
+            cell = by_tok.get((ctx_tok, conc)) or by_lbl.get((ctx_lbl, conc))
+            if isinstance(cell, dict) and str(cell.get("status") or "ok").lower() == "ok":
+                ov = _opt_float(cell.get("output_tok_s"))
+                if ov is not None:
+                    has_any = True
+                    max_y = max(max_y, ov)
+                vals.append(ov)
+                cells.append(cell)
+            else:
+                vals.append(None)
+                cells.append(None)
+        if has_any:
+            series.append({
+                "label": ctx_lbl,
+                "color": _MATRIX_CTX_PALETTE[ci % len(_MATRIX_CTX_PALETTE)],
+                "vals": vals,
+                "cells": cells,
+            })
+
+    if not series:
+        return ""
+
+    max_y *= 1.15
+    w, h = 920, 275
+    pad_l, pad_r, pad_t, pad_b = 68, 28, 30, 44
+    pw, ph = w - pad_l - pad_r, h - pad_t - pad_b
+    xs = _trend_x_coords(len(concs), float(pad_l), float(pw))
+
+    def sy(v: float) -> float:
+        return pad_t + ph - (max(0.0, v) / max(1e-6, max_y)) * ph
+
+    parts = [
+        f'<svg viewBox="0 0 {w} {h}" class="chart-svg" role="img" aria-label="Decode Scaling Curves by Context Length">'
+    ]
+    for i in range(5):
+        frac = i / 4.0
+        yv = max_y * frac
+        yy = sy(yv)
+        parts.append(
+            f'<line x1="{pad_l}" y1="{yy:.1f}" x2="{w - pad_r}" y2="{yy:.1f}" stroke="#263144" stroke-width="1"/>'
+        )
+        parts.append(
+            f'<text x="{pad_l - 8}" y="{yy + 4:.1f}" text-anchor="end" fill="#94a3b8" font-size="11">{yv:,.0f}</text>'
+        )
+
+    for x, conc in zip(xs, concs):
+        parts.append(
+            f'<line x1="{x:.1f}" y1="{pad_t}" x2="{x:.1f}" y2="{pad_t + ph}" stroke="#1e293b" stroke-width="1"/>'
+        )
+        parts.append(
+            f'<text x="{x:.1f}" y="{h - 14}" text-anchor="middle" fill="#e2e8f0" font-size="12" font-weight="600">'
+            f'C={conc}</text>'
+        )
+
+    for s in series:
+        color = s["color"]
+        for seg in _svg_polyline_segments(xs, s["vals"], sy):
+            if len(seg) >= 2:
+                poly = " ".join(f"{x:.1f},{y:.1f}" for x, y in seg)
+                parts.append(
+                    f'<polyline fill="none" stroke="{color}" stroke-width="2.4" '
+                    f'stroke-linejoin="round" stroke-linecap="round" points="{poly}" pointer-events="none"/>'
+                )
+        for x, conc, val, cell in zip(xs, concs, s["vals"], s["cells"]):
+            if val is None or not isinstance(cell, dict):
+                continue
+            cy = sy(val)
+            tip = _tip_attr([
+                f"{s['label']} @ C={conc}",
+                f"Output: {_fmt(val, 1, ' tok/s')}",
+                f"User p50: {_fmt(_opt_float(cell.get('user_p50_tok_s')), 1, ' tok/s')}",
+                f"TTFT p50: {_fmt(_opt_float(cell.get('ttft_p50_ms')), 1, ' ms')}",
+                f"TPOT: {_fmt(_opt_float(cell.get('tpot_ms')), 1, ' ms')}",
+                f"Stalls: {_fmt(_opt_float(cell.get('stalled_pct')), 1, '%')}",
+                f"KV peak: {_fmt(_opt_float(cell.get('kv_peak_pct')), 1, '%')}",
+            ])
+            parts.append(
+                f'<circle class="chart-pt" cx="{x:.1f}" cy="{cy:.1f}" r="5" '
+                f'fill="{color}" stroke="#0b1120" stroke-width="1.5" data-tip="{tip}"/>'
+            )
+
+    heading_txt = (
+        f"Decode Output Throughput Scaling by Context Length (tok/s) — {title_suffix}"
+        if title_suffix
+        else "Decode Output Throughput Scaling by Context Length (tok/s)"
+    )
+    parts.append(
+        f'<text x="{pad_l}" y="16" fill="#cbd5e1" font-size="11" font-weight="600">{_esc(heading_txt)}</text>'
+    )
+    parts.append("</svg>")
+    svg_html = "\n".join(parts)
+
+    legend_pills = "".join(
+        f'<span class="legend-pill"><span class="swatch" style="background:{s["color"]}"></span>{_esc(s["label"])}</span>'
+        for s in series
+    )
+    sub_hdr = f"Decode Scaling Curves — {title_suffix}" if title_suffix else "Decode Scaling Curves by Context Length"
+    return (
+        f'<div class="matrix-subhead">{_esc(sub_hdr)}</div>'
+        f'<div class="legend pareto-legend">{legend_pills}</div>'
+        f"{svg_html}"
+    )
+
+
+def _render_matrix_section(artifacts: list[dict[str, Any]]) -> str:
+    """Render Pure Prefill & Decode Matrix KPIs, Prefill SVG, Heatmap(s), Delta Table, and Scaling Curves."""
+    matrix_arts: list[tuple[int, dict[str, Any], dict[str, Any]]] = [
+        (idx, a, a["matrix"])
+        for idx, a in enumerate(artifacts)
+        if isinstance(a.get("matrix"), dict) and bool(a["matrix"])
+    ]
+    if not matrix_arts:
+        return ""
+
+    def _peak_tile(
+        label: str,
+        val_key: str,
+        ctx_key: str,
+        *,
+        digits: int = 1,
+        suffix: str = " tok/s",
+    ) -> str:
+        vals = [_opt_float((m.get("peaks") or {}).get(val_key)) for _, _, m in matrix_arts]
+        ctxs = [str((m.get("peaks") or {}).get(ctx_key) or "").strip() for _, _, m in matrix_arts]
+        if len(matrix_arts) == 1:
+            sub_html = (
+                f'<div class="muted" style="font-size:11px;margin-top:4px">{_esc(ctxs[0])}</div>'
+                if ctxs[0]
+                else ""
+            )
+            return (
+                f'<div class="kpi"><div class="kpi-label">{_esc(label)}</div>'
+                f'<div class="kpi-val">{_fmt(vals[0], digits, suffix)}</div>{sub_html}</div>'
+            )
+        badge = _delta_badge(vals[0], vals[1], lower_is_better=False) if len(matrix_arts) == 2 else ""
+        rows: list[str] = []
+        for (orig_idx, _a, _m), v, c_txt in zip(matrix_arts, vals, ctxs):
+            col = _PALETTE[orig_idx % len(_PALETTE)]
+            c_part = f' <span class="muted" style="font-size:11px">({_esc(c_txt)})</span>' if c_txt else ""
+            rows.append(
+                f'<div><span class="dot" style="background:{col}"></span>'
+                f'<strong>{_fmt(v, digits, suffix)}</strong>{c_part}</div>'
+            )
+        return (
+            f'<div class="kpi"><div class="kpi-label">{_esc(label)} {badge}</div>'
+            f'<div class="kpi-pair">{"".join(rows)}</div></div>'
+        )
+
+    m0 = matrix_arts[0][2]
+    n_ctxs = len(_matrix_context_pairs(m0))
+    n_concs = len(m0.get("concurrencies") or [])
+    grid_sub_parts: list[str] = []
+    kv_budget = m0.get("kv_budget_tokens")
+    if isinstance(kv_budget, (int, float)) and int(kv_budget) > 0:
+        grid_sub_parts.append(f"KV budget {_fmt_count(int(kv_budget))} tok")
+    max_ml = m0.get("max_model_len")
+    if isinstance(max_ml, (int, float)) and int(max_ml) > 0:
+        grid_sub_parts.append(f"max_len {_fmt_count(int(max_ml))}")
+    max_tok = m0.get("max_tokens")
+    if isinstance(max_tok, (int, float)) and int(max_tok) > 0:
+        grid_sub_parts.append(f"max_tokens {int(max_tok)}")
+    grid_sub = (
+        f'<div class="muted" style="font-size:11px;margin-top:4px">{_esc(" · ".join(grid_sub_parts))}</div>'
+        if grid_sub_parts
+        else ""
+    )
+
+    kpi_tiles = [
+        _peak_tile("Peak Single-User Decode (C=1)", "single_user_decode_tok_s", "single_user_context", digits=1),
+        _peak_tile("Peak Aggregate Decode", "aggregate_decode_tok_s", "aggregate_cell", digits=1),
+        _peak_tile("Peak Cold Prefill", "cold_prefill_tok_s", "cold_prefill_context", digits=0),
+        (
+            f'<div class="kpi"><div class="kpi-label">Matrix Grid</div>'
+            f'<div class="kpi-val">{n_ctxs} contexts &times; {n_concs} concurrencies</div>{grid_sub}</div>'
+        ),
+    ]
+
+    prefill_html = _svg_matrix_prefill_chart(matrix_arts)
+
+    heatmap_blocks: list[str] = []
+    for orig_idx, art, mat in matrix_arts:
+        art_lbl = str((art.get("meta") or {}).get("label") or f"Run {orig_idx + 1}")
+        hdr = (
+            "Decode Throughput Heatmap (Context × Concurrency)"
+            if len(matrix_arts) == 1
+            else f"Decode Throughput Heatmap — {art_lbl}"
+        )
+        col = _PALETTE[orig_idx % len(_PALETTE)] if len(matrix_arts) >= 2 else None
+        hm = _render_matrix_heatmap_table(mat, heading=hdr, color=col)
+        if hm:
+            heatmap_blocks.append(hm)
+
+    delta_html = ""
+    if len(matrix_arts) == 2:
+        delta_html = _render_matrix_delta_table(
+            matrix_arts[0][1], matrix_arts[0][2], matrix_arts[1][1], matrix_arts[1][2]
+        )
+
+    scaling_blocks: list[str] = []
+    for orig_idx, art, mat in matrix_arts:
+        art_lbl = str((art.get("meta") or {}).get("label") or f"Run {orig_idx + 1}")
+        suf = "" if len(matrix_arts) == 1 else art_lbl
+        sc = _svg_matrix_scaling_chart(mat, title_suffix=suf)
+        if sc:
+            scaling_blocks.append(sc)
+    if len(scaling_blocks) == 2:
+        scaling_html = f'<div class="chart-pair"><div>{scaling_blocks[0]}</div><div>{scaling_blocks[1]}</div></div>'
+    else:
+        scaling_html = "".join(scaling_blocks)
+
+    if len(matrix_arts) == 1:
+        sec_title = f'Pure Prefill &amp; Decode Matrix — {_esc((matrix_arts[0][1].get("meta") or {}).get("label") or "Run")}'
+    else:
+        sec_title = "Pure Prefill &amp; Decode Matrix Comparison"
+
+    return (
+        f'<section id="matrix" class="card matrix-card">'
+        f"<h2>{sec_title}</h2>"
+        f'<div class="kpi-grid kpi-grid-sm">{"".join(kpi_tiles)}</div>'
+        f"{prefill_html}"
+        f'{"".join(heatmap_blocks)}'
+        f"{delta_html}"
+        f"{scaling_html}"
+        f"</section>"
+    )
+
+
 _INLINE_JS = """(function(){
   var tip = document.getElementById("tb-tip");
   var activeBand = null;
@@ -1556,6 +2366,165 @@ _INLINE_JS = """(function(){
     });
   }
 })();"""
+
+
+_REPORT_CSS = """  :root {
+    --bg: #0b1120; --card: #111827; --border: #1f2937;
+    --text: #e2e8f0; --muted: #94a3b8;
+  }
+  html { scroll-behavior: smooth; }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; padding: 24px; color: var(--text);
+    background-color: var(--bg);
+    background-image:
+      radial-gradient(ellipse 900px 420px at 15% -10%, rgba(56, 189, 248, 0.11), transparent 70%),
+      radial-gradient(ellipse 760px 380px at 88% 0%, rgba(167, 139, 250, 0.09), transparent 70%);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    line-height: 1.45;
+  }
+  .wrap { max-width: 1220px; margin: 0 auto; }
+  header { margin-bottom: 18px; }
+  h1 { margin: 0 0 6px; font-size: 22px; font-weight: 700; letter-spacing: -0.01em; }
+  h2 { margin: 0 0 12px; font-size: 15px; font-weight: 600; color: #f8fafc; }
+  .sub { color: var(--muted); font-size: 13px; margin-bottom: 10px; }
+  .action-bar {
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+    gap: 10px; padding: 8px 12px; margin-bottom: 12px;
+    background: rgba(17, 24, 39, 0.85); border: 1px solid #243247; border-radius: 10px;
+  }
+  .jump-pills { display: flex; flex-wrap: wrap; gap: 6px; }
+  .jump-pill {
+    display: inline-flex; align-items: center; padding: 4px 10px; border-radius: 999px;
+    font-size: 12px; font-weight: 500; color: #cbd5e1; text-decoration: none;
+    background: #162033; border: 1px solid #26354d;
+    transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+  }
+  .jump-pill:hover { background: #1e2d47; border-color: #38bdf8; color: #f8fafc; }
+  .action-btns { display: flex; flex-wrap: wrap; gap: 8px; }
+  .action-btn {
+    appearance: none; cursor: pointer; font: inherit; font-size: 12px; font-weight: 600;
+    color: #e2e8f0; background: #172338; border: 1px solid #2d405e; border-radius: 7px;
+    padding: 5px 11px; transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+  }
+  .action-btn:hover { background: #20314f; border-color: #38bdf8; color: #ffffff; }
+  .action-btn-ok { background: rgba(34, 197, 94, 0.22); border-color: #22c55e; color: #86efac; }
+  .legend { display: flex; flex-wrap: wrap; gap: 10px; }
+  .legend-pill {
+    display: inline-flex; align-items: center; gap: 7px; padding: 5px 10px;
+    background: #162033; border: 1px solid #26354d; border-radius: 999px; font-size: 12px;
+  }
+  .meta-notes { margin-top: 8px; font-size: 12px; color: var(--muted); display: flex; flex-direction: column; gap: 4px; }
+  .meta-note strong { color: #cbd5e1; }
+  .swatch, .dot { display: inline-block; width: 10px; height: 10px; border-radius: 50%; }
+  .swatch-ring { background: transparent; border: 2px solid #facc15; }
+  .pareto-legend { margin-bottom: 10px; }
+  .dot { width: 8px; height: 8px; margin-right: 6px; }
+  .muted { color: var(--muted); }
+  .card {
+    background: rgba(17, 24, 39, 0.94); border: 1px solid #223045; border-radius: 10px;
+    padding: 16px 18px; margin-bottom: 16px;
+    box-shadow: 0 4px 18px rgba(2, 6, 23, 0.28);
+    transition: border-color 0.18s ease;
+  }
+  .card:hover { border-color: #2e415e; }
+  .knee-card {
+    border-color: rgba(250, 204, 21, 0.45);
+    background: linear-gradient(135deg, rgba(250, 204, 21, 0.06), rgba(56, 189, 248, 0.05) 60%, var(--card));
+  }
+  .matrix-card {
+    border-color: rgba(56, 189, 248, 0.35);
+    background: linear-gradient(135deg, rgba(20, 184, 166, 0.06), rgba(56, 189, 248, 0.04) 55%, var(--card));
+  }
+  .matrix-subhead { margin: 16px 0 8px; font-size: 13px; font-weight: 600; color: #cbd5e1; }
+  .matrix-table th, .matrix-table td { text-align: center; vertical-align: middle; }
+  .matrix-table th:first-child, .matrix-table td:first-child { text-align: left; color: #e2e8f0; }
+  .matrix-cell { border-radius: 4px; cursor: default; }
+  .matrix-sub { font-size: 11px; margin-top: 2px; }
+  .matrix-skip {
+    display: inline-block; font-size: 11px; font-weight: 600; padding: 2px 6px;
+    border-radius: 4px; background: rgba(245, 158, 11, 0.14); color: #fbbf24;
+  }
+  .kpi-grid {
+    display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 12px; margin-bottom: 16px;
+  }
+  .kpi-grid-sm { grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); }
+  .kpi {
+    background: #141e31; border: 1px solid #223047; border-radius: 8px; padding: 12px 14px;
+    font-variant-numeric: tabular-nums; transition: border-color 0.15s ease, transform 0.15s ease;
+  }
+  .kpi:hover { border-color: #334a6d; transform: translateY(-1px); }
+  .kpi-label { font-size: 12px; color: var(--muted); margin-bottom: 6px; display: flex; justify-content: space-between; align-items: center; }
+  .kpi-val { font-size: 22px; font-weight: 700; color: #f8fafc; font-variant-numeric: tabular-nums; }
+  .kpi-pair { display: flex; flex-direction: column; gap: 3px; font-size: 16px; font-variant-numeric: tabular-nums; }
+  .delta-badge { font-size: 11px; font-weight: 700; padding: 2px 6px; border-radius: 5px; font-variant-numeric: tabular-nums; }
+  .badge-good { background: rgba(34, 197, 94, 0.18); color: #86efac; }
+  .badge-bad { background: rgba(239, 68, 68, 0.2); color: #fca5a5; }
+  .badge-neutral { background: rgba(148, 163, 184, 0.18); color: #cbd5e1; }
+  .rep-badge {
+    display: inline-block; font-size: 10px; font-weight: 700; padding: 1px 6px;
+    border-radius: 4px; background: rgba(56, 189, 248, 0.16); color: #7dd3fc; margin-left: 6px;
+  }
+  .agg-row td { background: rgba(56, 189, 248, 0.06); border-bottom: 1px solid #2b3b54; }
+  .rep-row td:first-child { color: #f8fafc; font-weight: 600; }
+  .chart-svg { width: 100%; height: auto; display: block; }
+  .hover-band { cursor: crosshair; transition: fill-opacity 0.08s ease; }
+  .chart-pt { cursor: pointer; }
+  .chart-pair { display: grid; grid-template-columns: 1fr; gap: 16px; }
+  .chart-pair > .card { margin-bottom: 0; }
+  @media (min-width: 1080px) {
+    .chart-pair { grid-template-columns: repeat(2, minmax(0, 1fr)); margin-bottom: 16px; }
+  }
+  @media (max-width: 1079px) {
+    .chart-pair { margin-bottom: 16px; }
+  }
+  .tb-tip {
+    position: fixed; z-index: 9999; pointer-events: none; max-width: 360px;
+    padding: 8px 11px; border-radius: 8px; font-size: 12px; line-height: 1.45;
+    background: rgba(11, 17, 32, 0.96); color: #e2e8f0;
+    border: 1px solid #334155; box-shadow: 0 10px 28px rgba(0, 0, 0, 0.55);
+    font-variant-numeric: tabular-nums;
+  }
+  .tb-tip-hd { font-weight: 700; color: #f8fafc; margin-bottom: 3px; border-bottom: 1px solid #1e293b; padding-bottom: 2px; }
+  .audit-row {
+    padding: 8px 10px; border-radius: 6px; margin-bottom: 6px; font-size: 13px; border-left: 3px solid transparent;
+  }
+  .audit-pass, .audit-info { background: rgba(34,197,94,0.10); border-color: #22c55e; }
+  .audit-warn, .audit-medium { background: rgba(245,158,11,0.12); border-color: #f59e0b; }
+  .audit-fail, .audit-high { background: rgba(239,68,68,0.14); border-color: #ef4444; }
+  .audit-tag {
+    display: inline-block; font-size: 10px; font-weight: 700; padding: 1px 6px;
+    border-radius: 4px; background: rgba(255,255,255,0.08); margin-right: 8px;
+  }
+  .table-scroll { overflow-x: auto; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; font-variant-numeric: tabular-nums; }
+  th, td { padding: 8px 10px; text-align: right; border-bottom: 1px solid #1e293b; }
+  th:first-child, td:first-child { text-align: left; color: #cbd5e1; }
+  th.tl, td.tl { text-align: left; }
+  th { color: #94a3b8; font-weight: 600; font-size: 12px; }
+  tbody tr:hover td { background: rgba(56, 189, 248, 0.04); }
+  code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; color: #cbd5e1; }
+  footer { text-align: center; color: #64748b; font-size: 11px; margin-top: 20px; }
+  @media print {
+    body {
+      background: #0b1120 !important; color: #e2e8f0 !important; padding: 10px;
+      -webkit-print-color-adjust: exact; print-color-adjust: exact;
+    }
+    .action-bar, .tb-tip { display: none !important; }
+    .card { break-inside: avoid; page-break-inside: avoid; box-shadow: none; }
+    .chart-pair { grid-template-columns: 1fr; }
+  }"""
+
+
+def _safe_json_for_script(text: str) -> str:
+    """Serialize string as JSON safe to embed inside a <script type='application/json'> block."""
+    return (
+        json.dumps(text)
+        .replace("</", "<\\/")
+        .replace("<", "\\u003c")
+        .replace(">", "\\u003e")
+        .replace("&", "\\u0026")
+    )
 
 
 def _md_cell(text: Any) -> str:
@@ -1659,6 +2628,9 @@ def render_html_report(artifacts: list[dict[str, Any]]) -> str:
 
     # Goodput knee summary (when present on primary artifact)
     knee_html = _render_knee_summary_section(artifacts[0])
+
+    # Pure Prefill & Decode Matrix section (when present on 1+ artifacts)
+    matrix_html = _render_matrix_section(artifacts)
 
     # KPI cards
     p0 = artifacts[0]["primary"]
@@ -1897,6 +2869,7 @@ def render_html_report(artifacts: list[dict[str, Any]]) -> str:
         tr_rows.append(f'<tr><td>Canary integrity</td>{"".join(can_tds)}</tr>')
 
     sanity_sections = [sec for a in artifacts if (sec := _render_sanity_canary_section(a))]
+    abort_sections = [sec for a in artifacts if (sec := _render_abort_resilience_section(a))]
 
     # Full-Diagnostic Suite Scorecard & Multi-Stage Tables + Engine-Agnostic Client Diagnostics
     extra_sections: list[str] = []
@@ -2065,6 +3038,21 @@ def render_html_report(artifacts: list[dict[str, Any]]) -> str:
     trace_note = f" · Trace: {prompts_base0}" if prompts_base0 else ""
     corpus_base0 = _path_basename(cfg0.get("corpus_dir"))
     corpus_note = f" · Corpus: {corpus_base0}" if corpus_base0 else ""
+    token_sizing0 = str(cfg0.get("token_sizing") or "").strip()
+    if token_sizing0:
+        cal_cpt0 = cfg0.get("calibrated_chars_per_token")
+        if cal_cpt0:
+            sizing_note = f" · Sizing: {token_sizing0} ({float(cal_cpt0):.2f} ch/tok)"
+        else:
+            sizing_note = f" · Sizing: {token_sizing0}"
+    else:
+        sizing_note = ""
+    if cfg0.get("no_thinking"):
+        thinking_note = " · Thinking: OFF"
+    elif cfg0.get("reasoning_effort"):
+        thinking_note = f" · Effort: {cfg0['reasoning_effort']}"
+    else:
+        thinking_note = ""
     ep_host0 = format_endpoint_host((artifacts[0].get("meta") or {}).get("base_url"))
     ep_note = f"Endpoint: {ep_host0} · " if ep_host0 else ""
     meta_subtitle = (
@@ -2072,7 +3060,7 @@ def render_html_report(artifacts: list[dict[str, Any]]) -> str:
         f"Scenario: {cfg0['scenario_name']} ({cfg0['mode']}) · "
         f"Seed: {cfg0['seed']} · Fingerprint: {cfg0['workload_fingerprint']} · "
         f"Window: {p0['measure_seconds']}s{partial_note}{transport_note}{trace_note}{corpus_note} · "
-        f"SLO: {slo_display}"
+        f"SLO: {slo_display}{sizing_note}{thinking_note}"
     )
 
     # Diagnostics & internals wrappers with anchor IDs
@@ -2081,7 +3069,12 @@ def render_html_report(artifacts: list[dict[str, Any]]) -> str:
         if flare_sections
         else ""
     )
-    diag_inner = "".join(extra_sections) + "".join(sanity_sections) + "".join(checkpoint_sections)
+    diag_inner = (
+        "".join(extra_sections)
+        + "".join(sanity_sections)
+        + "".join(abort_sections)
+        + "".join(checkpoint_sections)
+    )
     if diag_inner:
         diagnostics_block = f'<div id="diagnostics">{diag_inner}</div>'
         has_diagnostics = True
@@ -2095,6 +3088,8 @@ def render_html_report(artifacts: list[dict[str, Any]]) -> str:
 
     # Dynamic section jump pills (only for sections present in this report)
     jump_items: list[tuple[str, str]] = [("#overview", "Overview")]
+    if matrix_html:
+        jump_items.append(("#matrix", "Matrix"))
     if pareto_section:
         jump_items.append(("#pareto", "Pareto"))
     jump_items.append(("#timeline", "Timeline"))
@@ -2112,13 +3107,7 @@ def render_html_report(artifacts: list[dict[str, Any]]) -> str:
 
     # Embedded Markdown payload for Copy Markdown button (escaped against </script> & raw HTML tags)
     md_summary = _build_markdown_summary(artifacts, title, meta_subtitle, table_metrics)
-    md_json = (
-        json.dumps(md_summary)
-        .replace("</", "<\\/")
-        .replace("<", "\\u003c")
-        .replace(">", "\\u003e")
-        .replace("&", "\\u0026")
-    )
+    md_json = _safe_json_for_script(md_summary)
 
     return f"""<!DOCTYPE html>
 <html lang="en">
@@ -2127,137 +3116,7 @@ def render_html_report(artifacts: list[dict[str, Any]]) -> str:
 <meta name="viewport" content="width=device-width,initial-scale=1"/>
 <title>{_esc(title)}</title>
 <style>
-  :root {{
-    --bg: #0b1120; --card: #111827; --border: #1f2937;
-    --text: #e2e8f0; --muted: #94a3b8;
-  }}
-  html {{ scroll-behavior: smooth; }}
-  * {{ box-sizing: border-box; }}
-  body {{
-    margin: 0; padding: 24px; color: var(--text);
-    background-color: var(--bg);
-    background-image:
-      radial-gradient(ellipse 900px 420px at 15% -10%, rgba(56, 189, 248, 0.11), transparent 70%),
-      radial-gradient(ellipse 760px 380px at 88% 0%, rgba(167, 139, 250, 0.09), transparent 70%);
-    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-    line-height: 1.45;
-  }}
-  .wrap {{ max-width: 1220px; margin: 0 auto; }}
-  header {{ margin-bottom: 18px; }}
-  h1 {{ margin: 0 0 6px; font-size: 22px; font-weight: 700; letter-spacing: -0.01em; }}
-  h2 {{ margin: 0 0 12px; font-size: 15px; font-weight: 600; color: #f8fafc; }}
-  .sub {{ color: var(--muted); font-size: 13px; margin-bottom: 10px; }}
-  .action-bar {{
-    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
-    gap: 10px; padding: 8px 12px; margin-bottom: 12px;
-    background: rgba(17, 24, 39, 0.85); border: 1px solid #243247; border-radius: 10px;
-  }}
-  .jump-pills {{ display: flex; flex-wrap: wrap; gap: 6px; }}
-  .jump-pill {{
-    display: inline-flex; align-items: center; padding: 4px 10px; border-radius: 999px;
-    font-size: 12px; font-weight: 500; color: #cbd5e1; text-decoration: none;
-    background: #162033; border: 1px solid #26354d;
-    transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease;
-  }}
-  .jump-pill:hover {{ background: #1e2d47; border-color: #38bdf8; color: #f8fafc; }}
-  .action-btns {{ display: flex; flex-wrap: wrap; gap: 8px; }}
-  .action-btn {{
-    appearance: none; cursor: pointer; font: inherit; font-size: 12px; font-weight: 600;
-    color: #e2e8f0; background: #172338; border: 1px solid #2d405e; border-radius: 7px;
-    padding: 5px 11px; transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease;
-  }}
-  .action-btn:hover {{ background: #20314f; border-color: #38bdf8; color: #ffffff; }}
-  .action-btn-ok {{ background: rgba(34, 197, 94, 0.22); border-color: #22c55e; color: #86efac; }}
-  .legend {{ display: flex; flex-wrap: wrap; gap: 10px; }}
-  .legend-pill {{
-    display: inline-flex; align-items: center; gap: 7px; padding: 5px 10px;
-    background: #162033; border: 1px solid #26354d; border-radius: 999px; font-size: 12px;
-  }}
-  .meta-notes {{ margin-top: 8px; font-size: 12px; color: var(--muted); display: flex; flex-direction: column; gap: 4px; }}
-  .meta-note strong {{ color: #cbd5e1; }}
-  .swatch, .dot {{ display: inline-block; width: 10px; height: 10px; border-radius: 50%; }}
-  .swatch-ring {{ background: transparent; border: 2px solid #facc15; }}
-  .pareto-legend {{ margin-bottom: 10px; }}
-  .dot {{ width: 8px; height: 8px; margin-right: 6px; }}
-  .muted {{ color: var(--muted); }}
-  .card {{
-    background: rgba(17, 24, 39, 0.94); border: 1px solid #223045; border-radius: 10px;
-    padding: 16px 18px; margin-bottom: 16px;
-    box-shadow: 0 4px 18px rgba(2, 6, 23, 0.28);
-    transition: border-color 0.18s ease;
-  }}
-  .card:hover {{ border-color: #2e415e; }}
-  .knee-card {{
-    border-color: rgba(250, 204, 21, 0.45);
-    background: linear-gradient(135deg, rgba(250, 204, 21, 0.06), rgba(56, 189, 248, 0.05) 60%, var(--card));
-  }}
-  .kpi-grid {{
-    display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 12px; margin-bottom: 16px;
-  }}
-  .kpi-grid-sm {{ grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); }}
-  .kpi {{
-    background: #141e31; border: 1px solid #223047; border-radius: 8px; padding: 12px 14px;
-    font-variant-numeric: tabular-nums; transition: border-color 0.15s ease, transform 0.15s ease;
-  }}
-  .kpi:hover {{ border-color: #334a6d; transform: translateY(-1px); }}
-  .kpi-label {{ font-size: 12px; color: var(--muted); margin-bottom: 6px; display: flex; justify-content: space-between; align-items: center; }}
-  .kpi-val {{ font-size: 22px; font-weight: 700; color: #f8fafc; font-variant-numeric: tabular-nums; }}
-  .kpi-pair {{ display: flex; flex-direction: column; gap: 3px; font-size: 16px; font-variant-numeric: tabular-nums; }}
-  .delta-badge {{ font-size: 11px; font-weight: 700; padding: 2px 6px; border-radius: 5px; font-variant-numeric: tabular-nums; }}
-  .badge-good {{ background: rgba(34, 197, 94, 0.18); color: #86efac; }}
-  .badge-bad {{ background: rgba(239, 68, 68, 0.2); color: #fca5a5; }}
-  .badge-neutral {{ background: rgba(148, 163, 184, 0.18); color: #cbd5e1; }}
-  .rep-badge {{
-    display: inline-block; font-size: 10px; font-weight: 700; padding: 1px 6px;
-    border-radius: 4px; background: rgba(56, 189, 248, 0.16); color: #7dd3fc; margin-left: 6px;
-  }}
-  .agg-row td {{ background: rgba(56, 189, 248, 0.06); border-bottom: 1px solid #2b3b54; }}
-  .rep-row td:first-child {{ color: #f8fafc; font-weight: 600; }}
-  .chart-svg {{ width: 100%; height: auto; display: block; }}
-  .hover-band {{ cursor: crosshair; transition: fill-opacity 0.08s ease; }}
-  .chart-pt {{ cursor: pointer; }}
-  .chart-pair {{ display: grid; grid-template-columns: 1fr; gap: 16px; }}
-  .chart-pair > .card {{ margin-bottom: 0; }}
-  @media (min-width: 1080px) {{
-    .chart-pair {{ grid-template-columns: repeat(2, minmax(0, 1fr)); margin-bottom: 16px; }}
-  }}
-  @media (max-width: 1079px) {{
-    .chart-pair {{ margin-bottom: 16px; }}
-  }}
-  .tb-tip {{
-    position: fixed; z-index: 9999; pointer-events: none; max-width: 360px;
-    padding: 8px 11px; border-radius: 8px; font-size: 12px; line-height: 1.45;
-    background: rgba(11, 17, 32, 0.96); color: #e2e8f0;
-    border: 1px solid #334155; box-shadow: 0 10px 28px rgba(0, 0, 0, 0.55);
-    font-variant-numeric: tabular-nums;
-  }}
-  .tb-tip-hd {{ font-weight: 700; color: #f8fafc; margin-bottom: 3px; border-bottom: 1px solid #1e293b; padding-bottom: 2px; }}
-  .audit-row {{
-    padding: 8px 10px; border-radius: 6px; margin-bottom: 6px; font-size: 13px; border-left: 3px solid transparent;
-  }}
-  .audit-pass, .audit-info {{ background: rgba(34,197,94,0.10); border-color: #22c55e; }}
-  .audit-warn, .audit-medium {{ background: rgba(245,158,11,0.12); border-color: #f59e0b; }}
-  .audit-fail, .audit-high {{ background: rgba(239,68,68,0.14); border-color: #ef4444; }}
-  .audit-tag {{
-    display: inline-block; font-size: 10px; font-weight: 700; padding: 1px 6px;
-    border-radius: 4px; background: rgba(255,255,255,0.08); margin-right: 8px;
-  }}
-  table {{ width: 100%; border-collapse: collapse; font-size: 13px; font-variant-numeric: tabular-nums; }}
-  th, td {{ padding: 8px 10px; text-align: right; border-bottom: 1px solid #1e293b; }}
-  th:first-child, td:first-child {{ text-align: left; color: #cbd5e1; }}
-  th {{ color: #94a3b8; font-weight: 600; font-size: 12px; }}
-  tbody tr:hover td {{ background: rgba(56, 189, 248, 0.04); }}
-  code {{ font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; color: #cbd5e1; }}
-  footer {{ text-align: center; color: #64748b; font-size: 11px; margin-top: 20px; }}
-  @media print {{
-    body {{
-      background: #0b1120 !important; color: #e2e8f0 !important; padding: 10px;
-      -webkit-print-color-adjust: exact; print-color-adjust: exact;
-    }}
-    .action-bar, .tb-tip {{ display: none !important; }}
-    .card {{ break-inside: avoid; page-break-inside: avoid; box-shadow: none; }}
-    .chart-pair {{ grid-template-columns: 1fr; }}
-  }}
+{_REPORT_CSS}
 </style>
 </head>
 <body>
@@ -2279,6 +3138,8 @@ def render_html_report(artifacts: list[dict[str, Any]]) -> str:
   {audit_html}
 
   {knee_html}
+
+  {matrix_html}
 
   <div id="overview" class="kpi-grid">{kpis_html}</div>
 
@@ -2333,3 +3194,915 @@ def render_html_report(artifacts: list[dict[str, Any]]) -> str:
 def write_html_report(artifacts: list[dict[str, Any]], output_path: Path) -> None:
     output_path.parent.mkdir(parents=True, exist_ok=True)
     output_path.write_text(render_html_report(artifacts), encoding="utf-8")
+
+
+def _opt_float(val: Any) -> float | None:
+    if val is None:
+        return None
+    try:
+        return float(val)
+    except (TypeError, ValueError):
+        return None
+
+
+def _parse_utc_timestamp(raw: Any) -> datetime | None:
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    if text.endswith("Z") or text.endswith("z"):
+        text = text[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def _trend_ttfa_p50(primary: dict[str, Any]) -> float | None:
+    r = primary.get("reasoning")
+    if not isinstance(r, dict):
+        return None
+    if "reasoning_request_count" in r and int(r.get("reasoning_request_count") or 0) <= 0:
+        return None
+    ttfa = r.get("ttfa_ms")
+    if isinstance(ttfa, dict):
+        return _opt_float(ttfa.get("p50"))
+    return None
+
+
+def _extract_trend_points(artifacts: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Sort artifacts chronologically by created_utc and extract per-run trend points."""
+
+    def _sort_key(art: dict[str, Any]) -> tuple[int, float, str]:
+        raw = str(art.get("created_utc") or "").strip()
+        dt = _parse_utc_timestamp(raw)
+        if dt is not None:
+            return (0, dt.timestamp(), "")
+        if raw:
+            return (1, 0.0, raw)
+        return (2, 0.0, "")
+
+    ordered = sorted(artifacts, key=_sort_key)
+    points: list[dict[str, Any]] = []
+    for idx, art in enumerate(ordered, start=1):
+        meta = art.get("meta") or {}
+        cfg = art.get("config") or {}
+        primary = art.get("primary") or {}
+        tp = primary.get("throughput") or {}
+        lat = primary.get("latency") or {}
+        ttft = lat.get("ttft_ms") or {}
+        stalls = lat.get("stalls") or {}
+        comp = primary.get("comparability") or {}
+
+        raw_utc = str(art.get("created_utc") or "").strip()
+        dt = _parse_utc_timestamp(raw_utc)
+        if dt is not None:
+            x_time = dt.strftime("%m-%d %H:%M")
+            time_utc = dt.strftime("%Y-%m-%d %H:%M")
+        elif raw_utc:
+            x_time = f"#{idx}"
+            time_utc = raw_utc[:16].replace("T", " ")
+        else:
+            x_time = f"#{idx}"
+            time_utc = "-"
+
+        label = str(meta.get("label") or f"Run {idx}")
+        x_tag = label if len(label) <= 14 else (label[:12] + "..")
+        endpoint = format_endpoint_host(meta.get("base_url")) or str(meta.get("base_url") or "-")
+        scenario = str(cfg.get("scenario_name") or "-")
+        model = str(meta.get("model") or "-")
+        fp = str(cfg.get("workload_fingerprint") or "-")
+
+        points.append({
+            "run_idx": idx,
+            "created_utc": raw_utc,
+            "time_utc": time_utc,
+            "x_time": x_time,
+            "x_tag": x_tag,
+            "label": label,
+            "endpoint": endpoint,
+            "scenario": scenario,
+            "model": model,
+            "fp": fp,
+            "output_tok_s": _opt_float(tp.get("in_window_output_tok_s")),
+            "prefill_tok_s": _opt_float(tp.get("in_window_prefill_tok_s")),
+            "user_p50": _opt_float((tp.get("user_decode_tok_s") or {}).get("p50")),
+            "ttft_p50": _opt_float(ttft.get("p50")),
+            "ttft_p99": _opt_float(ttft.get("p99")),
+            "ttfa_p50": _trend_ttfa_p50(primary),
+            "stalled_pct": _opt_float(stalls.get("pct_decode_time_stalled_gt_250ms")),
+            "slo_pct": _opt_float(tp.get("slo_goodput_pct")),
+            "error_rate_pct": _opt_float(comp.get("error_rate_pct")),
+            "sanity_clean_pct": _sanity_clean_pct(primary),
+        })
+    return points
+
+
+def _trend_x_coords(n: int, pad_l: float, pw: float) -> list[float]:
+    if n <= 0:
+        return []
+    if n == 1:
+        return [pad_l + pw * 0.5]
+    inset = min(24.0, pw * 0.06)
+    span = max(1.0, pw - 2.0 * inset)
+    return [pad_l + inset + (i / (n - 1)) * span for i in range(n)]
+
+
+def _trend_x_tick_indices(n: int, max_ticks: int = 8) -> list[int]:
+    if n <= max_ticks:
+        return list(range(n))
+    step = max(1, (n - 1 + max_ticks - 2) // (max_ticks - 1))
+    idxs = list(range(0, n, step))
+    if idxs[-1] != n - 1:
+        if len(idxs) >= 2 and (n - 1 - idxs[-1]) < max(1, step // 2):
+            idxs[-1] = n - 1
+        else:
+            idxs.append(n - 1)
+    return idxs
+
+
+def _svg_polyline_segments(
+    xs: list[float],
+    vals: list[float | None],
+    sy_fn: Any,
+) -> list[list[tuple[float, float]]]:
+    segs: list[list[tuple[float, float]]] = []
+    cur: list[tuple[float, float]] = []
+    for x, v in zip(xs, vals):
+        if v is None:
+            if cur:
+                segs.append(cur)
+                cur = []
+        else:
+            cur.append((x, sy_fn(v)))
+    if cur:
+        segs.append(cur)
+    return segs
+
+
+def _append_trend_grid_and_x(
+    parts: list[str],
+    points: list[dict[str, Any]],
+    xs: list[float],
+    *,
+    w: int,
+    h: int,
+    pad_l: int,
+    pad_r: int,
+    pad_t: int,
+    ph: int,
+    max_left: float,
+    left_fmt: Any,
+    max_right: float | None = None,
+    right_fmt: Any = None,
+    right_color: str = "#94a3b8",
+) -> None:
+    """Append horizontal gridlines, Y-axis labels, and 2-line X-axis run labels."""
+    for i in range(5):
+        frac = i / 4.0
+        yy = pad_t + ph * (1.0 - frac)
+        parts.append(
+            f'<line x1="{pad_l}" y1="{yy:.1f}" x2="{w - pad_r}" y2="{yy:.1f}" stroke="#263144" stroke-width="1"/>'
+        )
+        parts.append(
+            f'<text x="{pad_l - 8}" y="{yy + 4:.1f}" text-anchor="end" fill="#94a3b8" font-size="11">'
+            f'{_esc(left_fmt(max_left * frac))}</text>'
+        )
+        if max_right is not None and right_fmt is not None:
+            parts.append(
+                f'<text x="{w - pad_r + 8}" y="{yy + 4:.1f}" text-anchor="start" fill="{right_color}" font-size="10">'
+                f'{_esc(right_fmt(max_right * frac))}</text>'
+            )
+
+    tick_idxs = _trend_x_tick_indices(len(points))
+    for i in tick_idxs:
+        xx = xs[i]
+        pt = points[i]
+        parts.append(
+            f'<line x1="{xx:.1f}" y1="{pad_t}" x2="{xx:.1f}" y2="{pad_t + ph}" stroke="#1e293b" stroke-width="1"/>'
+        )
+        parts.append(
+            f'<text x="{xx:.1f}" y="{pad_t + ph + 16}" text-anchor="middle" fill="#cbd5e1" font-size="10.5" font-weight="600">'
+            f'{_esc(pt["x_time"])}</text>'
+        )
+        parts.append(
+            f'<text x="{xx:.1f}" y="{pad_t + ph + 30}" text-anchor="middle" fill="#64748b" font-size="9.5">'
+            f'{_esc(pt["x_tag"])}</text>'
+        )
+
+
+def _svg_trend_throughput_chart(points: list[dict[str, Any]]) -> str:
+    """Chart 1: Output Throughput (left, solid sky-blue + area) & Prefill Throughput (right, dashed violet)."""
+    w, h = 920, 275
+    pad_l, pad_r, pad_t, pad_b = 64, 66, 30, 48
+    pw, ph = w - pad_l - pad_r, h - pad_t - pad_b
+
+    out_vals = [pt["output_tok_s"] for pt in points]
+    pf_vals = [pt["prefill_tok_s"] for pt in points]
+    max_out = max([v for v in out_vals if v is not None] or [10.0])
+    max_out = max(10.0, max_out * 1.15)
+    max_pf = max([v for v in pf_vals if v is not None] or [10.0])
+    max_pf = max(10.0, max_pf * 1.15)
+
+    xs = _trend_x_coords(len(points), float(pad_l), float(pw))
+
+    def sy_out(v: float) -> float:
+        return pad_t + ph - (max(0.0, v) / max_out) * ph
+
+    def sy_pf(v: float) -> float:
+        return pad_t + ph - (max(0.0, v) / max_pf) * ph
+
+    parts = [
+        f'<svg viewBox="0 0 {w} {h}" class="chart-svg" role="img" aria-label="Output and Prefill Throughput Trend">'
+    ]
+    _append_trend_grid_and_x(
+        parts,
+        points,
+        xs,
+        w=w,
+        h=h,
+        pad_l=pad_l,
+        pad_r=pad_r,
+        pad_t=pad_t,
+        ph=ph,
+        max_left=max_out,
+        left_fmt=lambda v: f"{v:,.0f}",
+        max_right=max_pf,
+        right_fmt=lambda v: f"{v:,.0f}",
+        right_color="#a78bfa",
+    )
+
+    # Hover bands behind series
+    spans = _hover_band_spans(xs, float(pad_l), float(w - pad_r))
+    tips: list[str] = []
+    for i, (pt, (bx, bw)) in enumerate(zip(points, spans)):
+        prev_out = points[i - 1]["output_tok_s"] if i > 0 else None
+        d_prev = _delta_text(prev_out, pt["output_tok_s"]) if i > 0 else ""
+        out_line = f"Output: {_fmt(pt['output_tok_s'], 1, ' tok/s')}" + (f" ({d_prev} vs prev)" if d_prev and d_prev != "-" else "")
+        tip = _tip_attr([
+            f"Run #{pt['run_idx']} — {pt['label']}",
+            f"Time: {pt['time_utc']} UTC" if pt["time_utc"] != "-" else "",
+            out_line,
+            f"Prefill: {_fmt(pt['prefill_tok_s'], 0, ' tok/s')}",
+            f"{pt['endpoint']} · {pt['scenario']}",
+        ])
+        tips.append(tip)
+        parts.append(
+            f'<rect class="hover-band" x="{bx:.1f}" y="{pad_t}" width="{bw:.1f}" height="{ph}" '
+            f'fill="#38bdf8" fill-opacity="0" data-tip="{tip}"/>'
+        )
+
+    # Output area + solid sky-blue line
+    for seg in _svg_polyline_segments(xs, out_vals, sy_out):
+        if len(seg) >= 2:
+            poly = " ".join(f"{x:.1f},{y:.1f}" for x, y in seg)
+            area = f"{seg[0][0]:.1f},{pad_t + ph:.1f} {poly} {seg[-1][0]:.1f},{pad_t + ph:.1f}"
+            parts.append(f'<polygon points="{area}" fill="#38bdf8" fill-opacity="0.12" pointer-events="none"/>')
+            parts.append(
+                f'<polyline fill="none" stroke="#38bdf8" stroke-width="2.4" stroke-linejoin="round" '
+                f'stroke-linecap="round" points="{poly}" pointer-events="none"/>'
+            )
+
+    # Prefill dashed violet line
+    for seg in _svg_polyline_segments(xs, pf_vals, sy_pf):
+        if len(seg) >= 2:
+            poly = " ".join(f"{x:.1f},{y:.1f}" for x, y in seg)
+            parts.append(
+                f'<polyline fill="none" stroke="#a78bfa" stroke-width="2.0" stroke-dasharray="5 3" '
+                f'stroke-linejoin="round" points="{poly}" pointer-events="none"/>'
+            )
+
+    # Data circles
+    r_main = "5.5" if len(points) == 1 else "4.4"
+    r_sec = "4.8" if len(points) == 1 else "3.8"
+    for x, pt, tip in zip(xs, points, tips):
+        if pt["prefill_tok_s"] is not None:
+            yp = sy_pf(pt["prefill_tok_s"])
+            parts.append(
+                f'<circle class="chart-pt" cx="{x:.1f}" cy="{yp:.1f}" r="{r_sec}" '
+                f'fill="#a78bfa" stroke="#0b1120" stroke-width="1.3" data-tip="{tip}"/>'
+            )
+        if pt["output_tok_s"] is not None:
+            yo = sy_out(pt["output_tok_s"])
+            parts.append(
+                f'<circle class="chart-pt" cx="{x:.1f}" cy="{yo:.1f}" r="{r_main}" '
+                f'fill="#38bdf8" stroke="#0b1120" stroke-width="1.5" data-tip="{tip}"/>'
+            )
+            if len(points) == 1:
+                parts.append(
+                    f'<text x="{x:.1f}" y="{max(pad_t + 12, yo - 10):.1f}" text-anchor="middle" '
+                    f'fill="#e2e8f0" font-size="11" font-weight="600">{_fmt(pt["output_tok_s"], 1, " tok/s")}</text>'
+                )
+
+    parts.append(
+        f'<text x="{pad_l}" y="16" fill="#cbd5e1" font-size="11" font-weight="600">'
+        f'Output Throughput (tok/s, sky-blue solid, left) &amp; Prefill Throughput (tok/s, violet dashed, right)</text>'
+    )
+    parts.append("</svg>")
+    return "\n".join(parts)
+
+
+def _svg_trend_interactivity_slo_chart(points: list[dict[str, Any]]) -> str:
+    """Chart 2: Per-User Speed p50 (left, emerald solid) & SLO Goodput % (right, amber dashed 0-100%)."""
+    w, h = 920, 275
+    pad_l, pad_r, pad_t, pad_b = 64, 58, 30, 48
+    pw, ph = w - pad_l - pad_r, h - pad_t - pad_b
+
+    usr_vals = [pt["user_p50"] for pt in points]
+    slo_vals = [pt["slo_pct"] for pt in points]
+    max_usr = max([v for v in usr_vals if v is not None] or [10.0])
+    max_usr = max(10.0, max_usr * 1.15)
+
+    xs = _trend_x_coords(len(points), float(pad_l), float(pw))
+
+    def sy_usr(v: float) -> float:
+        return pad_t + ph - (max(0.0, v) / max_usr) * ph
+
+    def sy_slo(v: float) -> float:
+        return pad_t + ph - (min(100.0, max(0.0, v)) / 100.0) * ph
+
+    parts = [
+        f'<svg viewBox="0 0 {w} {h}" class="chart-svg" role="img" aria-label="Per-User Speed and SLO Goodput Trend">'
+    ]
+    _append_trend_grid_and_x(
+        parts,
+        points,
+        xs,
+        w=w,
+        h=h,
+        pad_l=pad_l,
+        pad_r=pad_r,
+        pad_t=pad_t,
+        ph=ph,
+        max_left=max_usr,
+        left_fmt=lambda v: f"{v:,.1f}" if max_usr < 20.0 else f"{v:,.0f}",
+        max_right=100.0,
+        right_fmt=lambda v: f"{v:.0f}%",
+        right_color="#facc15",
+    )
+
+    spans = _hover_band_spans(xs, float(pad_l), float(w - pad_r))
+    tips: list[str] = []
+    for pt, (bx, bw) in zip(points, spans):
+        tip = _tip_attr([
+            f"Run #{pt['run_idx']} — {pt['label']}",
+            f"Time: {pt['time_utc']} UTC" if pt["time_utc"] != "-" else "",
+            f"Per-User Speed p50: {_fmt(pt['user_p50'], 1, ' tok/s')}",
+            f"SLO Goodput: {_fmt(pt['slo_pct'], 1, '%')}",
+        ])
+        tips.append(tip)
+        parts.append(
+            f'<rect class="hover-band" x="{bx:.1f}" y="{pad_t}" width="{bw:.1f}" height="{ph}" '
+            f'fill="#34d399" fill-opacity="0" data-tip="{tip}"/>'
+        )
+
+    for seg in _svg_polyline_segments(xs, usr_vals, sy_usr):
+        if len(seg) >= 2:
+            poly = " ".join(f"{x:.1f},{y:.1f}" for x, y in seg)
+            area = f"{seg[0][0]:.1f},{pad_t + ph:.1f} {poly} {seg[-1][0]:.1f},{pad_t + ph:.1f}"
+            parts.append(f'<polygon points="{area}" fill="#34d399" fill-opacity="0.10" pointer-events="none"/>')
+            parts.append(
+                f'<polyline fill="none" stroke="#34d399" stroke-width="2.4" stroke-linejoin="round" '
+                f'stroke-linecap="round" points="{poly}" pointer-events="none"/>'
+            )
+
+    for seg in _svg_polyline_segments(xs, slo_vals, sy_slo):
+        if len(seg) >= 2:
+            poly = " ".join(f"{x:.1f},{y:.1f}" for x, y in seg)
+            parts.append(
+                f'<polyline fill="none" stroke="#facc15" stroke-width="2.0" stroke-dasharray="5 3" '
+                f'stroke-linejoin="round" points="{poly}" pointer-events="none"/>'
+            )
+
+    r_main = "5.5" if len(points) == 1 else "4.4"
+    r_sec = "4.8" if len(points) == 1 else "3.8"
+    for x, pt, tip in zip(xs, points, tips):
+        if pt["slo_pct"] is not None:
+            ys = sy_slo(pt["slo_pct"])
+            parts.append(
+                f'<circle class="chart-pt" cx="{x:.1f}" cy="{ys:.1f}" r="{r_sec}" '
+                f'fill="#facc15" stroke="#0b1120" stroke-width="1.3" data-tip="{tip}"/>'
+            )
+        if pt["user_p50"] is not None:
+            yu = sy_usr(pt["user_p50"])
+            parts.append(
+                f'<circle class="chart-pt" cx="{x:.1f}" cy="{yu:.1f}" r="{r_main}" '
+                f'fill="#34d399" stroke="#0b1120" stroke-width="1.5" data-tip="{tip}"/>'
+            )
+            if len(points) == 1:
+                parts.append(
+                    f'<text x="{x:.1f}" y="{max(pad_t + 12, yu - 10):.1f}" text-anchor="middle" '
+                    f'fill="#e2e8f0" font-size="11" font-weight="600">{_fmt(pt["user_p50"], 1, " tok/s")}</text>'
+                )
+
+    parts.append(
+        f'<text x="{pad_l}" y="16" fill="#cbd5e1" font-size="11" font-weight="600">'
+        f'Per-User Speed p50 (tok/s, emerald solid, left) &amp; SLO Goodput (%, amber dashed, right)</text>'
+    )
+    parts.append("</svg>")
+    return "\n".join(parts)
+
+
+def _svg_trend_latency_chart(points: list[dict[str, Any]]) -> str:
+    """Chart 3: TTFT p50 (cyan solid), TTFT p99 (orange solid), and optional TTFA p50 (magenta dashed)."""
+    w, h = 920, 275
+    pad_l, pad_r, pad_t, pad_b = 68, 28, 30, 48
+    pw, ph = w - pad_l - pad_r, h - pad_t - pad_b
+
+    p50_vals = [pt["ttft_p50"] for pt in points]
+    p99_vals = [pt["ttft_p99"] for pt in points]
+    ttfa_vals = [pt["ttfa_p50"] for pt in points]
+    has_ttfa = any(v is not None for v in ttfa_vals)
+
+    all_ms = [v for v in p50_vals + p99_vals + (ttfa_vals if has_ttfa else []) if v is not None]
+    max_ms = max(10.0, (max(all_ms) if all_ms else 10.0) * 1.15)
+
+    xs = _trend_x_coords(len(points), float(pad_l), float(pw))
+
+    def sy_ms(v: float) -> float:
+        return pad_t + ph - (max(0.0, v) / max_ms) * ph
+
+    parts = [
+        f'<svg viewBox="0 0 {w} {h}" class="chart-svg" role="img" aria-label="TTFT and TTFA Latency Trend">'
+    ]
+    _append_trend_grid_and_x(
+        parts,
+        points,
+        xs,
+        w=w,
+        h=h,
+        pad_l=pad_l,
+        pad_r=pad_r,
+        pad_t=pad_t,
+        ph=ph,
+        max_left=max_ms,
+        left_fmt=lambda v: f"{v:,.0f}ms",
+    )
+
+    spans = _hover_band_spans(xs, float(pad_l), float(w - pad_r))
+    tips: list[str] = []
+    for pt, (bx, bw) in zip(points, spans):
+        tip_lines = [
+            f"Run #{pt['run_idx']} — {pt['label']}",
+            f"Time: {pt['time_utc']} UTC" if pt["time_utc"] != "-" else "",
+            f"TTFT p50: {_fmt(pt['ttft_p50'], 1, ' ms')}",
+            f"TTFT p99: {_fmt(pt['ttft_p99'], 1, ' ms')}",
+        ]
+        if has_ttfa:
+            tip_lines.append(f"TTFA p50: {_fmt(pt['ttfa_p50'], 1, ' ms')}")
+        tip = _tip_attr(tip_lines)
+        tips.append(tip)
+        parts.append(
+            f'<rect class="hover-band" x="{bx:.1f}" y="{pad_t}" width="{bw:.1f}" height="{ph}" '
+            f'fill="#f97316" fill-opacity="0" data-tip="{tip}"/>'
+        )
+
+    for seg in _svg_polyline_segments(xs, p99_vals, sy_ms):
+        if len(seg) >= 2:
+            poly = " ".join(f"{x:.1f},{y:.1f}" for x, y in seg)
+            parts.append(
+                f'<polyline fill="none" stroke="#f97316" stroke-width="2.4" stroke-linejoin="round" '
+                f'stroke-linecap="round" points="{poly}" pointer-events="none"/>'
+            )
+
+    for seg in _svg_polyline_segments(xs, p50_vals, sy_ms):
+        if len(seg) >= 2:
+            poly = " ".join(f"{x:.1f},{y:.1f}" for x, y in seg)
+            parts.append(
+                f'<polyline fill="none" stroke="#38bdf8" stroke-width="2.2" stroke-linejoin="round" '
+                f'stroke-linecap="round" points="{poly}" pointer-events="none"/>'
+            )
+
+    if has_ttfa:
+        for seg in _svg_polyline_segments(xs, ttfa_vals, sy_ms):
+            if len(seg) >= 2:
+                poly = " ".join(f"{x:.1f},{y:.1f}" for x, y in seg)
+                parts.append(
+                    f'<polyline fill="none" stroke="#e879f9" stroke-width="2.0" stroke-dasharray="5 3" '
+                    f'stroke-linejoin="round" points="{poly}" pointer-events="none"/>'
+                )
+
+    r_dot = "5.2" if len(points) == 1 else "4.2"
+    for x, pt, tip in zip(xs, points, tips):
+        if pt["ttft_p99"] is not None:
+            y99 = sy_ms(pt["ttft_p99"])
+            parts.append(
+                f'<circle class="chart-pt" cx="{x:.1f}" cy="{y99:.1f}" r="{r_dot}" '
+                f'fill="#f97316" stroke="#0b1120" stroke-width="1.4" data-tip="{tip}"/>'
+            )
+        if pt["ttft_p50"] is not None:
+            y50 = sy_ms(pt["ttft_p50"])
+            parts.append(
+                f'<circle class="chart-pt" cx="{x:.1f}" cy="{y50:.1f}" r="{r_dot}" '
+                f'fill="#38bdf8" stroke="#0b1120" stroke-width="1.4" data-tip="{tip}"/>'
+            )
+        if has_ttfa and pt["ttfa_p50"] is not None:
+            ya = sy_ms(pt["ttfa_p50"])
+            parts.append(
+                f'<circle class="chart-pt" cx="{x:.1f}" cy="{ya:.1f}" r="{r_dot}" '
+                f'fill="#e879f9" stroke="#0b1120" stroke-width="1.4" data-tip="{tip}"/>'
+            )
+
+    title_txt = (
+        "TTFT p50 (cyan solid) · TTFT p99 (orange solid) · TTFA p50 (magenta dashed) [ms]"
+        if has_ttfa
+        else "TTFT p50 (cyan solid) · TTFT p99 (orange solid) [ms]"
+    )
+    parts.append(
+        f'<text x="{pad_l}" y="16" fill="#cbd5e1" font-size="11" font-weight="600">{_esc(title_txt)}</text>'
+    )
+    parts.append("</svg>")
+    return "\n".join(parts)
+
+
+def _svg_trend_reliability_chart(points: list[dict[str, Any]]) -> str:
+    """Chart 4: Decode Time Stalled >250ms (%) (coral bars/line) & Error Rate (%) (red line)."""
+    w, h = 920, 265
+    pad_l, pad_r, pad_t, pad_b = 64, 28, 30, 48
+    pw, ph = w - pad_l - pad_r, h - pad_t - pad_b
+
+    st_vals = [pt["stalled_pct"] for pt in points]
+    err_vals = [pt["error_rate_pct"] for pt in points]
+    all_pct = [v for v in st_vals + err_vals if v is not None]
+    max_pct = min(100.0, max(5.0, (max(all_pct) if all_pct else 0.0) * 1.2))
+
+    xs = _trend_x_coords(len(points), float(pad_l), float(pw))
+
+    def sy_pct(v: float) -> float:
+        return pad_t + ph - (min(max_pct, max(0.0, v)) / max_pct) * ph
+
+    parts = [
+        f'<svg viewBox="0 0 {w} {h}" class="chart-svg" role="img" aria-label="Decode Stalls and Error Rate Trend">'
+    ]
+    _append_trend_grid_and_x(
+        parts,
+        points,
+        xs,
+        w=w,
+        h=h,
+        pad_l=pad_l,
+        pad_r=pad_r,
+        pad_t=pad_t,
+        ph=ph,
+        max_left=max_pct,
+        left_fmt=lambda v: f"{v:.1f}%" if max_pct < 10.0 else f"{v:.0f}%",
+    )
+
+    spans = _hover_band_spans(xs, float(pad_l), float(w - pad_r))
+    tips: list[str] = []
+    for pt, (bx, bw) in zip(points, spans):
+        tip_lines = [
+            f"Run #{pt['run_idx']} — {pt['label']}",
+            f"Time: {pt['time_utc']} UTC" if pt["time_utc"] != "-" else "",
+            f"Decode Stalled >250ms: {_fmt(pt['stalled_pct'], 1, '%')}",
+            f"Error Rate: {_fmt(pt['error_rate_pct'], 2, '%')}",
+        ]
+        if pt["sanity_clean_pct"] is not None:
+            tip_lines.append(f"Sanity Clean: {_fmt(pt['sanity_clean_pct'], 1, '%')}")
+        tip = _tip_attr(tip_lines)
+        tips.append(tip)
+        parts.append(
+            f'<rect class="hover-band" x="{bx:.1f}" y="{pad_t}" width="{bw:.1f}" height="{ph}" '
+            f'fill="#fb7185" fill-opacity="0" data-tip="{tip}"/>'
+        )
+
+    # Coral bars for Decode Time Stalled >250ms (%)
+    bar_w = min(28.0, max(6.0, (pw / max(1, len(points))) * 0.34))
+    for x, pt, tip in zip(xs, points, tips):
+        st = pt["stalled_pct"]
+        if st is not None and st > 0.0:
+            yy = sy_pct(st)
+            bh = max(2.0, (pad_t + ph) - yy)
+            parts.append(
+                f'<rect x="{x - bar_w / 2.0:.1f}" y="{yy:.1f}" width="{bar_w:.1f}" height="{bh:.1f}" rx="2.5" '
+                f'fill="#fb7185" fill-opacity="0.35" stroke="#fb7185" stroke-opacity="0.8" stroke-width="1" data-tip="{tip}"/>'
+            )
+
+    # Coral trend line over stall bars
+    for seg in _svg_polyline_segments(xs, st_vals, sy_pct):
+        if len(seg) >= 2:
+            poly = " ".join(f"{x:.1f},{y:.1f}" for x, y in seg)
+            parts.append(
+                f'<polyline fill="none" stroke="#fb7185" stroke-width="2.0" stroke-linejoin="round" '
+                f'points="{poly}" pointer-events="none"/>'
+            )
+
+    # Red Error Rate line
+    for seg in _svg_polyline_segments(xs, err_vals, sy_pct):
+        if len(seg) >= 2:
+            poly = " ".join(f"{x:.1f},{y:.1f}" for x, y in seg)
+            parts.append(
+                f'<polyline fill="none" stroke="#ef4444" stroke-width="2.2" stroke-linejoin="round" '
+                f'points="{poly}" pointer-events="none"/>'
+            )
+
+    r_dot = "5.0" if len(points) == 1 else "4.0"
+    for x, pt, tip in zip(xs, points, tips):
+        if pt["stalled_pct"] is not None:
+            ys = sy_pct(pt["stalled_pct"])
+            parts.append(
+                f'<circle class="chart-pt" cx="{x:.1f}" cy="{ys:.1f}" r="{r_dot}" '
+                f'fill="#fb7185" stroke="#0b1120" stroke-width="1.3" data-tip="{tip}"/>'
+            )
+        if pt["error_rate_pct"] is not None:
+            ye = sy_pct(pt["error_rate_pct"])
+            parts.append(
+                f'<circle class="chart-pt" cx="{x:.1f}" cy="{ye:.1f}" r="{r_dot}" '
+                f'fill="#ef4444" stroke="#0b1120" stroke-width="1.3" data-tip="{tip}"/>'
+            )
+
+    parts.append(
+        f'<text x="{pad_l}" y="16" fill="#cbd5e1" font-size="11" font-weight="600">'
+        f'Decode Time Stalled &gt;250ms (%, coral bars/line) &amp; Error Rate (%, red line)</text>'
+    )
+    parts.append("</svg>")
+    return "\n".join(parts)
+
+
+def _build_trend_markdown_summary(
+    points: list[dict[str, Any]],
+    title: str,
+    meta_subtitle: str,
+) -> str:
+    """Build a GFM trend ledger table for Copy Markdown."""
+    cols = [
+        "#",
+        "Time (UTC)",
+        "Label",
+        "Endpoint",
+        "Scenario",
+        "Output/s",
+        "Δ Prev",
+        "User p50",
+        "TTFT p50",
+        "TTFT p99",
+        "Stalls%",
+        "SLO%",
+        "Sanity%",
+        "fp",
+    ]
+    aligns = ["---:", "---", "---", "---", "---", "---:", "---:", "---:", "---:", "---:", "---:", "---:", "---:", "---"]
+    lines = [
+        f"### {title}",
+        "",
+        meta_subtitle,
+        "",
+        "| " + " | ".join(cols) + " |",
+        "| " + " | ".join(aligns) + " |",
+    ]
+    for i, pt in enumerate(points):
+        prev_out = points[i - 1]["output_tok_s"] if i > 0 else None
+        d_prev = _delta_text(prev_out, pt["output_tok_s"]) if i > 0 else "-"
+        row = [
+            str(pt["run_idx"]),
+            _md_cell(pt["time_utc"]),
+            _md_cell(pt["label"]),
+            _md_cell(pt["endpoint"]),
+            _md_cell(pt["scenario"]),
+            _fmt(pt["output_tok_s"], 1),
+            d_prev,
+            _fmt(pt["user_p50"], 1),
+            _fmt(pt["ttft_p50"], 1, "ms"),
+            _fmt(pt["ttft_p99"], 1, "ms"),
+            _fmt(pt["stalled_pct"], 1, "%"),
+            _fmt(pt["slo_pct"], 1, "%"),
+            _fmt(pt["sanity_clean_pct"], 1, "%"),
+            _md_cell(pt["fp"]),
+        ]
+        lines.append("| " + " | ".join(row) + " |")
+    return "\n".join(lines) + "\n"
+
+
+def render_trend_html_report(artifacts: list[dict[str, Any]], *, title: str | None = None) -> str:
+    """Render a standalone zero-CDN HTML historical trend dashboard across 1+ benchmark artifacts."""
+    if not artifacts:
+        raise ValueError("render_trend_html_report requires at least 1 artifact")
+
+    points = _extract_trend_points(artifacts)
+    n = len(points)
+    first = points[0]
+    latest = points[-1]
+
+    # Resolve unique scenarios & models preserving order
+    scenarios: list[str] = []
+    models: list[str] = []
+    for pt in points:
+        if pt["scenario"] and pt["scenario"] != "-" and pt["scenario"] not in scenarios:
+            scenarios.append(pt["scenario"])
+        if pt["model"] and pt["model"] != "-" and pt["model"] not in models:
+            models.append(pt["model"])
+
+    run_word = "run" if n == 1 else "runs"
+    if title is None:
+        if len(scenarios) == 1:
+            scen_disp = scenarios[0]
+        elif len(scenarios) > 1:
+            extra_s = "…" if len(scenarios) > 2 else ""
+            scen_disp = ", ".join(scenarios[:2]) + extra_s
+        else:
+            scen_disp = "benchmark"
+        resolved_title = f"tokbench Trend — {scen_disp} ({n} {run_word})"
+    else:
+        resolved_title = title
+
+    times = [pt["time_utc"] for pt in points if pt["time_utc"] != "-"]
+    sub_parts: list[str] = []
+    if len(times) >= 2 and times[0] != times[-1]:
+        sub_parts.append(f"Span: {times[0]} → {times[-1]} UTC")
+    elif times:
+        sub_parts.append(f"Time: {times[0]} UTC")
+    if models:
+        m_lbl = "Model" if len(models) == 1 else "Models"
+        sub_parts.append(f"{m_lbl}: {', '.join(models)}")
+    if scenarios:
+        s_lbl = "Scenario" if len(scenarios) == 1 else "Scenarios"
+        sub_parts.append(f"{s_lbl}: {', '.join(scenarios)}")
+    sub_parts.append(f"Runs: {n}")
+    meta_subtitle = " · ".join(sub_parts)
+
+    # Trend Headline KPI Grid comparing Latest Run vs Run 1
+    def _trend_kpi(
+        label: str,
+        cur_val: float | None,
+        base_val: float | None,
+        *,
+        digits: int = 1,
+        suffix: str = "",
+        lower_is_better: bool = False,
+    ) -> str:
+        badge = _delta_badge(base_val, cur_val, lower_is_better=lower_is_better) if n >= 2 else ""
+        base_sub = (
+            f'<div class="muted" style="font-size:11px;margin-top:4px">Run 1: {_fmt(base_val, digits, suffix)}</div>'
+            if n >= 2 and base_val is not None
+            else ""
+        )
+        return (
+            f'<div class="kpi"><div class="kpi-label">{_esc(label)} {badge}</div>'
+            f'<div class="kpi-val">{_fmt(cur_val, digits, suffix)}</div>{base_sub}</div>'
+        )
+
+    out_nums = [pt["output_tok_s"] for pt in points if pt["output_tok_s"] is not None]
+    if out_nums:
+        spread_sub = (
+            f'<div class="muted" style="font-size:11px;margin-top:4px">'
+            f'Output: {_fmt(min(out_nums), 1)}–{_fmt(max(out_nums), 1)} tok/s</div>'
+        )
+    else:
+        spread_sub = ""
+
+    kpi_tiles = [
+        _trend_kpi("Latest Output tok/s", latest["output_tok_s"], first["output_tok_s"], digits=1, suffix=" tok/s"),
+        _trend_kpi("Latest Per-User p50", latest["user_p50"], first["user_p50"], digits=1, suffix=" tok/s"),
+        _trend_kpi("Latest TTFT p99", latest["ttft_p99"], first["ttft_p99"], digits=1, suffix=" ms", lower_is_better=True),
+        _trend_kpi("Latest Decode Stalls", latest["stalled_pct"], first["stalled_pct"], digits=1, suffix="%", lower_is_better=True),
+        _trend_kpi("Latest SLO Goodput", latest["slo_pct"], first["slo_pct"], digits=1, suffix="%"),
+        (
+            f'<div class="kpi"><div class="kpi-label">Runs Tracked</div>'
+            f'<div class="kpi-val">{_fmt(n, 0)}</div>{spread_sub}</div>'
+        ),
+    ]
+
+    # Chronological Run Ledger Table rows
+    ledger_rows: list[str] = []
+    for i, pt in enumerate(points):
+        if i == 0:
+            delta_td = '<span class="muted">-</span>'
+        else:
+            badge_prev = _delta_badge(points[i - 1]["output_tok_s"], pt["output_tok_s"], lower_is_better=False)
+            delta_td = badge_prev if badge_prev else '<span class="muted">-</span>'
+        ledger_rows.append(
+            f"<tr>"
+            f"<td>{pt['run_idx']}</td>"
+            f'<td class="tl">{_esc(pt["time_utc"])}</td>'
+            f'<td class="tl"><strong>{_esc(pt["label"])}</strong></td>'
+            f'<td class="tl">{_esc(pt["endpoint"])}</td>'
+            f'<td class="tl">{_esc(pt["scenario"])}</td>'
+            f"<td>{_fmt(pt['output_tok_s'], 1)}</td>"
+            f"<td>{delta_td}</td>"
+            f"<td>{_fmt(pt['user_p50'], 1)}</td>"
+            f"<td>{_fmt(pt['ttft_p50'], 1, 'ms')}</td>"
+            f"<td>{_fmt(pt['ttft_p99'], 1, 'ms')}</td>"
+            f"<td>{_fmt(pt['stalled_pct'], 1, '%')}</td>"
+            f"<td>{_fmt(pt['slo_pct'], 1, '%')}</td>"
+            f"<td>{_fmt(pt['sanity_clean_pct'], 1, '%')}</td>"
+            f"<td><code>{_esc(pt['fp'])}</code></td>"
+            f"</tr>"
+        )
+
+    jump_items = [
+        ("#summary", "Summary"),
+        ("#throughput", "Throughput"),
+        ("#latency", "Latency"),
+        ("#reliability", "Reliability"),
+        ("#ledger", "Run Ledger"),
+    ]
+    jump_pills_html = "".join(
+        f'<a class="jump-pill" href="{href}">{_esc(lbl)}</a>'
+        for href, lbl in jump_items
+    )
+
+    md_summary = _build_trend_markdown_summary(points, resolved_title, meta_subtitle)
+    md_json = _safe_json_for_script(md_summary)
+
+    chart_throughput = _svg_trend_throughput_chart(points)
+    chart_interactivity = _svg_trend_interactivity_slo_chart(points)
+    chart_latency = _svg_trend_latency_chart(points)
+    chart_reliability = _svg_trend_reliability_chart(points)
+
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width,initial-scale=1"/>
+<title>{_esc(resolved_title)}</title>
+<style>
+{_REPORT_CSS}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <h1>{_esc(resolved_title)}</h1>
+    <div class="sub">{_esc(meta_subtitle)}</div>
+    <div class="action-bar">
+      <nav class="jump-pills" aria-label="Trend report sections">{jump_pills_html}</nav>
+      <div class="action-btns">
+        <button type="button" class="action-btn" id="tb-copy-md" data-label="Copy Markdown">Copy Markdown</button>
+        <button type="button" class="action-btn" onclick="window.print()">Print / PDF</button>
+      </div>
+    </div>
+  </header>
+
+  <div id="summary" class="kpi-grid">{"".join(kpi_tiles)}</div>
+
+  <div id="throughput">
+    <section class="card">
+      <h2>Output &amp; Prefill Throughput Trend</h2>
+      {chart_throughput}
+    </section>
+
+    <section class="card">
+      <h2>Per-User Speed p50 &amp; SLO Goodput Trend</h2>
+      {chart_interactivity}
+    </section>
+  </div>
+
+  <section id="latency" class="card">
+    <h2>TTFT &amp; Time-to-First-Answer Latency Trend</h2>
+    {chart_latency}
+  </section>
+
+  <section id="reliability" class="card">
+    <h2>Decode Stalls &amp; Error Rate Trend</h2>
+    {chart_reliability}
+  </section>
+
+  <section id="ledger" class="card">
+    <h2>Chronological Run Ledger</h2>
+    <div class="table-scroll">
+      <table>
+        <thead>
+          <tr>
+            <th>#</th>
+            <th class="tl">Time (UTC)</th>
+            <th class="tl">Label</th>
+            <th class="tl">Endpoint</th>
+            <th class="tl">Scenario</th>
+            <th>Output/s</th>
+            <th>&Delta; Prev</th>
+            <th>User p50</th>
+            <th>TTFT p50</th>
+            <th>TTFT p99</th>
+            <th>Stalls%</th>
+            <th>SLO%</th>
+            <th>Sanity%</th>
+            <th>fp</th>
+          </tr>
+        </thead>
+        <tbody>{"".join(ledger_rows)}</tbody>
+      </table>
+    </div>
+  </section>
+
+  <footer>Generated by tokbench (zero-CDN standalone HTML trend dashboard)</footer>
+</div>
+<div id="tb-tip" class="tb-tip" hidden></div>
+<script type="application/json" id="tb-md-data">{md_json}</script>
+<script>{_INLINE_JS}</script>
+</body>
+</html>
+"""
+
+
+def write_trend_html_report(
+    artifacts: list[dict[str, Any]],
+    output_path: str | Path,
+    *,
+    title: str | None = None,
+) -> Path:
+    out = Path(output_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(render_trend_html_report(artifacts, title=title), encoding="utf-8")
+    return out

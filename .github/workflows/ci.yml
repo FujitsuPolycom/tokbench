@@ -1,0 +1,37 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+jobs:
+  test:
+    name: Test (${{ matrix.os }} / Python ${{ matrix.python-version }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest]
+        python-version: ["3.10", "3.11", "3.12", "3.13"]
+        include:
+          - os: windows-latest
+            python-version: "3.12"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Run unit and integration test suite
+        run: python -m unittest discover -s tests -v
+
+      - name: Build and smoke-test single-file .pyz
+        run: |
+          python build_pyz.py
+          python -c "from pathlib import Path; import subprocess, sys; cands = [p for p in (Path('tokbench.pyz'), Path('tokbench2.pyz')) if p.is_file()] or sorted(Path('.').glob('*.pyz')); assert cands, 'No .pyz artifact built'; pyz = str(cands[0]); [subprocess.run([sys.executable, pyz, *args], check=True) for args in (['--version'], ['scenarios'], ['open', '--help'])]"

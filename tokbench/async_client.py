@@ -10,6 +10,7 @@ import socket
 import ssl
 import threading
 import time
+from collections.abc import Callable
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -224,8 +225,9 @@ class _HTTPBodyReader:
             return await self._fill_chunked(timeout)
         return await self._fill_identity(timeout)
 
-    async def readline(self) -> bytes:
+    async def readline(self, *, timeout: float | None = None) -> bytes:
         """Return next newline-terminated line from decoded HTTP body, or b'' at EOF."""
+        deadline = (time.perf_counter() + timeout) if timeout is not None else None
         while True:
             idx = self._buf.find(b"\n")
             if idx != -1:
@@ -242,7 +244,14 @@ class _HTTPBodyReader:
                     self._buf.clear()
                     return line
                 return b""
-            got = await self._fill(self.timeout)
+            if deadline is not None:
+                rem = deadline - time.perf_counter()
+                if rem <= 0.0:
+                    raise asyncio.TimeoutError()
+                fill_timeout = min(self.timeout, rem)
+            else:
+                fill_timeout = self.timeout
+            got = await self._fill(fill_timeout)
             if not got:
                 if self._buf:
                     line = bytes(self._buf)
@@ -470,13 +479,26 @@ class AsyncOpenAISSEClient:
         self._discard_writer_sync(writer)
         return writer
 
+    def _remaining_timeout(self, deadline: float | None) -> float:
+        if deadline is None:
+            return self.timeout_seconds
+        rem = deadline - time.perf_counter()
+        if rem <= 0.0:
+            raise asyncio.TimeoutError()
+        return min(self.timeout_seconds, rem)
+
     async def _read_response_head(
         self,
         reader: asyncio.StreamReader,
+        *,
+        deadline: float | None = None,
     ) -> tuple[str, int, dict[str, str]]:
         """Read HTTP status line and headers; distinguish pre-status stale errors from mid-header errors."""
         while True:
-            raw_status = await asyncio.wait_for(reader.readline(), timeout=self.timeout_seconds)
+            raw_status = await asyncio.wait_for(
+                reader.readline(),
+                timeout=self._remaining_timeout(deadline),
+            )
             if not raw_status:
                 raise _StaleConnectionError("Remote closed connection before HTTP status line")
             decoded = raw_status.decode("latin-1").strip()
@@ -489,7 +511,10 @@ class AsyncOpenAISSEClient:
             headers: dict[str, str] = {}
             try:
                 while True:
-                    hline = await asyncio.wait_for(reader.readline(), timeout=self.timeout_seconds)
+                    hline = await asyncio.wait_for(
+                        reader.readline(),
+                        timeout=self._remaining_timeout(deadline),
+                    )
                     if not hline:
                         raise RuntimeError(f"Unexpected EOF reading HTTP headers after status {status_code}")
                     if hline in (b"\r\n", b"\n"):
@@ -570,6 +595,8 @@ class AsyncOpenAISSEClient:
         capture_text: bool = False,
         scheduled_perf: float | None = None,
         is_cooldown: bool = False,
+        abort_after_ms: float | None = None,
+        abort_after_chunks: int | None = None,
     ) -> RequestRecord:
         use_stream_opts = self._include_stream_options
         rec = await self._send_once(
@@ -581,6 +608,8 @@ class AsyncOpenAISSEClient:
             capture_text=capture_text,
             scheduled_perf=scheduled_perf,
             is_cooldown=is_cooldown,
+            abort_after_ms=abort_after_ms,
+            abort_after_chunks=abort_after_chunks,
         )
 
         # Graceful automatic fallback if server rejects stream_options with 400/422.
@@ -605,6 +634,8 @@ class AsyncOpenAISSEClient:
                 capture_text=capture_text,
                 scheduled_perf=scheduled_perf,
                 is_cooldown=is_cooldown,
+                abort_after_ms=abort_after_ms,
+                abort_after_chunks=abort_after_chunks,
             )
 
         return rec
@@ -620,6 +651,8 @@ class AsyncOpenAISSEClient:
         capture_text: bool = False,
         scheduled_perf: float | None = None,
         is_cooldown: bool = False,
+        abort_after_ms: float | None = None,
+        abort_after_chunks: int | None = None,
     ) -> RequestRecord:
         payload = json.dumps(
             self._build_payload(model, req, with_stream_options=with_stream_options),
@@ -627,6 +660,18 @@ class AsyncOpenAISSEClient:
             separators=(",", ":"),
         ).encode("utf-8")
         raw_req = self._encode_request(payload)
+
+        abort_ms: float | None = (
+            float(abort_after_ms)
+            if (abort_after_ms is not None and float(abort_after_ms) > 0.0)
+            else None
+        )
+        abort_chunks: int | None = (
+            int(abort_after_chunks)
+            if (abort_after_chunks is not None and int(abort_after_chunks) > 0)
+            else None
+        )
+        abort_deadline: float | None = None
 
         record = RequestRecord(
             request_id=req.request_id,
@@ -667,6 +712,21 @@ class AsyncOpenAISSEClient:
         writer_to_close_async: asyncio.StreamWriter | None = None
         suppress_async_close = False
 
+        def _finish_client_abort(phase: str) -> RequestRecord:
+            record.status = "client_aborted"
+            record.client_aborted = True
+            record.abort_phase = phase
+            record.finished_perf = time.perf_counter()
+            if capture_text:
+                record.assistant_content = "".join(content_parts)
+                record.assistant_reasoning = "".join(reasoning_parts)
+            if tool_calls_acc:
+                record.tool_calls = [tool_calls_acc[k] for k in sorted(tool_calls_acc)]
+            if record.completion_tokens is None:
+                record.completion_tokens = sum(e.raw_token_count for e in record.events)
+                record.token_count_source = "token_ids" if saw_token_ids else "estimated_chunks"
+            return record
+
         try:
             reader, writer, reused = await self._acquire_connection()
             http_version = "HTTP/1.1"
@@ -682,9 +742,20 @@ class AsyncOpenAISSEClient:
                 try:
                     # Stamp sent_perf right after TCP/TLS handshake so handshake does not inflate TTFT
                     record.sent_perf = time.perf_counter()
+                    abort_deadline = (
+                        (record.sent_perf + abort_ms / 1000.0)
+                        if abort_ms is not None
+                        else None
+                    )
                     writer.write(raw_req)
-                    await asyncio.wait_for(writer.drain(), timeout=self.timeout_seconds)
-                    http_version, status_code, resp_headers = await self._read_response_head(reader)
+                    await asyncio.wait_for(
+                        writer.drain(),
+                        timeout=self._remaining_timeout(abort_deadline),
+                    )
+                    http_version, status_code, resp_headers = await self._read_response_head(
+                        reader,
+                        deadline=abort_deadline,
+                    )
                     break
                 except _ASYNC_STALE_CONN_ERRORS:
                     if reused and not is_cancelled():
@@ -750,7 +821,15 @@ class AsyncOpenAISSEClient:
                     record.finished_perf = time.perf_counter()
                     return record
 
-                raw_line = await body_reader.readline()
+                line_timeout: float | None = None
+                if abort_deadline is not None:
+                    rem_s = abort_deadline - time.perf_counter()
+                    if rem_s <= 0.0:
+                        phase = "prefill" if record.first_token_perf is None else "decode"
+                        return _finish_client_abort(phase)
+                    line_timeout = min(self.timeout_seconds, rem_s)
+
+                raw_line = await body_reader.readline(timeout=line_timeout)
                 if not raw_line:
                     break
                 line = raw_line.strip()
@@ -873,6 +952,10 @@ class AsyncOpenAISSEClient:
                             )
                             if on_token is not None:
                                 on_token(raw_count, is_reasoning)
+                            if abort_chunks is not None and len(record.events) >= abort_chunks:
+                                return _finish_client_abort("decode")
+                            if abort_deadline is not None and time.perf_counter() >= abort_deadline:
+                                return _finish_client_abort("decode")
 
             record.finished_perf = time.perf_counter()
             if capture_text:
@@ -918,6 +1001,21 @@ class AsyncOpenAISSEClient:
                     cur_task.uncancel()
                 return record
             raise
+        except (asyncio.TimeoutError, TimeoutError) as exc:
+            if is_cancelled():
+                record.finished_perf = time.perf_counter()
+                record.status = "cancelled_shutdown"
+                return record
+            if abort_deadline is not None and (
+                time.perf_counter() >= abort_deadline - 0.015
+                or (abort_ms is not None and (abort_ms / 1000.0) <= self.timeout_seconds)
+            ):
+                phase = "prefill" if record.first_token_perf is None else "decode"
+                return _finish_client_abort(phase)
+            record.finished_perf = time.perf_counter()
+            record.status = "client_error"
+            record.error_message = f"{type(exc).__name__}: {exc}"[:300]
+            return record
         except Exception as exc:
             record.finished_perf = time.perf_counter()
             if is_cancelled():
@@ -1010,6 +1108,9 @@ def run_async_closed_loop_records(
     monitor: Any = None,
     stage_prefix: str = "",
     stop_early: threading.Event | None = None,
+    abort_spec_fn: Callable[[GeneratedRequest], tuple[float | None, int | None]] | None = None,
+    concurrency_wave: Any = None,
+    random_class_pool: list[dict[str, Any]] | None = None,
 ) -> tuple[list[RequestRecord], float, float, float, bool, dict[str, dict[str, Any]]]:
     """Run a high-concurrency closed-loop stage on a single asyncio event loop."""
 
@@ -1050,6 +1151,16 @@ def run_async_closed_loop_records(
             if progress_cb is not None:
                 progress_cb(label_p, elapsed, total, inflight_count, len(records))
 
+        def _pick_weighted_async(rng: random.Random, pool: list[dict[str, Any]]) -> dict[str, Any]:
+            total_w = sum(max(1, int(c.get("weight", 1))) for c in pool)
+            pick = rng.uniform(0.0, float(total_w))
+            acc = 0.0
+            for cspec in pool:
+                acc += float(max(1, int(cspec.get("weight", 1))))
+                if pick <= acc:
+                    return cspec
+            return pool[-1]
+
         async def lane_worker(lane_id: int, cls_spec: dict[str, Any]) -> None:
             nonlocal inflight_count, in_window_active
 
@@ -1058,20 +1169,45 @@ def run_async_closed_loop_records(
                 if await _wait_event(drain_stop, delay):
                     return
 
-            think_min, think_max = cls_spec.get("think_time_ms", [0, 0])
             think_rng = random.Random(seed ^ (lane_id * 0x9E3779B1))
-            need_echo = cls_spec.get("kind") == "agentic_multiturn" and (
-                echo_assistant or bool(cls_spec.get("echo_assistant", False))
-            )
-            do_capture = bool(capture_text or need_echo)
+            cls_rng = random.Random(seed ^ (lane_id * 0x517CC1B7) ^ 0xA5A5A5A5)
+            active_cls: dict[str, Any] | None = None
 
             while not drain_stop.is_set() and not hard_cancel.is_set():
                 now_dispatch = time.perf_counter()
                 is_cooldown = now_dispatch >= window_end_perf
                 if is_cooldown and in_window_active <= 0:
                     break
+                if (
+                    not is_cooldown
+                    and concurrency_wave is not None
+                    and lane_id >= concurrency_wave.target_at(now_dispatch - stage_start_perf)
+                ):
+                    if await _wait_event(drain_stop, 0.05):
+                        return
+                    continue
 
-                req = factory.next_request(lane_id, cls_spec)
+                if random_class_pool:
+                    if (
+                        active_cls is not None
+                        and active_cls.get("kind") == "agentic_multiturn"
+                        and hasattr(factory, "has_open_session")
+                        and factory.has_open_session(lane_id)
+                    ):
+                        cur_cls = active_cls
+                    else:
+                        cur_cls = _pick_weighted_async(cls_rng, random_class_pool)
+                        active_cls = cur_cls
+                else:
+                    cur_cls = cls_spec
+
+                think_min, think_max = cur_cls.get("think_time_ms", [0, 0])
+                need_echo = cur_cls.get("kind") == "agentic_multiturn" and (
+                    echo_assistant or bool(cur_cls.get("echo_assistant", False))
+                )
+                do_capture = bool(capture_text or need_echo)
+
+                req = factory.next_request(lane_id, cur_cls)
                 schema = _extract_expected_schema(req)
                 if schema is not None:
                     expected_schemas_by_req_id[req.request_id] = schema
@@ -1106,6 +1242,13 @@ def run_async_closed_loop_records(
                             cp_tracker.on_token(scaled_cnt, gap_ms=(now_t - _st[0]) * 1000.0)
                         _st[0] = now_t
 
+                abort_ms: float | None = None
+                abort_chunks: int | None = None
+                if abort_spec_fn is not None:
+                    spec = abort_spec_fn(req)
+                    if spec is not None:
+                        abort_ms, abort_chunks = spec
+
                 try:
                     tok_cb = _on_tok if (monitor is not None or has_cp) else None
                     rec = await client.send_streaming(
@@ -1115,6 +1258,8 @@ def run_async_closed_loop_records(
                         on_token=tok_cb,
                         capture_text=do_capture,
                         is_cooldown=is_cooldown,
+                        abort_after_ms=abort_ms,
+                        abort_after_chunks=abort_chunks,
                     )
                 finally:
                     inflight_count -= 1
@@ -1126,8 +1271,18 @@ def run_async_closed_loop_records(
                     factory.record_assistant_reply(lane_id, rec.assistant_content, rec.assistant_reasoning)
 
                 if monitor is not None:
-                    monitor.observe_prompt_tokens(rec.prompt_tokens, req.target_prompt_tokens, rec.cached_tokens)
-                    monitor.on_request_end(lane_id, rec.status)
+                    if rec.status != "client_aborted":
+                        monitor.observe_prompt_tokens(rec.prompt_tokens, req.target_prompt_tokens, rec.cached_tokens)
+                    mon_status = (
+                        rec.status
+                        if (
+                            rec.status != "client_aborted"
+                            or hasattr(monitor, "aborted_total")
+                            or hasattr(monitor, "client_aborted_total")
+                        )
+                        else "cancelled_shutdown"
+                    )
+                    monitor.on_request_end(lane_id, mon_status)
                 if has_cp and not is_cooldown:
                     cp_tracker.on_request_end(rec.status)
 
@@ -1268,6 +1423,7 @@ def run_async_open_loop_records(
     monitor: Any = None,
     stage_prefix: str = "",
     stop_early: threading.Event | None = None,
+    abort_spec_fn: Callable[[GeneratedRequest], tuple[float | None, int | None]] | None = None,
 ) -> tuple[list[RequestRecord], float, float, float, bool, dict[str, Any], dict[str, dict[str, Any]]]:
     """Run a high-concurrency open-loop Poisson-arrival stage on a single asyncio event loop."""
 
@@ -1363,6 +1519,13 @@ def run_async_open_loop_records(
                         cp_tracker.on_token(scaled_cnt, gap_ms=(now_t - _st[0]) * 1000.0)
                     _st[0] = now_t
 
+            abort_ms: float | None = None
+            abort_chunks: int | None = None
+            if abort_spec_fn is not None:
+                spec = abort_spec_fn(req)
+                if spec is not None:
+                    abort_ms, abort_chunks = spec
+
             rec_status = "client_error"
             try:
                 tok_cb = _on_tok if (monitor is not None or has_cp) else None
@@ -1373,17 +1536,28 @@ def run_async_open_loop_records(
                     on_token=tok_cb,
                     capture_text=bool(capture_text or need_echo),
                     scheduled_perf=sched_perf,
+                    abort_after_ms=abort_ms,
+                    abort_after_chunks=abort_chunks,
                 )
                 rec_status = rec.status
                 scale_est.observe(rec)
-                if monitor is not None:
+                if monitor is not None and rec.status != "client_aborted":
                     monitor.observe_prompt_tokens(rec.prompt_tokens, req.target_prompt_tokens, rec.cached_tokens)
                 if need_echo and rec.status == "ok":
                     factory.record_assistant_reply(virt_lane, rec.assistant_content, rec.assistant_reasoning)
                 records.append(rec)
             finally:
                 if monitor is not None:
-                    monitor.on_request_end(vis_slot, rec_status)
+                    mon_status = (
+                        rec_status
+                        if (
+                            rec_status != "client_aborted"
+                            or hasattr(monitor, "aborted_total")
+                            or hasattr(monitor, "client_aborted_total")
+                        )
+                        else "cancelled_shutdown"
+                    )
+                    monitor.on_request_end(vis_slot, mon_status)
                 if has_cp:
                     cp_tracker.on_request_end(rec_status)
                 inflight_count -= 1

@@ -496,6 +496,46 @@ class TestTokbench(unittest.TestCase):
             for ln in f_lines:
                 self.assertLessEqual(ansi_visible_len(ln), test_w)
 
+        # Verify dynamic legend for doc-analysis (DocS/DocM/DocL) and [D] Live Details drawer
+        doc_sc = load_scenario("doc-analysis")
+        doc_lanes = assign_lanes(doc_sc["classes"], doc_sc["concurrency"])
+        mon_doc = LiveMonitor(
+            title="DeepSeek-V4.1-Flash",
+            scenario_name="doc-analysis",
+            model="DeepSeek-V4.1-Flash",
+            concurrency=doc_sc["concurrency"],
+            mode=doc_sc["mode"],
+            endpoint="http://192.168.0.213:8002/v1",
+            enable_render=False,
+            scenario_description=doc_sc["description"],
+            class_specs=doc_sc["classes"],
+        )
+        mon_doc.set_engine("flare")
+        mon_doc.set_lane_classes([c["name"] for c in doc_lanes])
+        mon_doc.set_phase("measure", 45.0, 90.0)
+
+        collapsed = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", mon_doc.render_frame(width=90, height=28))
+        self.assertIn("DocS=sm-doc", collapsed)
+        self.assertIn("DocM=med-doc", collapsed)
+        self.assertIn("DocL=lg-doc", collapsed)
+        self.assertIn("[D] Details", collapsed)
+        self.assertNotIn("Live Details", collapsed)
+
+        self.assertTrue(mon_doc.toggle_details())
+        for dw, dh in ((52, 26), (90, 28)):
+            expanded_raw = mon_doc.render_frame(width=dw, height=dh)
+            exp_lines = expanded_raw.splitlines()
+            self.assertLessEqual(len(exp_lines), dh - 1)
+            for ln in exp_lines:
+                self.assertLessEqual(ansi_visible_len(ln), dw)
+            expanded = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", expanded_raw)
+            self.assertIn("Live Details", expanded)
+            self.assertIn("DocS", expanded)
+            self.assertIn("DocM", expanded)
+            self.assertIn("DocL", expanded)
+            self.assertIn("64/297", expanded)
+        self.assertFalse(mon_doc.toggle_details())
+
     def test_launcher_menu_and_colored_narrow_summary(self) -> None:
         cfg = LaunchConfig(action="run", base_url="http://127.0.0.1:8000", scenario="realistic-prod")
         probe = {"status": "online", "engine": "flare", "model": "DeepSeek-V4.1-Flash"}
@@ -1137,7 +1177,8 @@ class TestTokbench(unittest.TestCase):
         ev = threading.Event()
         mon = LiveMonitor(title="Test", model="m", scenario_name="mixed-c4", mode="closed-loop", concurrency=4, stop_event=ev)
         f1 = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", mon.render_frame(width=110, height=28))
-        self.assertIn("Q stop & summarize", f1)
+        self.assertIn("[Q] Stop", f1)
+        self.assertIn("[D] Details", f1)
         ev.set()
         f2 = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", mon.render_frame(width=110, height=28))
         self.assertIn("STOPPING EARLY", f2)
@@ -2289,6 +2330,7 @@ class TestTokbench(unittest.TestCase):
                     "--max-steps", "2",
                     "--seed", "7",
                     "-c", "16",
+                    "--transport", "async",
                     "--warmup", "0.1",
                     "-d", "1.5",
                     "--drain", "1.0",
@@ -2528,6 +2570,1287 @@ class TestTokbench(unittest.TestCase):
             self.assertIn("Run-A", html_c)
             self.assertIn("Run-B", html_c)
             self.assertNotRegex(html_c, r"""(?:src|href)\s*=\s*["']https?://""")
+
+    def test_tb2_ab_head_to_head_and_regression(self) -> None:
+        import os
+        from tokbench.cli import main as cli_main
+
+        fast_state = _MockServerState(
+            is_flare=True,
+            model_id="ABModel",
+            ttft_s=0.012,
+            itl_s=0.005,
+        )
+        slow_state = _MockServerState(
+            is_flare=True,
+            model_id="ABModel",
+            ttft_s=0.095,
+            itl_s=0.032,
+        )
+        fast_srv, fast_url = _start_mock_server(fast_state)
+        slow_srv, slow_url = _start_mock_server(slow_state)
+        prev_cwd = os.getcwd()
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                td_path = Path(td)
+                os.chdir(td_path)
+                try:
+                    # Fast-A vs Slow-B -> regression gate must FAIL (exit 1) and auto-save A/B JSONs + compare HTML
+                    rc_fail = cli_main([
+                        "ab", fast_url, slow_url,
+                        "--label-a", "Fast-A",
+                        "--label-b", "Slow-B",
+                        "--scenario", "mixed-c4",
+                        "-c", "2",
+                        "--warmup", "0.3",
+                        "-d", "1.2",
+                        "--drain", "1.0",
+                        "--prompt-scale", "0.08",
+                        "--output-scale", "0.08",
+                        "--no-tui",
+                        "--no-color",
+                        "-q",
+                        "--fail-on-regression", "5%",
+                    ])
+                    self.assertEqual(rc_fail, 1)
+
+                    runs_dir = td_path / "tokbench-runs"
+                    self.assertTrue(runs_dir.is_dir())
+                    a_jsons = list(runs_dir.glob("*_ab_A_Fast-A.json"))
+                    b_jsons = list(runs_dir.glob("*_ab_B_Slow-B.json"))
+                    cmp_htmls = list(runs_dir.glob("*_ab_compare.html"))
+                    self.assertEqual(len(a_jsons), 1)
+                    self.assertEqual(len(b_jsons), 1)
+                    self.assertEqual(len(cmp_htmls), 1)
+                    html_txt = cmp_htmls[0].read_text(encoding="utf-8")
+                    self.assertIn("Fast-A", html_txt)
+                    self.assertIn("Slow-B", html_txt)
+                    self.assertIn("<svg", html_txt)
+                    self.assertIn("Interactivity vs. Throughput Pareto Curve", html_txt)
+                    self.assertNotRegex(html_txt, r"""(?:src|href)\s*=\s*["']https?://""")
+
+                    # Slow-A vs Fast-B -> regression gate must PASS (exit 0)
+                    custom_html = td_path / "pass_ab.html"
+                    rc_pass = cli_main([
+                        "ab", slow_url, fast_url,
+                        "--label-a", "Slow-A",
+                        "--label-b", "Fast-B",
+                        "--scenario", "mixed-c4",
+                        "-c", "2",
+                        "--warmup", "0.3",
+                        "-d", "1.2",
+                        "--drain", "1.0",
+                        "--prompt-scale", "0.08",
+                        "--output-scale", "0.08",
+                        "--no-tui",
+                        "--no-color",
+                        "--no-save",
+                        "--html", str(custom_html),
+                        "-q",
+                        "--fail-on-regression", "5%",
+                    ])
+                    self.assertEqual(rc_pass, 0)
+                    self.assertTrue(custom_html.is_file() and "<svg" in custom_html.read_text(encoding="utf-8"))
+                finally:
+                    os.chdir(prev_cwd)
+        finally:
+            os.chdir(prev_cwd)
+            fast_srv.shutdown()
+            slow_srv.shutdown()
+            fast_srv.server_close()
+            slow_srv.server_close()
+
+    def test_tb2_abort_storm_and_kv_leak_detection(self) -> None:
+        from tokbench.compare import evaluate_regression
+
+        lock = threading.Lock()
+        srv_state: dict[str, Any] = {
+            "active": 0,
+            "completed": 0,
+            "prefill_tokens": 0,
+            "generated_tokens": 0,
+            "leaked_active_floor": 0,
+        }
+
+        class AbortHandler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, _format: str, *_args: Any) -> None:
+                return
+
+            def do_GET(self) -> None:
+                if self.path == "/v1/models":
+                    body = json.dumps({"object": "list", "data": [{"id": "AbortModel"}]}).encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                if self.path == "/metrics?format=json":
+                    with lock:
+                        act = max(int(srv_state["active"]), int(srv_state["leaked_active_floor"]))
+                        snap = {
+                            "prefill_tokens": srv_state["prefill_tokens"],
+                            "generated_tokens": srv_state["generated_tokens"],
+                            "draft_steps": 0,
+                            "verify_steps": srv_state["completed"],
+                            "verification_drafts": 0,
+                            "verification_rounds": srv_state["completed"],
+                            "accepted_drafts": 0,
+                            "draft_rounds": srv_state["completed"],
+                            "active": act,
+                            "pending": 0,
+                            "completed": srv_state["completed"],
+                            "reasoning_budget_cuts": 0,
+                            "failed": 0,
+                            "replay_gpu_ns": 10_000_000,
+                            "replay_readiness_wait_ns": 100_000,
+                            "replay_readiness_samples": max(1, srv_state["completed"]),
+                            "reused_tokens": 0,
+                            "cached_pages": 100,
+                            "free_pages": 800,
+                            "total_pages": 1000,
+                            "page_tokens": 64,
+                            "host_hits": 0,
+                        }
+                    body = json.dumps(snap).encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                self.send_response(404)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length", "0"))
+                raw = self.rfile.read(length)
+                req = json.loads(raw.decode("utf-8"))
+                messages = req.get("messages") or []
+                total_chars = sum(len(str(m.get("content", ""))) for m in messages)
+                prompt_tokens = max(40, total_chars // 3)
+                max_tok = min(int(req.get("max_tokens", 24)), 24)
+                with lock:
+                    srv_state["active"] += 1
+                try:
+                    # Sleep 150ms before first byte so mid-prefill aborts (40-260ms) trigger reliably
+                    time.sleep(0.15 if max_tok > 1 else 0.005)
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    for idx in range(max_tok):
+                        if idx > 0:
+                            time.sleep(0.012)
+                        chunk = {
+                            "id": "cmpl-ab",
+                            "choices": [{"index": 0, "delta": {"content": f"w{idx} "}, "finish_reason": None}],
+                        }
+                        self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode())
+                        self.wfile.flush()
+                    final = {
+                        "id": "cmpl-ab",
+                        "choices": [{"index": 0, "delta": {}, "finish_reason": "length"}],
+                        "usage": {
+                            "prompt_tokens": prompt_tokens,
+                            "completion_tokens": max_tok,
+                            "total_tokens": prompt_tokens + max_tok,
+                        },
+                    }
+                    self.wfile.write(f"data: {json.dumps(final)}\n\n".encode())
+                    self.wfile.write(b"data: [DONE]\n\n")
+                    self.wfile.flush()
+                    with lock:
+                        srv_state["prefill_tokens"] += prompt_tokens
+                        srv_state["generated_tokens"] += max_tok
+                        srv_state["completed"] += 1
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    pass
+                finally:
+                    with lock:
+                        srv_state["active"] = max(0, srv_state["active"] - 1)
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), AbortHandler)
+        url = f"http://127.0.0.1:{srv.server_address[1]}"
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            scen = load_scenario("abort-storm")
+            clean_arts: dict[str, dict[str, Any]] = {}
+            for trans in ("threads", "async"):
+                art = run_benchmark(
+                    base_url=url,
+                    scenario=scen,
+                    concurrency_override=6,
+                    warmup_override=0.25,
+                    duration_override=2.2,
+                    drain_override=1.5,
+                    prompt_scale=0.05,
+                    output_scale=0.2,
+                    seed=7,
+                    transport=trans,
+                    cancel_rate=0.45,
+                )
+                clean_arts[trans] = art
+                ar = art["primary"].get("abort_resilience")
+                self.assertIsInstance(ar, dict, f"missing abort_resilience for transport={trans}")
+                self.assertGreater(ar["aborted_count"], 0, f"expected aborts for transport={trans}")
+                self.assertGreater(ar["prefill_aborts"], 0, f"expected prefill aborts for transport={trans}")
+                self.assertGreater(ar["decode_aborts"], 0, f"expected decode aborts for transport={trans}")
+                self.assertGreater(ar["surviving_completed_ok"], 0)
+                self.assertEqual(ar["surviving_errors"], 0)
+                self.assertEqual(ar["surviving_error_rate_pct"], 0.0)
+                self.assertEqual(art["primary"]["comparability"]["error_rate_pct"], 0.0)
+                self.assertEqual(ar["post_drain_active_slots"], 0)
+                self.assertFalse(ar["leak_suspected"])
+
+                txt = format_single_summary(art, color=False)
+                self.assertIn("Aborts", txt)
+                self.assertIn("[NO LEAK]", txt)
+                html_out = render_html_report([art])
+                self.assertIn("Disconnect / Abort Resilience", html_out)
+                self.assertIn("NO LEAK", html_out)
+
+            # Now simulate leaked active slots persisting after drain
+            with lock:
+                srv_state["leaked_active_floor"] = 3
+            leak_art = run_benchmark(
+                base_url=url,
+                scenario=scen,
+                concurrency_override=6,
+                warmup_override=0.25,
+                duration_override=1.8,
+                drain_override=1.5,
+                prompt_scale=0.05,
+                output_scale=0.2,
+                seed=7,
+                transport="threads",
+                cancel_rate=0.45,
+            )
+            ar_leak = leak_art["primary"]["abort_resilience"]
+            self.assertEqual(ar_leak["post_drain_active_slots"], 3)
+            self.assertTrue(ar_leak["leak_suspected"])
+            diags = leak_art["primary"]["client_diagnostics"]
+            self.assertTrue(
+                any(d.get("severity") == "high" and d.get("area") == "kv_slot_leak" for d in diags),
+                f"expected high kv_slot_leak diagnostic, got {diags}",
+            )
+            leak_txt = format_single_summary(leak_art, color=False)
+            self.assertIn("[LEAK SUSPECTED]", leak_txt)
+
+            reg = evaluate_regression(clean_arts["threads"], leak_art, max_regression_pct=90.0)
+            self.assertFalse(reg["passed"])
+            self.assertTrue(any("leak" in f.lower() for f in reg["failures"]))
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_tb2_strict_vs_approx_token_sizing(self) -> None:
+        lock = threading.Lock()
+        observed_chars: list[int] = []
+
+        class DenseTokHandler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, _format: str, *_args: Any) -> None:
+                return
+
+            def do_GET(self) -> None:
+                if self.path == "/v1/models":
+                    body = json.dumps({"object": "list", "data": [{"id": "DenseTokModel"}]}).encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                self.send_response(404)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length", "0"))
+                req = json.loads(self.rfile.read(length).decode("utf-8"))
+                messages = req.get("messages") or []
+                total_chars = sum(len(str(m.get("content", ""))) for m in messages)
+                if req.get("tools"):
+                    total_chars += len(json.dumps(req["tools"], ensure_ascii=False, separators=(",", ":")))
+                max_tok = int(req.get("max_tokens", 8))
+                if max_tok > 1:
+                    with lock:
+                        observed_chars.append(total_chars)
+                # Dense tokenizer reporting ~2.0 chars/token
+                prompt_tokens = max(40, total_chars // 2)
+                out_toks = min(max_tok, 6)
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                for idx in range(out_toks):
+                    chunk = {
+                        "id": "cmpl-tok",
+                        "choices": [{"index": 0, "delta": {"content": f"t{idx} "}, "finish_reason": None}],
+                    }
+                    self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode())
+                    self.wfile.flush()
+                final = {
+                    "id": "cmpl-tok",
+                    "choices": [{"index": 0, "delta": {}, "finish_reason": "length"}],
+                    "usage": {
+                        "prompt_tokens": prompt_tokens,
+                        "completion_tokens": out_toks,
+                        "total_tokens": prompt_tokens + out_toks,
+                    },
+                }
+                self.wfile.write(f"data: {json.dumps(final)}\n\n".encode())
+                self.wfile.write(b"data: [DONE]\n\n")
+                self.wfile.flush()
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), DenseTokHandler)
+        url = f"http://127.0.0.1:{srv.server_address[1]}"
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            scen = load_scenario("mixed-c4")
+            art_strict = run_benchmark(
+                base_url=url,
+                scenario=scen,
+                concurrency_override=2,
+                warmup_override=0.35,
+                duration_override=1.2,
+                drain_override=1.0,
+                prompt_scale=0.15,
+                output_scale=0.08,
+                seed=42,
+                token_sizing="strict",
+            )
+            with lock:
+                strict_chars = list(observed_chars)
+                observed_chars.clear()
+
+            art_approx = run_benchmark(
+                base_url=url,
+                scenario=scen,
+                concurrency_override=2,
+                warmup_override=0.35,
+                duration_override=1.2,
+                drain_override=1.0,
+                prompt_scale=0.15,
+                output_scale=0.08,
+                seed=42,
+                token_sizing="approx",
+            )
+            with lock:
+                approx_chars = list(observed_chars)
+
+            self.assertEqual(art_strict["config"]["token_sizing"], "strict")
+            cal_cpt = art_strict["config"]["calibrated_chars_per_token"]
+            self.assertIsNotNone(cal_cpt)
+            self.assertGreaterEqual(float(cal_cpt), 1.8)
+            self.assertLessEqual(float(cal_cpt), 2.3)
+
+            self.assertEqual(art_approx["config"]["token_sizing"], "approx")
+            self.assertIsNone(art_approx["config"]["calibrated_chars_per_token"])
+            self.assertNotEqual(
+                art_strict["config"]["workload_fingerprint"],
+                art_approx["config"]["workload_fingerprint"],
+            )
+
+            self.assertGreater(len(strict_chars), 0)
+            self.assertGreater(len(approx_chars), 0)
+            avg_strict = sum(strict_chars) / len(strict_chars)
+            avg_approx = sum(approx_chars) / len(approx_chars)
+            self.assertLess(avg_strict, avg_approx * 0.82)
+
+            txt_strict = format_single_summary(art_strict, color=False)
+            self.assertIn("ch/tok", txt_strict)
+            txt_approx = format_single_summary(art_approx, color=False)
+            self.assertIn("approx sizing", txt_approx)
+            html_strict = render_html_report([art_strict])
+            self.assertIn("Sizing: strict (", html_strict)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_tb2_no_thinking_and_reasoning_effort_payload(self) -> None:
+        from tokbench.cli import main as cli_main
+        from tokbench.compare import load_artifact
+
+        lock = threading.Lock()
+        captured_bodies: list[dict[str, Any]] = []
+
+        class CaptureHandler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, _format: str, *_args: Any) -> None:
+                return
+
+            def do_GET(self) -> None:
+                if self.path == "/v1/models":
+                    body = json.dumps({"object": "list", "data": [{"id": "ThinkModel"}]}).encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                self.send_response(404)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length", "0"))
+                req = json.loads(self.rfile.read(length).decode("utf-8"))
+                with lock:
+                    captured_bodies.append(req)
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                for idx in range(4):
+                    chunk = {
+                        "id": "cmpl-th",
+                        "choices": [{"index": 0, "delta": {"content": f"ok{idx} "}, "finish_reason": None}],
+                    }
+                    self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode())
+                    self.wfile.flush()
+                final = {
+                    "id": "cmpl-th",
+                    "choices": [{"index": 0, "delta": {}, "finish_reason": "length"}],
+                    "usage": {"prompt_tokens": 64, "completion_tokens": 4, "total_tokens": 68},
+                }
+                self.wfile.write(f"data: {json.dumps(final)}\n\n".encode())
+                self.wfile.write(b"data: [DONE]\n\n")
+                self.wfile.flush()
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), CaptureHandler)
+        url = f"http://127.0.0.1:{srv.server_address[1]}"
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                td_path = Path(td)
+                out1 = td_path / "no_think.json"
+                rc1 = cli_main([
+                    "run", url,
+                    "--scenario", "mixed-c4",
+                    "-c", "2",
+                    "--warmup", "0.2",
+                    "-d", "0.8",
+                    "--drain", "1.0",
+                    "--prompt-scale", "0.08",
+                    "--output-scale", "0.08",
+                    "--no-thinking",
+                    "--extra-body", '{"top_p": 0.9, "chat_template_kwargs": {"custom_flag": true}}',
+                    "--no-tui",
+                    "--no-color",
+                    "--no-save",
+                    "-o", str(out1),
+                    "-q",
+                ])
+                self.assertEqual(rc1, 0)
+                with lock:
+                    bodies1 = list(captured_bodies)
+                    captured_bodies.clear()
+                self.assertGreater(len(bodies1), 0)
+                for b in bodies1:
+                    self.assertEqual(b.get("top_p"), 0.9)
+                    ctk = b.get("chat_template_kwargs") or {}
+                    self.assertIs(ctk.get("custom_flag"), True)
+                    self.assertIs(ctk.get("enable_thinking"), False)
+                art1 = load_artifact(out1)
+                self.assertTrue(art1["config"]["no_thinking"])
+                self.assertIn("no-think", format_single_summary(art1, color=False))
+                self.assertIn("Thinking: OFF", render_html_report([art1]))
+
+                out2 = td_path / "effort_low.json"
+                rc2 = cli_main([
+                    "run", url,
+                    "--scenario", "mixed-c4",
+                    "-c", "2",
+                    "--warmup", "0.2",
+                    "-d", "0.8",
+                    "--drain", "1.0",
+                    "--prompt-scale", "0.08",
+                    "--output-scale", "0.08",
+                    "--reasoning-effort", "low",
+                    "--extra-body", '{"top_k": 40}',
+                    "--no-tui",
+                    "--no-color",
+                    "--no-save",
+                    "-o", str(out2),
+                    "-q",
+                ])
+                self.assertEqual(rc2, 0)
+                with lock:
+                    bodies2 = list(captured_bodies)
+                self.assertGreater(len(bodies2), 0)
+                for b in bodies2:
+                    self.assertEqual(b.get("top_k"), 40)
+                    self.assertEqual(b.get("reasoning_effort"), "low")
+                    ctk = b.get("chat_template_kwargs") or {}
+                    self.assertEqual(ctk.get("reasoning_effort"), "low")
+                art2 = load_artifact(out2)
+                self.assertEqual(art2["config"]["reasoning_effort"], "low")
+                self.assertIn("effort low", format_single_summary(art2, color=False))
+                self.assertIn("Effort: low", render_html_report([art2]))
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_tb2_open_trend_dashboard(self) -> None:
+        import os
+        from tokbench.cli import main as cli_main
+
+        def _make_trend_art(label: str, created_utc: str, out_s: float, ttft_p50: float, scen: str = "mixed-c32") -> dict[str, Any]:
+            st = {
+                "stage_name": "C=32",
+                "concurrency": 32,
+                "warmup_seconds": 5.0,
+                "measure_seconds": 30.0,
+                "throughput": {
+                    "in_window_output_tok_s": out_s,
+                    "in_window_prefill_tok_s": out_s * 4.0,
+                    "completed_requests_per_min": 90.0,
+                    "user_decode_tok_s": {"count": 30, "p10": 35.0, "p50": 52.0 + (out_s - 800.0) * 0.02, "p90": 68.0},
+                    "slo_goodput_pct": 94.5,
+                },
+                "latency": {
+                    "ttft_ms": {"count": 30, "p50": ttft_p50, "p90": ttft_p50 * 2.0, "p99": ttft_p50 * 3.1, "max": ttft_p50 * 3.8},
+                    "itl_ms": {"count": 300, "p50": 15.0, "p90": 25.0, "p99": 48.0, "max": 95.0},
+                    "burst_gap_ms": {"count": 250, "p50": 16.0, "p90": 28.0, "p99": 55.0, "max": 110.0},
+                    "stalls": {"gt_100ms": 3, "gt_250ms": 1, "gt_500ms": 0, "gt_1000ms": 0, "pct_decode_time_stalled_gt_250ms": 0.9},
+                    "itl_histogram": {"lt_20ms": 200, "20_50ms": 80, "50_100ms": 19, "100_250ms": 0, "250_500ms": 1, "500_1000ms": 0, "gt_1000ms": 0},
+                },
+                "comparability": {
+                    "completed_ok": 30, "errors": 0, "cancelled_at_shutdown": 0, "error_rate_pct": 0.0,
+                    "avg_prompt_tokens": 2048.0, "avg_completion_tokens": 256.0,
+                    "reported_cache_hit_pct": 30.0, "early_eos_pct": 5.0,
+                },
+                "sanity": {"checked_count": 30, "clean_pct": 100.0, "loop_count": 0, "garbled_count": 0, "empty_count": 0},
+                "by_class": {
+                    "interactive": {"completed": 30, "ttft_ms": {"p50": ttft_p50, "p99": ttft_p50 * 3.0}, "user_tok_s": {"p50": 52.0}},
+                },
+                "timeline": [{"t_s": 0, "output_tok_s": out_s, "prefill_tok_s": 3200, "active_requests": 30.0, "ttft_p50_ms": ttft_p50, "stalls_gt_250ms": 0}],
+                "telemetry": {"engine_detected": "flare"},
+                "client_diagnostics": [],
+            }
+            return {
+                "schema": "tokbench-v1",
+                "tool_version": "0.3.0",
+                "created_utc": created_utc,
+                "wall_elapsed_seconds": 35.0,
+                "meta": {"label": label, "engine_detected": "flare", "model": "TrendModel", "base_url": "http://127.0.0.1:8000/v1"},
+                "config": {"scenario_name": scen, "mode": "closed-loop", "seed": 42, "workload_fingerprint": f"fp_{label}"},
+                "stages": [st],
+                "primary": st,
+            }
+
+        prev_cwd = os.getcwd()
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                td_path = Path(td)
+                runs_dir = td_path / "tokbench-runs"
+                runs_dir.mkdir(parents=True, exist_ok=True)
+                p1 = runs_dir / "20261201-010000_run1.json"
+                p2 = runs_dir / "20261201-020000_run2.json"
+                p3 = runs_dir / "20261201-030000_run3.json"
+                p_other = runs_dir / "20261201-040000_soak.json"
+                p1.write_text(json.dumps(_make_trend_art("Nightly-1", "2026-12-01T01:00:00+00:00", 850.0, 240.0)), encoding="utf-8")
+                p2.write_text(json.dumps(_make_trend_art("Nightly-2", "2026-12-01T02:00:00+00:00", 1020.0, 195.0)), encoding="utf-8")
+                p3.write_text(json.dumps(_make_trend_art("Nightly-3", "2026-12-01T03:00:00+00:00", 1180.0, 160.0)), encoding="utf-8")
+                p_other.write_text(json.dumps(_make_trend_art("Soak-Other", "2026-12-01T04:00:00+00:00", 900.0, 210.0, scen="soak-5m")), encoding="utf-8")
+
+                out_trend = td_path / "trend_explicit.html"
+                rc = cli_main(["open", "--trend", str(p3), str(p1), str(p2), "--no-browser", "-o", str(out_trend)])
+                self.assertEqual(rc, 0)
+                html_t = out_trend.read_text(encoding="utf-8")
+                self.assertGreaterEqual(html_t.count("<svg"), 4)
+                self.assertIn("Chronological Run Ledger", html_t)
+                self.assertIn("Nightly-1", html_t)
+                self.assertIn("Nightly-2", html_t)
+                self.assertIn("Nightly-3", html_t)
+                self.assertIn("data-tip=", html_t)
+                self.assertIn("Copy Markdown", html_t)
+                self.assertIn("window.print()", html_t)
+                self.assertNotRegex(html_t, r"""(?:src|href)\s*=\s*["']https?://""")
+                self.assertNotIn("cdn.", html_t.lower())
+
+                # Verify auto-discovery with --scenario-filter excludes unrelated scenario
+                os.chdir(td_path)
+                try:
+                    out_filtered = td_path / "trend_filtered.html"
+                    rc2 = cli_main([
+                        "open", "--trend",
+                        "--scenario-filter", "mixed-c32",
+                        "--no-browser",
+                        "-o", str(out_filtered),
+                    ])
+                    self.assertEqual(rc2, 0)
+                    html_f = out_filtered.read_text(encoding="utf-8")
+                    self.assertIn("Nightly-1", html_f)
+                    self.assertIn("Nightly-3", html_f)
+                    self.assertNotIn("Soak-Other", html_f)
+                finally:
+                    os.chdir(prev_cwd)
+        finally:
+            os.chdir(prev_cwd)
+
+    def test_tb2_matrix_prefill_decode_and_kv_skip(self) -> None:
+        from tokbench.cli import main as cli_main
+        from tokbench.compare import load_artifact
+
+        lock = threading.Lock()
+        mstate: dict[str, int] = {
+            "prefill_tokens": 0,
+            "generated_tokens": 0,
+            "completed": 0,
+            "replay_gpu_ns": 0,
+            "active": 0,
+        }
+
+        class MatrixHandler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, _format: str, *_args: Any) -> None:
+                return
+
+            def do_GET(self) -> None:
+                if self.path == "/v1/models":
+                    body = json.dumps({
+                        "object": "list",
+                        "data": [{
+                            "id": "MatrixTestModel",
+                            "max_model_len": 8192,
+                            "flare": {"max_concurrency": 4},
+                        }],
+                    }).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                if self.path == "/metrics?format=json":
+                    with lock:
+                        snap = {
+                            "prefill_tokens": mstate["prefill_tokens"],
+                            "generated_tokens": mstate["generated_tokens"],
+                            "draft_steps": 0,
+                            "verify_steps": mstate["completed"],
+                            "verification_drafts": 0,
+                            "verification_rounds": mstate["completed"],
+                            "accepted_drafts": 0,
+                            "draft_rounds": mstate["completed"],
+                            "active": mstate["active"],
+                            "pending": 0,
+                            "completed": mstate["completed"],
+                            "failed": 0,
+                            "replay_gpu_ns": mstate["replay_gpu_ns"],
+                            "replay_readiness_wait_ns": 0,
+                            "reused_tokens": 0,
+                            "cached_pages": 120,
+                            "free_pages": 680,
+                            "total_pages": 1000,
+                            "page_tokens": 64,
+                            "host_hits": 0,
+                        }
+                    body = json.dumps(snap).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                self.send_response(404)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length", "0"))
+                req = json.loads(self.rfile.read(length).decode("utf-8"))
+                messages = req.get("messages") or []
+                total_chars = sum(len(str(m.get("content", ""))) for m in messages)
+                prompt_tokens = max(64, total_chars // 3)
+                out_toks = min(int(req.get("max_tokens", 16)), 10)
+                with lock:
+                    mstate["active"] += 1
+                try:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    time.sleep(0.012)
+                    for idx in range(out_toks):
+                        if idx > 0:
+                            time.sleep(0.002)
+                        ch = {
+                            "id": "cmpl-mat",
+                            "choices": [{"index": 0, "delta": {"content": f"m{idx} "}, "finish_reason": None}],
+                        }
+                        self.wfile.write(f"data: {json.dumps(ch)}\n\n".encode("utf-8"))
+                        self.wfile.flush()
+                    final = {
+                        "id": "cmpl-mat",
+                        "choices": [{"index": 0, "delta": {}, "finish_reason": "length"}],
+                        "usage": {
+                            "prompt_tokens": prompt_tokens,
+                            "completion_tokens": out_toks,
+                            "total_tokens": prompt_tokens + out_toks,
+                        },
+                    }
+                    self.wfile.write(f"data: {json.dumps(final)}\n\n".encode("utf-8"))
+                    self.wfile.write(b"data: [DONE]\n\n")
+                    self.wfile.flush()
+                    with lock:
+                        mstate["prefill_tokens"] += prompt_tokens
+                        mstate["generated_tokens"] += out_toks
+                        mstate["completed"] += 1
+                        mstate["replay_gpu_ns"] += 18_000_000
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    pass
+                finally:
+                    with lock:
+                        mstate["active"] = max(0, mstate["active"] - 1)
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), MatrixHandler)
+        url = f"http://127.0.0.1:{srv.server_address[1]}"
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                td_path = Path(td)
+
+                # 1. Full 2-phase matrix with max_model_len + max_concurrency auto-skipping
+                full_json = td_path / "matrix_full.json"
+                rc = cli_main([
+                    "matrix", url,
+                    "-c", "1,2,8",
+                    "--contexts", "0k,1k,16k",
+                    "--max-tokens", "64",
+                    "--kv-budget", "12000",
+                    "--warmup", "0.1",
+                    "-d", "0.5",
+                    "--drain", "1.0",
+                    "--no-tui", "--no-color", "--no-save",
+                    "-o", str(full_json),
+                    "-q",
+                ])
+                self.assertEqual(rc, 0)
+                art = load_artifact(full_json)
+                mat = art.get("matrix")
+                self.assertIsInstance(mat, dict)
+                self.assertEqual(mat["concurrencies"], [1, 2, 8])
+                self.assertEqual(mat["contexts"], [0, 1024, 16384])
+                self.assertEqual(mat["context_labels"], ["0K", "1K", "16K"])
+                self.assertEqual(mat["max_tokens"], 64)
+                self.assertEqual(mat["kv_budget_tokens"], 12000)
+                self.assertEqual(mat["max_model_len"], 8192)
+                self.assertFalse(mat["prefill_only"])
+                self.assertFalse(mat["decode_only"])
+
+                pf_by_lbl = {r["context_label"]: r for r in mat["prefill_rows"]}
+                self.assertEqual(pf_by_lbl["0K"]["status"], "ok")
+                self.assertGreater(pf_by_lbl["0K"]["prefill_tok_s"], 0.0)
+                self.assertIsNotNone(pf_by_lbl["0K"]["server_prefill_tok_s"])
+                self.assertEqual(pf_by_lbl["1K"]["status"], "ok")
+                self.assertGreater(pf_by_lbl["1K"]["prefill_tok_s"], 0.0)
+                self.assertEqual(pf_by_lbl["16K"]["status"], "skipped")
+                self.assertEqual(pf_by_lbl["16K"]["skip_reason"], "max_model_len")
+
+                dec_by_key = {(c["context_label"], c["concurrency"]): c for c in mat["decode_cells"]}
+                for ok_key in (("0K", 1), ("0K", 2), ("1K", 1), ("1K", 2)):
+                    self.assertEqual(dec_by_key[ok_key]["status"], "ok", f"expected ok for {ok_key}")
+                    self.assertGreater(dec_by_key[ok_key]["output_tok_s"], 0.0)
+                self.assertEqual(dec_by_key[("0K", 8)]["status"], "skipped")
+                self.assertEqual(dec_by_key[("0K", 8)]["skip_reason"], "max_concurrency")
+                self.assertEqual(dec_by_key[("1K", 8)]["status"], "skipped")
+                self.assertEqual(dec_by_key[("1K", 8)]["skip_reason"], "max_concurrency")
+                for c_val in (1, 2, 8):
+                    self.assertEqual(dec_by_key[("16K", c_val)]["status"], "skipped")
+                    self.assertEqual(dec_by_key[("16K", c_val)]["skip_reason"], "max_model_len")
+
+                peaks = mat["peaks"]
+                self.assertGreater(peaks["single_user_decode_tok_s"], 0.0)
+                self.assertIn(peaks["single_user_context"], ("0K", "1K"))
+                self.assertGreater(peaks["aggregate_decode_tok_s"], 0.0)
+                self.assertIsNotNone(peaks["aggregate_cell"])
+                self.assertGreater(peaks["cold_prefill_tok_s"], 0.0)
+                self.assertIn(peaks["cold_prefill_context"], ("0K", "1K"))
+
+                summary_txt = format_single_summary(art, color=False, width=108)
+                self.assertIn("Pure Cold Prefill Speed", summary_txt)
+                self.assertIn("Pure Sustained Decode Matrix", summary_txt)
+                self.assertIn("SKIP", summary_txt)
+                self.assertIn("Peak C=1", summary_txt)
+                self.assertIn("Peak Agg", summary_txt)
+
+                html_out = render_html_report([art])
+                self.assertIn('id="matrix"', html_out)
+                self.assertIn("Decode Throughput Heatmap", html_out)
+                self.assertIn("Pure Cold Prefill Speed", html_out)
+                self.assertIn("Decode Scaling Curves", html_out)
+                self.assertNotRegex(html_out, r"""(?:src|href)\s*=\s*["']https?://""")
+                self.assertNotIn("cdn.", html_out.lower())
+
+                # 2. --decode-only + tight --kv-budget triggering kv_cap skip on 1K@C=2
+                kv_json = td_path / "matrix_kv_cap.json"
+                rc_kv = cli_main([
+                    "matrix", url,
+                    "-c", "1,2",
+                    "--contexts", "0k,1k",
+                    "--max-tokens", "64",
+                    "--kv-budget", "1800",
+                    "--decode-only",
+                    "--warmup", "0.08",
+                    "-d", "0.35",
+                    "--drain", "0.8",
+                    "--no-tui", "--no-color", "--no-save",
+                    "-o", str(kv_json),
+                    "-q",
+                ])
+                self.assertEqual(rc_kv, 0)
+                kv_art = load_artifact(kv_json)
+                kv_mat = kv_art["matrix"]
+                self.assertTrue(kv_mat["decode_only"])
+                self.assertEqual(kv_mat["prefill_rows"], [])
+                kv_cells = {(c["context_label"], c["concurrency"]): c for c in kv_mat["decode_cells"]}
+                self.assertEqual(kv_cells[("0K", 1)]["status"], "ok")
+                self.assertEqual(kv_cells[("0K", 2)]["status"], "ok")
+                self.assertEqual(kv_cells[("1K", 1)]["status"], "ok")
+                self.assertEqual(kv_cells[("1K", 2)]["status"], "skipped")
+                self.assertEqual(kv_cells[("1K", 2)]["skip_reason"], "kv_cap")
+
+                # 3. --prefill-only with 0 decode cells must render summary + HTML cleanly without KeyError
+                pf_json = td_path / "matrix_prefill_only.json"
+                rc_pf = cli_main([
+                    "matrix", url,
+                    "-c", "1,2",
+                    "--contexts", "0k,1k,16k",
+                    "--prefill-only",
+                    "--no-tui", "--no-color", "--no-save",
+                    "-o", str(pf_json),
+                    "-q",
+                ])
+                self.assertEqual(rc_pf, 0)
+                pf_art = load_artifact(pf_json)
+                pf_mat = pf_art["matrix"]
+                self.assertTrue(pf_mat["prefill_only"])
+                self.assertEqual(pf_mat["decode_cells"], [])
+                self.assertEqual(pf_art["stages"], [])
+                pf_summary = format_single_summary(pf_art, color=False, width=100)
+                self.assertIn("Pure Cold Prefill Speed", pf_summary)
+                self.assertIn("SKIP (max_model_len)", pf_summary)
+                pf_html = render_html_report([pf_art])
+                self.assertIn('id="matrix"', pf_html)
+                self.assertIn("Pure Cold Prefill Speed", pf_html)
+                self.assertNotRegex(pf_html, r"""(?:src|href)\s*=\s*["']https?://""")
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_tb2_matrix_ab_comparison(self) -> None:
+        from tokbench.compare import load_artifact
+
+        fast_state = _MockServerState(
+            is_flare=True,
+            model_id="MatrixABModel",
+            ttft_s=0.010,
+            itl_s=0.002,
+        )
+        slow_state = _MockServerState(
+            is_flare=True,
+            model_id="MatrixABModel",
+            ttft_s=0.030,
+            itl_s=0.006,
+        )
+        fast_srv, fast_url = _start_mock_server(fast_state)
+        slow_srv, slow_url = _start_mock_server(slow_state)
+        try:
+            scen = load_scenario("matrix-quick")
+            art_a = run_benchmark(
+                base_url=slow_url,
+                scenario=scen,
+                label="Matrix-Base",
+                matrix_concurrencies=[1, 2],
+                matrix_contexts=[0, 1024],
+                matrix_max_tokens=32,
+                warmup_override=0.08,
+                duration_override=0.4,
+                drain_override=0.8,
+                seed=11,
+            )
+            art_b = run_benchmark(
+                base_url=fast_url,
+                scenario=scen,
+                label="Matrix-Fast",
+                matrix_concurrencies=[1, 2],
+                matrix_contexts=[0, 1024],
+                matrix_max_tokens=32,
+                warmup_override=0.08,
+                duration_override=0.4,
+                drain_override=0.8,
+                seed=11,
+            )
+            with tempfile.TemporaryDirectory() as td:
+                pa = Path(td) / "mat_a.json"
+                pb = Path(td) / "mat_b.json"
+                pa.write_text(json.dumps(art_a), encoding="utf-8")
+                pb.write_text(json.dumps(art_b), encoding="utf-8")
+                la = load_artifact(pa)
+                lb = load_artifact(pb)
+
+                cmp_txt = format_comparison([la, lb], color=False, width=108)
+                self.assertIn("Peak C=1 Decode (tok/s)", cmp_txt)
+                self.assertIn("Peak Aggregate Decode (tok/s)", cmp_txt)
+                self.assertIn("Peak Cold Prefill (tok/s)", cmp_txt)
+                self.assertIn("Matrix Cell-by-Cell Comparison", cmp_txt)
+                self.assertIn("[Matrix 0K@C=1] Out tok/s", cmp_txt)
+                self.assertIn("[Matrix 1K@C=2] Out tok/s", cmp_txt)
+                self.assertIn("%", cmp_txt)
+
+                cmp_md = format_comparison([la, lb], markdown=True)
+                self.assertIn("| Peak C=1 Decode (tok/s) |", cmp_md)
+                self.assertIn("| Peak Aggregate Decode (tok/s) |", cmp_md)
+                self.assertIn("| Peak Cold Prefill (tok/s) |", cmp_md)
+                self.assertIn("| [Matrix 0K@C=1] Out tok/s |", cmp_md)
+
+                html_cmp = render_html_report([la, lb])
+                self.assertIn('id="matrix"', html_cmp)
+                self.assertIn("Pure Prefill &amp; Decode Matrix Comparison", html_cmp)
+                self.assertIn("Cell-by-Cell Decode Matrix Delta", html_cmp)
+                self.assertIn("Decode Throughput Heatmap", html_cmp)
+                self.assertIn("Pure Cold Prefill Speed", html_cmp)
+                self.assertIn("Decode Scaling Curves", html_cmp)
+                self.assertNotRegex(html_cmp, r"""(?:src|href)\s*=\s*["']https?://""")
+                self.assertNotIn("cdn.", html_cmp.lower())
+        finally:
+            fast_srv.shutdown()
+            slow_srv.shutdown()
+            fast_srv.server_close()
+            slow_srv.server_close()
+
+    def test_tb2_launcher_tabs_and_grouped_scenarios(self) -> None:
+        from tokbench.scenarios import (
+            CAPABILITY_SCENARIOS,
+            CORE_SCENARIOS,
+            SCENARIOS,
+            get_scenario_groups,
+            get_scenario_tab_names,
+            list_scenarios_summary,
+        )
+        from tokbench.tui import ansi_visible_len
+        from tokbench.tui_launcher import LaunchConfig, render_launcher_frame
+
+        # 1. Complete, non-overlapping partition of all built-in scenarios
+        groups = get_scenario_groups()
+        self.assertEqual([gid for gid, _title, _names in groups], ["core", "capabilities", "more"])
+        flat_names = [n for _gid, _title, names in groups for n in names]
+        self.assertEqual(len(flat_names), len(set(flat_names)))
+        self.assertEqual(set(flat_names), set(SCENARIOS.keys()))
+        self.assertEqual(len(CORE_SCENARIOS), 11)
+        self.assertEqual(len(CAPABILITY_SCENARIOS), 6)
+
+        core_tab = get_scenario_tab_names("core")
+        caps_tab = get_scenario_tab_names("capabilities")
+        all_tab = get_scenario_tab_names("all")
+        self.assertEqual(core_tab, list(CORE_SCENARIOS))
+        self.assertEqual(caps_tab, list(CAPABILITY_SCENARIOS))
+        self.assertEqual(len(all_tab), len(SCENARIOS))
+        self.assertEqual(all_tab[: len(core_tab)], core_tab)
+        self.assertEqual(all_tab[len(core_tab) : len(core_tab) + len(caps_tab)], caps_tab)
+
+        # 2. Launcher renders all 3 tabs cleanly at narrow, medium, and wide widths
+        probe = {"status": "online", "engine": "flare", "model": "TestModel", "max_concurrency": 32}
+        n_core = len(core_tab)
+        n_caps = len(caps_tab)
+        n_all = len(all_tab)
+        for tab_id, names, expected_wide, expected_narrow in (
+            ("core", core_tab, f"[Core ({n_core})]", f"[Core({n_core})]"),
+            ("capabilities", caps_tab, f"[Capabilities ({n_caps})]", f"[Caps({n_caps})]"),
+            ("all", all_tab, f"[All ({n_all})]", f"[All({n_all})]"),
+        ):
+            cfg = LaunchConfig(action="run", base_url="http://127.0.0.1:8000", scenario=names[0])
+            for w, h in ((54, 28), (60, 30), (78, 34), (108, 38)):
+                frame = render_launcher_frame(
+                    scenario_names=names,
+                    selected_idx=0,
+                    cfg=cfg,
+                    probe_state=probe,
+                    recent_runs=[],
+                    width=w,
+                    height=h,
+                    active_tab=tab_id,
+                )
+                f_lines = frame.splitlines()
+                self.assertLessEqual(len(f_lines), h - 1)
+                for ln in f_lines:
+                    self.assertLessEqual(ansi_visible_len(ln), w)
+                plain = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", frame)
+                self.assertIn(expected_narrow if w < 78 else expected_wide, plain)
+                self.assertIn(names[0], plain)
+
+        # 3. Grouped summary text & CLI `scenarios` output cover all 3 headings and all built-in names
+        n_more = len(SCENARIOS) - n_core - n_caps
+        summary = list_scenarios_summary()
+        for heading in (
+            f"=== Core Everyday ({n_core}) ===",
+            f"=== Capabilities & Resilience ({n_caps}) ===",
+            f"=== Sizing & Specialty Sweeps ({n_more}) ===",
+        ):
+            self.assertIn(heading, summary)
+
+        proc = subprocess.run(
+            [sys.executable, str(ROOT / "tokbench.py"), "scenarios"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        for heading in (
+            f"=== Core Everyday ({n_core}) ===",
+            f"=== Capabilities & Resilience ({n_caps}) ===",
+            f"=== Sizing & Specialty Sweeps ({n_more}) ===",
+        ):
+            self.assertIn(heading, proc.stdout)
+        for name in SCENARIOS:
+            self.assertIn(name, proc.stdout)
+
+    def test_tb2_summary_and_compare_phone_terminal_widths(self) -> None:
+        from tokbench.compare import format_baseline_delta, format_comparison, format_single_summary
+        from tokbench.tui import ansi_visible_len
+
+        art = {
+            "schema": "tokbench.run.v1",
+            "wall_elapsed_seconds": 91.73,
+            "meta": {
+                "label": "flare:DeepSeek-V4.1-Flash",
+                "model": "DeepSeek-V4.1-Flash",
+                "engine_detected": "flare",
+                "base_url": "http://192.168.0.213:8002/v1",
+            },
+            "config": {
+                "scenario_name": "tool-calling",
+                "mode": "closed-loop",
+                "seed": 42,
+                "workload_fingerprint": "fb8f13adc533bcbc",
+                "duration_seconds": 75.0,
+            },
+            "stages": [],
+            "primary": {
+                "stage_name": "C=24",
+                "concurrency": 24,
+                "measure_seconds": 75.0,
+                "throughput": {
+                    "in_window_output_tok_s": 1193.0,
+                    "in_window_prefill_tok_s": 9028.0,
+                    "in_window_uncached_prefill_tok_s": 8160.0,
+                    "completed_requests_per_min": 320.0,
+                    "slo_goodput_pct": 93.2,
+                    "user_decode_tok_s": {"p10": 60.4, "p50": 103.7},
+                },
+                "latency": {
+                    "avg_tpot_ms": 11.0,
+                    "ttft_ms": {"p50": 1810.8, "p90": 2557.9, "p99": 4591.2, "max": 5954.8},
+                    "itl_ms": {"p50": 23.2, "p90": 85.6, "p99": 150.9, "max": 366.1},
+                    "burst_gap_ms": {"count": 400, "p50": 23.2, "p90": 85.6, "p99": 150.9, "max": 366.1},
+                    "stalls": {
+                        "gt_100ms": 1143,
+                        "gt_250ms": 23,
+                        "gt_500ms": 0,
+                        "gt_1000ms": 0,
+                        "pct_decode_time_stalled_gt_250ms": 0.7,
+                    },
+                },
+                "reasoning": {
+                    "reasoning_request_count": 400,
+                    "ttfa_ms": {"count": 268, "p50": 3205.1, "p99": 7287.8},
+                    "think_pct": {"p50": 69.5},
+                },
+                "comparability": {
+                    "completed_ok": 400,
+                    "errors": 0,
+                    "error_rate_pct": 0.0,
+                    "cancelled_at_shutdown": 0,
+                    "dispatched_in_window": 400,
+                    "avg_prompt_tokens": 1700.0,
+                    "avg_completion_tokens": 223.0,
+                    "reported_cache_hit_pct": 9.9,
+                    "early_eos_pct": 66.8,
+                },
+                "sanity": {
+                    "checked_count": 400,
+                    "clean_pct": 100.0,
+                    "loop_count": 0,
+                    "garbled_count": 0,
+                    "empty_count": 0,
+                    "tool_checked": 268,
+                    "tool_valid_pct": 100.0,
+                },
+                "by_class": {
+                    "interactive": {
+                        "completed": 132,
+                        "avg_prompt_tokens": 719,
+                        "avg_completion_tokens": 187,
+                        "cache_hit_pct": 5.8,
+                        "user_tok_s": {"p50": 64.8},
+                        "ttft_ms": {"p50": 1517.8, "p99": 2364.1},
+                        "itl_ms": {"p50": 22.4, "p99": 136.7},
+                        "burst_gap_ms": {"count": 132, "p50": 22.4, "p99": 136.7},
+                    },
+                    "tool_calling": {
+                        "completed": 268,
+                        "avg_prompt_tokens": 2183,
+                        "avg_completion_tokens": 240,
+                        "cache_hit_pct": 10.6,
+                        "user_tok_s": {"p50": 115.8},
+                        "ttft_ms": {"p50": 1956.5, "p99": 4860.6},
+                        "itl_ms": {"p50": 23.8, "p99": 164.3},
+                        "burst_gap_ms": {"count": 268, "p50": 23.8, "p99": 164.3},
+                    },
+                },
+                "telemetry": {
+                    "engine_detected": "flare",
+                    "summary": {
+                        "avg_active_slots": 23.3,
+                        "max_active_slots": 24,
+                        "avg_pending_queue": 0.0,
+                        "max_pending_queue": 0,
+                        "gpu_busy_pct": 93.9,
+                        "ple_readiness_wait_pct_of_gpu": 2.7,
+                        "ple_readiness_wait_pct_of_wall": 2.49,
+                        "server_generated_tok_s": 1192.5,
+                        "avg_batch_per_verify_step": 12.8,
+                        "draft_acceptance_rate": 0.777,
+                        "tokens_per_verify_round": 3.7,
+                        "avg_kv_allocated_pct": 98.2,
+                        "peak_kv_allocated_pct": 99.5,
+                        "avg_kv_cached_tail_pct": 16.1,
+                        "total_kv_token_capacity": 17_020_000,
+                        "prefix_reuse_pct": 9.9,
+                        "host_hits": 0,
+                    },
+                    "diagnostics": [
+                        {
+                            "severity": "info",
+                            "area": "healthy",
+                            "message": "No Helios internal bottleneck flagged: GPU busy=93.9%, PLE wait=2.7% of GPU.",
+                        }
+                    ],
+                },
+                "client_diagnostics": [
+                    {
+                        "severity": "info",
+                        "area": "early_eos",
+                        "message": "66.8% of requests stopped before max_tokens. Verify matching avg output tokens.",
+                    }
+                ],
+            },
+        }
+        art["stages"] = [art["primary"]]
+
+        for w in (48, 60, 76, 140):
+            cap = min(w, 76)
+            for use_col in (False, True):
+                out = format_single_summary(art, color=use_col, width=w)
+                for ln in out.splitlines():
+                    self.assertLessEqual(ansi_visible_len(ln), cap, f"single w={w} overflow: {ln!r}")
+                delta_out, passed = format_baseline_delta(art, art, max_regression_pct=5.0, color=use_col, width=w)
+                self.assertTrue(passed)
+                for ln in delta_out.splitlines():
+                    self.assertLessEqual(ansi_visible_len(ln), cap, f"delta w={w} overflow: {ln!r}")
+
+            cmp_cap = min(w, 86)
+            cmp_out = format_comparison([art, art], color=False, width=w)
+            for ln in cmp_out.splitlines():
+                self.assertLessEqual(ansi_visible_len(ln), cmp_cap, f"compare w={w} overflow: {ln!r}")
+
+    def test_tb2_random_mix_fluctuating_concurrency_and_seed_repeatability(self) -> None:
+        from tokbench.engine import ConcurrencyWave
+
+        # 1. ConcurrencyWave stays strictly within [C/2, C], fluctuates, and is 100% deterministic by seed
+        w1 = ConcurrencyWave(min_c=4, max_c=8, seed=42, dwell_seconds=(0.3, 0.6))
+        w2 = ConcurrencyWave(min_c=4, max_c=8, seed=42, dwell_seconds=(0.3, 0.6))
+        w_other = ConcurrencyWave(min_c=4, max_c=8, seed=99, dwell_seconds=(0.3, 0.6))
+        ts = [i * 0.25 for i in range(40)]
+        seq1 = [w1.target_at(t) for t in ts]
+        seq2 = [w2.target_at(t) for t in ts]
+        seq_other = [w_other.target_at(t) for t in ts]
+        self.assertEqual(seq1, seq2)
+        self.assertNotEqual(seq1, seq_other)
+        self.assertTrue(all(4 <= c <= 8 for c in seq1))
+        self.assertGreaterEqual(len(set(seq1)), 3)
+
+        # 2. End-to-end random-mix across both threads & async transports with -c 8 and fast dwell
+        sc = load_scenario("random-mix")
+        sc["fluctuate_dwell_seconds"] = [0.25, 0.45]
+        sc["stagger_seconds"] = 0.0
+        state = _MockServerState(is_flare=True, model_id="RandomModel", ttft_s=0.01, itl_s=0.003)
+        srv, url = _start_mock_server(state)
+        try:
+            art_t1 = run_benchmark(
+                base_url=url,
+                scenario=sc,
+                label="rand-threads-1",
+                concurrency_override=8,
+                warmup_override=0.15,
+                duration_override=1.2,
+                drain_override=1.0,
+                prompt_scale=0.05,
+                output_scale=0.08,
+                seed=42,
+                transport="threads",
+            )
+            art_t2 = run_benchmark(
+                base_url=url,
+                scenario=sc,
+                label="rand-threads-2",
+                concurrency_override=8,
+                warmup_override=0.15,
+                duration_override=1.2,
+                drain_override=1.0,
+                prompt_scale=0.05,
+                output_scale=0.08,
+                seed=42,
+                transport="threads",
+            )
+            art_a = run_benchmark(
+                base_url=url,
+                scenario=sc,
+                label="rand-async",
+                concurrency_override=8,
+                warmup_override=0.15,
+                duration_override=1.2,
+                drain_override=1.0,
+                prompt_scale=0.05,
+                output_scale=0.08,
+                seed=42,
+                transport="async",
+            )
+            # Identical seed + C yields identical workload_fingerprint and C=4-8 stage label
+            self.assertEqual(art_t1["config"]["workload_fingerprint"], art_t2["config"]["workload_fingerprint"])
+            self.assertEqual(art_t1["config"]["min_concurrency"], 4)
+            self.assertTrue(art_t1["config"]["random_class_per_request"])
+            self.assertEqual(art_t1["primary"]["stage_name"], "C=4-8")
+            self.assertEqual(art_a["primary"]["stage_name"], "C=4-8")
+
+            for art in (art_t1, art_a):
+                self.assertEqual(art["primary"]["comparability"]["errors"], 0)
+                self.assertGreater(art["primary"]["comparability"]["completed_ok"], 0)
+                # Random class rolling produces a genuine mix of distinct traffic classes
+                self.assertGreaterEqual(len(art["primary"]["by_class"]), 3)
+                # Active streams never exceed C=8
+                for pt in art["primary"].get("timeline") or []:
+                    self.assertLessEqual(pt["active_requests"], 8.1)
+                txt = format_single_summary(art, color=False, width=76)
+                self.assertIn("random-mix", txt)
+                self.assertIn("C=4-8", txt)
+        finally:
+            srv.shutdown()
+            srv.server_close()
 
 
 if __name__ == "__main__":

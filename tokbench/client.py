@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import http.client
 import json
+import socket
 import ssl
 import threading
 import time
@@ -122,10 +123,12 @@ class RequestRecord:
     first_token_perf: float | None = None
     finished_perf: float = 0.0
 
-    status: str = "ok"  # "ok" | "cancelled_shutdown" | "http_error" | "client_error"
+    status: str = "ok"  # "ok" | "cancelled_shutdown" | "client_aborted" | "http_error" | "client_error"
     http_status: int | None = None
     error_message: str | None = None
     finish_reason: str | None = None
+    client_aborted: bool = False
+    abort_phase: str | None = None  # "prefill" | "decode" | None
 
     prompt_tokens: int | None = None
     completion_tokens: int | None = None
@@ -514,6 +517,8 @@ class OpenAISSEClient:
         capture_text: bool = False,
         scheduled_perf: float | None = None,
         is_cooldown: bool = False,
+        abort_after_ms: float | None = None,
+        abort_after_chunks: int | None = None,
     ) -> RequestRecord:
         with self._lock:
             use_stream_opts = self._include_stream_options
@@ -527,6 +532,8 @@ class OpenAISSEClient:
             capture_text=capture_text,
             scheduled_perf=scheduled_perf,
             is_cooldown=is_cooldown,
+            abort_after_ms=abort_after_ms,
+            abort_after_chunks=abort_after_chunks,
         )
 
         # Graceful automatic fallback if a server rejects `stream_options` (any 400/422 mentions or generic unknown field).
@@ -549,6 +556,8 @@ class OpenAISSEClient:
                 capture_text=capture_text,
                 scheduled_perf=scheduled_perf,
                 is_cooldown=is_cooldown,
+                abort_after_ms=abort_after_ms,
+                abort_after_chunks=abort_after_chunks,
             )
 
         return rec
@@ -564,12 +573,26 @@ class OpenAISSEClient:
         capture_text: bool = False,
         scheduled_perf: float | None = None,
         is_cooldown: bool = False,
+        abort_after_ms: float | None = None,
+        abort_after_chunks: int | None = None,
     ) -> RequestRecord:
         payload = json.dumps(
             self._build_payload(model, req, with_stream_options=with_stream_options),
             ensure_ascii=False,
             separators=(",", ":"),
         ).encode("utf-8")
+
+        abort_ms: float | None = (
+            float(abort_after_ms)
+            if (abort_after_ms is not None and float(abort_after_ms) > 0.0)
+            else None
+        )
+        abort_chunks: int | None = (
+            int(abort_after_chunks)
+            if (abort_after_chunks is not None and int(abort_after_chunks) > 0)
+            else None
+        )
+        abort_deadline: float | None = None
 
         record = RequestRecord(
             request_id=req.request_id,
@@ -593,6 +616,7 @@ class OpenAISSEClient:
 
         headers = self._headers(json_body=True, keep_alive=self.keep_alive)
         conn, reused = self._acquire_connection()
+        resp: http.client.HTTPResponse | None = None
         keep_conn = False
         saw_token_ids = False
         saw_done = False
@@ -601,8 +625,23 @@ class OpenAISSEClient:
         content_len = 0
         reasoning_len = 0
         tool_calls_acc: dict[int, dict[str, Any]] = {}
+
+        def _finish_client_abort(phase: str) -> RequestRecord:
+            record.status = "client_aborted"
+            record.client_aborted = True
+            record.abort_phase = phase
+            record.finished_perf = time.perf_counter()
+            if capture_text:
+                record.assistant_content = "".join(content_parts)
+                record.assistant_reasoning = "".join(reasoning_parts)
+            if tool_calls_acc:
+                record.tool_calls = [tool_calls_acc[k] for k in sorted(tool_calls_acc)]
+            if record.completion_tokens is None:
+                record.completion_tokens = sum(e.raw_token_count for e in record.events)
+                record.token_count_source = "token_ids" if saw_token_ids else "estimated_chunks"
+            return record
+
         try:
-            resp: http.client.HTTPResponse | None = None
             for _attempt in range(2):
                 if cancel_event.is_set():
                     record.status = "cancelled_shutdown"
@@ -614,7 +653,17 @@ class OpenAISSEClient:
                     if conn.sock is None:
                         conn.connect()
                     record.sent_perf = time.perf_counter()
+                    abort_deadline = (
+                        (record.sent_perf + abort_ms / 1000.0)
+                        if abort_ms is not None
+                        else None
+                    )
                     conn.request("POST", self.chat_path, body=payload, headers=headers)
+                    if abort_deadline is not None and conn.sock is not None:
+                        rem_s = abort_deadline - time.perf_counter()
+                        if rem_s <= 0.0:
+                            return _finish_client_abort("prefill")
+                        conn.sock.settimeout(min(self.timeout_seconds, max(0.01, rem_s)))
                     resp = conn.getresponse()
                     break
                 except _STALE_CONN_ERRORS:
@@ -648,6 +697,14 @@ class OpenAISSEClient:
                     record.status = "cancelled_shutdown"
                     record.finished_perf = time.perf_counter()
                     return record
+
+                if abort_deadline is not None:
+                    rem_s = abort_deadline - time.perf_counter()
+                    if rem_s <= 0.0:
+                        phase = "prefill" if record.first_token_perf is None else "decode"
+                        return _finish_client_abort(phase)
+                    if conn.sock is not None:
+                        conn.sock.settimeout(min(self.timeout_seconds, max(0.005, rem_s)))
 
                 raw_line = resp.readline()
                 if not raw_line:
@@ -766,6 +823,10 @@ class OpenAISSEClient:
                             record.events.append(StreamEvent(t_perf=now, raw_token_count=raw_count, is_reasoning=is_reasoning))
                             if on_token is not None:
                                 on_token(raw_count, is_reasoning)
+                            if abort_chunks is not None and len(record.events) >= abort_chunks:
+                                return _finish_client_abort("decode")
+                            if abort_deadline is not None and time.perf_counter() >= abort_deadline:
+                                return _finish_client_abort("decode")
 
             record.finished_perf = time.perf_counter()
             if capture_text:
@@ -791,9 +852,30 @@ class OpenAISSEClient:
                 record.status = "client_error"
                 record.error_message = "Truncated SSE stream (EOF before [DONE] / finish_reason)"
 
+            if abort_deadline is not None and conn.sock is not None:
+                try:
+                    conn.sock.settimeout(self.timeout_seconds)
+                except OSError:
+                    pass
+
             if record.status == "ok":
                 keep_conn = self._drain_response_for_reuse(conn, resp, cancel_event)
 
+            return record
+        except (socket.timeout, TimeoutError) as exc:
+            if cancel_event.is_set():
+                record.finished_perf = time.perf_counter()
+                record.status = "cancelled_shutdown"
+                return record
+            if abort_deadline is not None and (
+                time.perf_counter() >= abort_deadline - 0.015
+                or (abort_ms is not None and (abort_ms / 1000.0) <= self.timeout_seconds)
+            ):
+                phase = "prefill" if record.first_token_perf is None else "decode"
+                return _finish_client_abort(phase)
+            record.finished_perf = time.perf_counter()
+            record.status = "client_error"
+            record.error_message = f"{type(exc).__name__}: {exc}"[:300]
             return record
         except Exception as exc:
             record.finished_perf = time.perf_counter()
@@ -806,4 +888,9 @@ class OpenAISSEClient:
         finally:
             if tool_calls_acc and not record.tool_calls:
                 record.tool_calls = [tool_calls_acc[k] for k in sorted(tool_calls_acc)]
+            if not keep_conn and resp is not None:
+                try:
+                    resp.close()
+                except Exception:
+                    pass
             self._release_connection(conn, keep=keep_conn)

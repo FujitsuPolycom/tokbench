@@ -15,6 +15,7 @@ import re
 import shutil
 import statistics
 import sys
+import textwrap
 import threading
 import time
 from dataclasses import dataclass
@@ -63,6 +64,57 @@ _CLASS_TAG = {
     "doc_large": ("DocL", _MAGENTA),
     "replay": ("Trce", _WHITE),
 }
+
+_CLASS_SHORT_LEGEND = {
+    "interactive": "Q&A",
+    "agentic_multiturn": "agent",
+    "heavy_prefill": "prefill",
+    "long_decode": "gen",
+    "structured_json": "JSON",
+    "tool_calling": "tool",
+    "vision": "img",
+    "doc_small": "sm-doc",
+    "doc_medium": "med-doc",
+    "doc_large": "lg-doc",
+    "replay": "trace",
+}
+
+_CLASS_DETAIL_DESC = {
+    "interactive": "short Q&A chat prompts",
+    "agentic_multiturn": "multi-turn coding agents reusing prefixes",
+    "heavy_prefill": "large cold prompts (heavy prefill load)",
+    "long_decode": "sustained long-output decode streams",
+    "structured_json": "strict JSON-Schema constrained outputs",
+    "tool_calling": "required OpenAI function/tool calls",
+    "vision": "multimodal PNG image + text prompts",
+    "doc_small": "small cold docs/rules/configs (0% cache)",
+    "doc_medium": "medium cold reports/logs (0% cache)",
+    "doc_large": "large cold JSON/log bundles (0% cache)",
+    "replay": "prompts replayed from trace file",
+}
+
+
+def _fmt_tok_k(n: int) -> str:
+    if n >= 1000:
+        if n % 1000 == 0:
+            return f"{n // 1000}K"
+        return f"{n / 1000.0:.1f}K"
+    return str(n)
+
+
+def _describe_phase(phase: str) -> str:
+    p = phase.lower()
+    if "warmup" in p:
+        return f"{phase.upper()} — warming server & caches before timing starts"
+    if "measure" in p:
+        return f"{phase.upper()} — steady-state timing window (metrics count now)"
+    if "drain" in p:
+        return f"{phase.upper()} — finishing in-flight requests cleanly"
+    if "prefill" in p:
+        return f"{phase.upper()} — pure cold prompt prefill speed (max_tokens=1)"
+    if "decode" in p:
+        return f"{phase.upper()} — pure sustained decode throughput cell"
+    return f"{phase.upper()} — preparing workload"
 
 
 def strip_ansi(text: str) -> str:
@@ -172,9 +224,12 @@ class LiveMonitor:
         enable_render: bool = True,
         refresh_hz: float = 5.0,
         stop_event: threading.Event | None = None,
+        scenario_description: str = "",
+        class_specs: list[dict[str, Any]] | None = None,
     ) -> None:
         self.title = title
         self.scenario_name = scenario_name
+        self.scenario_description = str(scenario_description or "").strip()
         self.model = model
         self.concurrency = max(1, concurrency)
         self.mode = mode
@@ -183,6 +238,12 @@ class LiveMonitor:
         self.refresh_interval = 1.0 / max(1.0, refresh_hz)
         self.stop_event = stop_event
         self._stopping_early = False
+        self.show_details = False
+        self._class_specs: dict[str, dict[str, Any]] = {}
+        if isinstance(class_specs, list):
+            for cspec in class_specs:
+                if isinstance(cspec, dict) and cspec.get("name"):
+                    self._class_specs[str(cspec["name"])] = dict(cspec)
         self._stdin_fd: int | None = None
         self._old_termios: Any = None
 
@@ -199,6 +260,7 @@ class LiveMonitor:
         self.inflight: int = 0
         self.completed_total: int = 0
         self.errors_total: int = 0
+        self.aborted_total: int = 0
         self.stalls_250_total: int = 0
         self.stalls_1000_total: int = 0
 
@@ -251,6 +313,7 @@ class LiveMonitor:
             self.inflight = 0
             self.completed_total = 0
             self.errors_total = 0
+            self.aborted_total = 0
             self.stalls_250_total = 0
             self.stalls_1000_total = 0
             self._recent_ttft_ms.clear()
@@ -273,6 +336,21 @@ class LiveMonitor:
             for i, cname in enumerate(class_names):
                 lane = self.lanes.setdefault(i, LaneLiveState(lane_id=i))
                 lane.traffic_class = cname
+
+    def set_class_specs(self, class_specs: list[dict[str, Any]] | None) -> None:
+        if not isinstance(class_specs, list):
+            return
+        with self._lock:
+            self._class_specs = {
+                str(cspec["name"]): dict(cspec)
+                for cspec in class_specs
+                if isinstance(cspec, dict) and cspec.get("name")
+            }
+
+    def toggle_details(self) -> bool:
+        with self._lock:
+            self.show_details = not self.show_details
+            return self.show_details
 
     def set_phase(self, phase: str, elapsed: float, total: float) -> None:
         now = time.perf_counter()
@@ -407,6 +485,9 @@ class LiveMonitor:
                 lane.status = "idle"
                 lane.completed_count += 1
                 self.completed_total += 1
+            elif status == "client_aborted":
+                lane.status = "idle"
+                self.aborted_total += 1
             elif status == "cancelled_shutdown":
                 lane.status = "idle"
             else:
@@ -445,7 +526,7 @@ class LiveMonitor:
             self.checkpoints.append(dict(checkpoint))
 
     def _enable_key_capture(self) -> None:
-        if self.stop_event is None or not sys.stdin.isatty():
+        if not sys.stdin.isatty():
             return
         if os.name == "nt":
             return
@@ -472,9 +553,14 @@ class LiveMonitor:
         self._stdin_fd = None
         self._old_termios = None
 
-    def _poll_quit_key(self) -> None:
-        if self.stop_event is None or self.stop_event.is_set() or not sys.stdin.isatty():
-            return
+    def _poll_keys(self) -> bool:
+        """Poll non-blocking single-key shortcuts (`D`/`?` details, `Esc` hide, `Q` stop).
+
+        Returns True if UI state changed and an immediate redraw is warranted.
+        """
+        if not sys.stdin.isatty():
+            return False
+        changed = False
         if os.name == "nt":
             try:
                 import msvcrt
@@ -485,26 +571,61 @@ class LiveMonitor:
                         if msvcrt.kbhit():
                             msvcrt.getwch()
                         continue
-                    if ch.lower() == "q":
+                    low = ch.lower()
+                    if low == "d" or ch == "?":
+                        with self._lock:
+                            self.show_details = not self.show_details
+                        changed = True
+                    elif ch == "\x1b":
+                        with self._lock:
+                            if self.show_details:
+                                self.show_details = False
+                                changed = True
+                    elif low == "q" and self.stop_event is not None and not self.stop_event.is_set():
                         with self._lock:
                             self._stopping_early = True
                         self.stop_event.set()
-                        return
+                        return True
             except Exception:
-                return
+                return changed
         elif self._stdin_fd is not None:
             try:
                 import select
 
-                rlist, _, _ = select.select([self._stdin_fd], [], [], 0.0)
-                if rlist:
+                while True:
+                    rlist, _, _ = select.select([self._stdin_fd], [], [], 0.0)
+                    if not rlist:
+                        break
                     raw = os.read(self._stdin_fd, 1)
-                    if raw and raw.lower() == b"q":
+                    if not raw:
+                        break
+                    if raw == b"\x1b":
+                        # Distinguish bare Esc from multi-byte escape sequences (e.g. arrows)
+                        more, _, _ = select.select([self._stdin_fd], [], [], 0.01)
+                        if more:
+                            os.read(self._stdin_fd, 8)
+                            continue
+                        with self._lock:
+                            if self.show_details:
+                                self.show_details = False
+                                changed = True
+                        continue
+                    low = raw.lower()
+                    if low == b"d" or raw == b"?":
+                        with self._lock:
+                            self.show_details = not self.show_details
+                        changed = True
+                    elif low == b"q" and self.stop_event is not None and not self.stop_event.is_set():
                         with self._lock:
                             self._stopping_early = True
                         self.stop_event.set()
+                        return True
             except Exception:
-                return
+                return changed
+        return changed
+
+    def _poll_quit_key(self) -> None:
+        self._poll_keys()
 
     def start(self) -> None:
         if not self.enable_render:
@@ -538,22 +659,26 @@ class LiveMonitor:
             self._in_alt_screen = False
 
     def _render_loop(self) -> None:
+        next_draw = 0.0
         while not self._stop.is_set():
-            self._poll_quit_key()
-            try:
-                cols, rows = shutil.get_terminal_size((108, 32))
-                frame = self.render_frame(width=cols, height=rows)
-                sys.stderr.write(f"{_ESC}[H" + frame + f"{_ESC}[J")
-                sys.stderr.flush()
-            except Exception:
-                pass
-            self._stop.wait(self.refresh_interval)
+            key_changed = self._poll_keys()
+            now = time.perf_counter()
+            if key_changed or now >= next_draw:
+                try:
+                    cols, rows = shutil.get_terminal_size((108, 32))
+                    frame = self.render_frame(width=cols, height=rows)
+                    sys.stderr.write(f"{_ESC}[H" + frame + f"{_ESC}[J")
+                    sys.stderr.flush()
+                except Exception:
+                    pass
+                next_draw = now + self.refresh_interval
+            self._stop.wait(min(0.05, self.refresh_interval))
 
     def render_frame(self, *, width: int = 108, height: int = 34) -> str:
         """Render one responsive ANSI TUI frame with strict width & height clamping."""
         now = time.perf_counter()
         cur_sec = int(now)
-        w = max(40, min(144, int(width)))
+        w = max(40, min(104, int(width)))
         max_lines = max(12, int(height) - 1)
         is_narrow = w < 74
         is_medium = 74 <= w < 102
@@ -566,6 +691,7 @@ class LiveMonitor:
             inflight = self.inflight
             comp_tot = self.completed_total
             err_tot = self.errors_total
+            aborted_tot = self.aborted_total
             st250 = self.stalls_250_total
             st1000 = self.stalls_1000_total
             stage_lbl = self.stage_label
@@ -620,6 +746,8 @@ class LiveMonitor:
             tel_prev = dict(self.telemetry_prev) if self.telemetry_prev else None
             tel_dt = max(0.1, self.telemetry_curr_t - self.telemetry_prev_t) if (tel_curr and tel_prev) else 1.0
             cps = list(self.checkpoints[-(2 if is_narrow else 4):])
+            show_details = bool(self.show_details)
+            class_specs_copy = dict(self._class_specs)
 
         lines: list[str] = []
         clr = f"{_ESC}[K"
@@ -631,6 +759,7 @@ class LiveMonitor:
         eng_color = _BRIGHT_CYAN if engine == "flare" else _GREEN
         phase_color = _YELLOW if "warmup" in phase else (_GREEN if "measure" in phase else _MAGENTA)
         stopping_early = self._stopping_early or (self.stop_event is not None and self.stop_event.is_set())
+        d_hint = f"{_YELLOW}[D]{_RESET}{_DIM}{'Hide' if show_details else 'Info'}{_RESET}"
         if is_narrow:
             push(
                 f"{_BOLD}{_WHITE}TOKBENCH{_RESET} {_DIM}│{_RESET} "
@@ -639,8 +768,12 @@ class LiveMonitor:
             if stopping_early:
                 push(f" {_BOLD}{_YELLOW}STOPPING — collecting partial summary...{_RESET}")
             else:
-                ep_short = f" {_DIM}@{_RESET} {self.endpoint}" if self.endpoint else ""
-                push(f" {_DIM}model:{_RESET} {self.model}{ep_short} {_DIM}(Q stop){_RESET}")
+                keys_s = f"{d_hint} {_DIM}[Q]Stop{_RESET}"
+                keys_w = ansi_visible_len(keys_s)
+                ep_raw = self.endpoint or self.model
+                ep_avail = max(8, w - keys_w - 3)
+                ep_clip = ep_raw if len(ep_raw) <= ep_avail else (ep_raw[: ep_avail - 1] + "…")
+                push(f" {_DIM}{ep_clip}{_RESET}  {keys_s}")
         else:
             push(
                 f"{_BOLD}{_WHITE} TOKBENCH {_RESET}"
@@ -648,17 +781,15 @@ class LiveMonitor:
                 f"{_DIM}│{_RESET} {_CYAN}{self.scenario_name}{_RESET} ({stage_lbl}) "
                 f"{_DIM}│{_RESET} {eng_color}{engine.upper()}{_RESET}"
             )
-            ep_part = f"  {_DIM}host:{_RESET} {self.endpoint}" if self.endpoint else ""
+            ep_part = f"{_DIM}host:{_RESET} {self.endpoint}" if self.endpoint else ""
+            mdl_part = f"{_DIM}model:{_RESET} {self.model}" if (self.model and self.model != self.title) else ""
+            meta_bits = [b for b in (mdl_part, ep_part, f"{_DIM}mode:{_RESET} {self.mode}") if b]
+            meta_lead = "  ".join(meta_bits)
             if stopping_early:
-                push(
-                    f" {_DIM}model:{_RESET} {self.model}{ep_part}  "
-                    f"{_BOLD}{_YELLOW}STOPPING EARLY — collecting partial summary...{_RESET}"
-                )
+                push(f" {meta_lead}  {_BOLD}{_YELLOW}STOPPING EARLY — collecting summary...{_RESET}")
             else:
-                push(
-                    f" {_DIM}model:{_RESET} {self.model}{ep_part}  {_DIM}mode:{_RESET} {self.mode}  "
-                    f"{_DIM}Q stop & summarize · Ctrl+C abort{_RESET}"
-                )
+                d_wide = f"{_YELLOW}[D]{_RESET} {_DIM}{'Hide details' if show_details else 'Details'}{_RESET}"
+                push(f" {meta_lead}  {d_wide} {_DIM}· [Q] Stop{_RESET}")
 
         # 2. Progress bar
         pct = min(1.0, p_el / max(0.001, p_tot))
@@ -692,6 +823,8 @@ class LiveMonitor:
         pf_spark = _make_sparkline(pf_spark_vals)
         stall_col = _RED if st250 > 0 else _GREEN
         err_col = _RED if err_tot > 0 else _GREEN
+        abort_narrow = f" Aborts:{_YELLOW}{aborted_tot}{_RESET}" if aborted_tot > 0 else ""
+        abort_wide = f"  Aborts:{_YELLOW}{aborted_tot}{_RESET}" if aborted_tot > 0 else ""
 
         if is_narrow:
             push(
@@ -709,7 +842,7 @@ class LiveMonitor:
             push(
                 f" {_BOLD}Reqs{_RESET}  live:{_BRIGHT_CYAN}{inflight}/{self.concurrency}{_RESET} "
                 f"ok:{_GREEN}{comp_tot}{_RESET} err:{err_col}{err_tot}{_RESET} "
-                f"stall:{stall_col}{st250}{_RESET}"
+                f"stall:{stall_col}{st250}{_RESET}{abort_narrow}"
             )
         elif is_medium:
             push(
@@ -729,7 +862,7 @@ class LiveMonitor:
             push(
                 f" {_BOLD}Requests {_RESET} In-flight:{_BRIGHT_CYAN}{inflight:>2}/{self.concurrency:<2}{_RESET} "
                 f"OK:{_GREEN}{comp_tot:<4}{_RESET} Err:{err_col}{err_tot:<3}{_RESET} "
-                f"Stall>250ms:{stall_col}{st250}{_RESET} (>1s:{stall_col}{st1000}{_RESET})"
+                f"Stall>250ms:{stall_col}{st250}{_RESET} (>1s:{stall_col}{st1000}{_RESET}){abort_narrow}"
             )
         else:
             push(
@@ -749,7 +882,7 @@ class LiveMonitor:
             )
             push(
                 f" {_BOLD}Requests {_RESET}  In-flight:{_BRIGHT_CYAN}{inflight:>2}/{self.concurrency:<2}{_RESET}  "
-                f"Completed:{_GREEN}{comp_tot:<4}{_RESET}  Errors:{err_col}{err_tot:<3}{_RESET}"
+                f"Completed:{_GREEN}{comp_tot:<4}{_RESET}  Errors:{err_col}{err_tot:<3}{_RESET}{abort_wide}"
             )
 
         # 4. Optional Server Telemetry strip (Flare Helios, vLLM, SGLang, llama.cpp, Prometheus)
@@ -903,6 +1036,7 @@ class LiveMonitor:
             else:
                 n_idle += 1
 
+        active_class_order: list[str] = []
         type_pills: list[str] = []
         for tc_key in (
             "interactive", "agentic_multiturn", "heavy_prefill", "long_decode",
@@ -910,13 +1044,15 @@ class LiveMonitor:
         ):
             tot_tc = type_total.get(tc_key, 0)
             if tot_tc > 0:
+                active_class_order.append(tc_key)
                 tag, col = _CLASS_TAG[tc_key]
                 act_tc = type_active.get(tc_key, 0)
                 type_pills.append(f"{col}{tag}{_RESET}:{_WHITE}{act_tc}/{tot_tc}{_RESET}")
         for tc_key, tot_tc in sorted(type_total.items()):
-            if tc_key not in _CLASS_TAG and tot_tc > 0:
+            if tc_key not in _CLASS_TAG and tot_tc > 0 and tc_key != "other":
+                active_class_order.append(tc_key)
                 act_tc = type_active.get(tc_key, 0)
-                type_pills.append(f"{_GRAY}{tc_key[:3].upper()}{_RESET}:{act_tc}/{tot_tc}")
+                type_pills.append(f"{_GRAY}{tc_key[:4]}{_RESET}:{act_tc}/{tot_tc}")
 
         state_summary = (
             f"{_YELLOW}fill:{n_pref}{_RESET} {_GREEN}stream:{n_dec}{_RESET} "
@@ -924,10 +1060,50 @@ class LiveMonitor:
             + (f" {_RED}err:{n_err}{_RESET}" if n_err else "")
         )
 
+        # Pre-build optional [D] Details pop-down panel so we reserve exact rows for it
+        details_block: list[str] = []
+        if show_details:
+            details_block.append(f"{_GRAY}{'─' * w}{_RESET}")
+            details_block.append(
+                f" {_BOLD}{_BRIGHT_CYAN}Live Details{_RESET} {_DIM}(press D or Esc to hide){_RESET}"
+            )
+            for pl in textwrap.wrap(f"Phase: {_describe_phase(phase)}", width=max(30, w - 2))[:2]:
+                details_block.append(f" {_WHITE}{pl}{_RESET}")
+            if self.scenario_description:
+                for dl in textwrap.wrap(f"Test:  {self.scenario_description}", width=max(30, w - 2))[:2]:
+                    details_block.append(f" {_DIM}{dl}{_RESET}")
+            max_cls_show = 4 if is_narrow else 6
+            for tc_key in active_class_order[:max_cls_show]:
+                tag, col = _CLASS_TAG.get(tc_key, (tc_key[:4], _WHITE))
+                tot_tc = type_total.get(tc_key, 0)
+                desc = _CLASS_SHORT_LEGEND.get(tc_key, tc_key[:8]) if is_narrow else _CLASS_DETAIL_DESC.get(tc_key, tc_key)
+                cspec = class_specs_copy.get(tc_key)
+                range_s = ""
+                if isinstance(cspec, dict):
+                    pt = cspec.get("prompt_tokens")
+                    ot = cspec.get("output_tokens")
+                    if isinstance(pt, (list, tuple)) and len(pt) == 2 and isinstance(ot, (list, tuple)) and len(ot) == 2:
+                        p_lo, p_hi = int(pt[0]), int(pt[1])
+                        o_lo, o_hi = int(ot[0]), int(ot[1])
+                        p_rng = _fmt_tok_k(p_lo) if p_lo == p_hi else f"{_fmt_tok_k(p_lo)}-{_fmt_tok_k(p_hi)}"
+                        o_rng = _fmt_tok_k(o_lo) if o_lo == o_hi else f"{_fmt_tok_k(o_lo)}-{_fmt_tok_k(o_hi)}"
+                        range_s = f" · {p_rng}→{o_rng}" if is_narrow else f" · {p_rng} in → {o_rng} out"
+                details_block.append(
+                    f"  {col}{_BOLD}{tag:<4}{_RESET} {_DIM}({tot_tc}):{_RESET} {desc}{_CYAN}{range_s}{_RESET}"
+                )
+            lane_help = (
+                "64/297 = streamed / max_tokens · █=ans █=think · FILL=TTFT · STAL=>250ms"
+                if not is_narrow
+                else "64/297=out/cap · █=ans █=thk · FILL=TTFT"
+            )
+            details_block.append(f" {_DIM}Lanes: {lane_help}{_RESET}")
+
         compact_cells = w < 86
         cell_stride = 20 if compact_cells else 27
         n_cols = max(1, min(4, (w - 1) // cell_stride))
-        avail_rows = max(2, max_lines - len(lines) - (4 if is_narrow else 3))
+        footer_reserve = len(details_block) if show_details else 1
+        header_lanes_rows = 2 if is_narrow else 1
+        avail_rows = max(1, max_lines - len(lines) - header_lanes_rows - footer_reserve - 1)
         max_visible_lanes = n_cols * avail_rows
         shown_lanes = lanes_copy[:max_visible_lanes]
         n_rows = (len(shown_lanes) + n_cols - 1) // n_cols if shown_lanes else 0
@@ -948,23 +1124,34 @@ class LiveMonitor:
                 row_cells.append(_format_lane_cell(shown_lanes[idx], now, compact=compact_cells))
             push(" " + sep.join(row_cells))
 
-        if len(lanes_copy) > max_visible_lanes and len(lines) < max_lines - 1:
-            push(f" {_DIM}... +{len(lanes_copy) - max_visible_lanes} more lanes (resize terminal to view all){_RESET}")
+        if len(lanes_copy) > max_visible_lanes and len(lines) + footer_reserve < max_lines:
+            push(f" {_DIM}... +{len(lanes_copy) - max_visible_lanes} more lanes{_RESET}")
 
-        if len(lines) < max_lines:
+        if show_details:
+            for dln in details_block:
+                if len(lines) >= max_lines:
+                    break
+                push(dln)
+        elif len(lines) < max_lines:
+            # Build dynamic legend matching the ACTUAL active classes in this run
+            leg_keys = active_class_order or ["interactive", "agentic_multiturn", "heavy_prefill", "long_decode"]
+            leg_items: list[str] = []
+            for tc_key in leg_keys[:4]:
+                tag, col = _CLASS_TAG.get(tc_key, (tc_key[:4], _GRAY))
+                short_d = _CLASS_SHORT_LEGEND.get(tc_key, tc_key[:6])
+                leg_items.append(f"{col}{tag}{_GRAY}={short_d}")
+            cls_leg = " · ".join(leg_items)
             if is_narrow:
-                push(f" {_DIM}Chat=Q&A Code=agent Docs=fill Long=gen │ {_GREEN}█{_GRAY}=ans {_MAGENTA}█{_GRAY}=think{_RESET}")
-            elif w < 102:
+                push(f" {_DIM}{cls_leg} │ {_GREEN}█{_GRAY}=ans {_MAGENTA}█{_GRAY}=thk {_YELLOW}[D]{_GRAY}Info{_RESET}")
+            elif w < 100:
                 push(
-                    f" {_DIM}{_BRIGHT_CYAN}Chat{_GRAY}=Q&A · {_MAGENTA}Code{_GRAY}=agent · "
-                    f"{_YELLOW}Docs{_GRAY}=fill · {_BLUE}Long{_GRAY}=gen · "
-                    f"{_GREEN}█{_GRAY}=ans {_MAGENTA}█{_GRAY}=think · {_YELLOW}FILL{_GRAY}/{_RED}STAL{_RESET}"
+                    f" {_DIM}{cls_leg} · {_GREEN}█{_GRAY}=ans {_MAGENTA}█{_GRAY}=think · "
+                    f"{_YELLOW}[D]{_GRAY} Details{_RESET}"
                 )
             else:
                 push(
-                    f" {_DIM}Legend: {_BRIGHT_CYAN}Chat{_GRAY}=Q&A · {_MAGENTA}Code{_GRAY}=agent · "
-                    f"{_YELLOW}Docs{_GRAY}=prefill · {_BLUE}Long{_GRAY}=gen · "
-                    f"{_GREEN}█{_GRAY}=ans {_MAGENTA}█{_GRAY}=think · {_YELLOW}FILL{_GRAY}=prefill {_RED}STAL{_GRAY}=>250ms{_RESET}"
+                    f" {_DIM}{cls_leg} · {_GREEN}█{_GRAY}=ans {_MAGENTA}█{_GRAY}=think · "
+                    f"{_YELLOW}FILL{_GRAY}=prefill {_RED}STAL{_GRAY}=>250ms · {_YELLOW}[D]{_GRAY}Info{_RESET}"
                 )
 
         return "\n".join(lines[:max_lines])

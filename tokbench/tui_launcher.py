@@ -22,7 +22,12 @@ from typing import Any
 
 from .client import OpenAISSEClient
 from .engine import format_duration_short, parse_duration_seconds
-from .scenarios import SCENARIOS, select_default_mixed_scenario
+from .scenarios import (
+    SCENARIOS,
+    format_context_label,
+    get_scenario_tab_names,
+    select_default_mixed_scenario,
+)
 from .telemetry import TelemetrySidecar, discover_model
 from .tui import (
     _BLUE,
@@ -68,6 +73,10 @@ _SCENARIO_CATCHES: dict[str, str] = {
     "high-c128": "High-concurrency C=128 mixed load (40 Chat, 48 Code, 12 Docs, 28 Long) built for large multi-GPU clusters via asyncio client.",
     "tool-calling": "C=24 OpenAI function-calling mix (16 required tool-call lanes + 8 Chat canaries) — exposes streaming delta.tool_calls parser bugs, argument JSON corruption & raw tool-tag leaks.",
     "find-max": "Adaptive max-goodput finder: ramps open-loop RPS up (or steps down on smaller GPUs) to bracket target SLO (default 90%), then bisects max sustainable goodput.",
+    "abort-storm": "C=24 disconnect resilience stress (20% intentional mid-prefill/decode TCP aborts) — catches KV page leaks, orphaned slots & collateral stalls.",
+    "matrix-quick": "Fast pure prefill + decode matrix (C=1,4,8 × 0K,8K,32K) — isolates raw peak decode & cold prefill speed.",
+    "matrix-standard": "Full pure prefill + decode matrix (C=1,4,8,16 × 0K-64K) — maps raw scaling with auto KV-cap cell skipping.",
+    "random-mix": "Seeded fluctuating-concurrency chaos (C/2..C streams, e.g. 4-8 at C=8): every lane rolls a random Chat/Code/Docs/Long/JSON/Tool request — 100% repeatable with --seed.",
 }
 
 _CLASS_META = {
@@ -96,6 +105,13 @@ class LaunchConfig:
     api_key: str | None = None
     model: str | None = None
     compare_files: list[str] | None = None
+    canary: bool = False
+    transport: str = "auto"
+    repeats: int = 1
+    discard_first: bool = False
+    auto_open: bool = False
+    no_thinking: bool = False
+    token_sizing: str = "strict"
 
 
 def _normalize_url_input(raw: str) -> str:
@@ -166,6 +182,8 @@ def _read_key(timeout_s: float | None = None) -> str:
         if ch in ("\x00", "\xe0"):
             ext = msvcrt.getwch()
             return {"H": "UP", "P": "DOWN", "K": "LEFT", "M": "RIGHT"}.get(ext, "")
+        if ch == "\t":
+            return "TAB"
         if ch in ("\r", "\n"):
             return "ENTER"
         if ch == "\x1b":
@@ -191,6 +209,8 @@ def _read_key(timeout_s: float | None = None) -> str:
         ch = raw.decode("utf-8", errors="replace")
         if ch == "\x03":
             raise KeyboardInterrupt
+        if ch == "\t":
+            return "TAB"
         if ch in ("\r", "\n"):
             return "ENTER"
         if ch == "\x1b":
@@ -203,28 +223,122 @@ def _read_key(timeout_s: float | None = None) -> str:
                 rlist2, _, _ = select.select([fd], [], [], 0.05)
                 if rlist2:
                     b3 = os.read(fd, 1).decode("utf-8", errors="replace")
-                    return {"A": "UP", "B": "DOWN", "C": "RIGHT", "D": "LEFT"}.get(b3, "ESC")
+                    return {"A": "UP", "B": "DOWN", "C": "RIGHT", "D": "LEFT", "Z": "SHIFT_TAB"}.get(b3, "ESC")
             return "ESC"
         return ch
     finally:
         termios.tcsetattr(fd, termios.TCSADRAIN, old)
 
 
+def _read_line_with_esc() -> str | None:
+    """Read one line of text from the TTY, cancelling immediately on Esc or Ctrl+C.
+
+    Returns the raw string on Enter, or None when cancelled via Esc / Ctrl+C / EOF.
+    Falls back to standard input() when stdin is not an interactive TTY.
+    """
+    try:
+        is_tty = sys.stdin.isatty()
+    except Exception:
+        is_tty = False
+
+    if not is_tty:
+        try:
+            raw = input()
+        except (EOFError, KeyboardInterrupt):
+            return None
+        return None if "\x1b" in raw else raw
+
+    buf: list[str] = []
+    if os.name == "nt":
+        import msvcrt  # type: ignore[import-not-found]
+
+        while msvcrt.kbhit():
+            ch0 = msvcrt.getwch()
+            if ch0 in ("\x00", "\xe0") and msvcrt.kbhit():
+                msvcrt.getwch()
+        while True:
+            ch = msvcrt.getwch()
+            if ch in ("\x1b", "\x03"):
+                sys.stderr.write(f" {_DIM}(cancelled){_RESET}\n")
+                sys.stderr.flush()
+                return None
+            if ch in ("\r", "\n"):
+                sys.stderr.write("\n")
+                sys.stderr.flush()
+                return "".join(buf)
+            if ch in ("\x08", "\x7f"):
+                if buf:
+                    buf.pop()
+                    sys.stderr.write("\b \b")
+                    sys.stderr.flush()
+                continue
+            if ch in ("\x00", "\xe0"):
+                if msvcrt.kbhit():
+                    msvcrt.getwch()
+                continue
+            if ch.isprintable():
+                buf.append(ch)
+                sys.stderr.write(ch)
+                sys.stderr.flush()
+
+    import select
+    import termios
+    import tty
+
+    fd = sys.stdin.fileno()
+    old = termios.tcgetattr(fd)
+    try:
+        tty.setcbreak(fd)
+        while True:
+            ch = sys.stdin.read(1)
+            if not ch or ch in ("\x03", "\x04"):
+                sys.stderr.write(f" {_DIM}(cancelled){_RESET}\n")
+                sys.stderr.flush()
+                return None
+            if ch == "\x1b":
+                # Distinguish standalone Esc from CSI escape sequences (e.g. arrow keys)
+                if select.select([fd], [], [], 0.04)[0]:
+                    nxt = sys.stdin.read(1)
+                    if nxt == "[":
+                        while select.select([fd], [], [], 0.02)[0]:
+                            seq = sys.stdin.read(1)
+                            if seq.isalpha() or seq == "~":
+                                break
+                    continue
+                sys.stderr.write(f" {_DIM}(cancelled){_RESET}\n")
+                sys.stderr.flush()
+                return None
+            if ch in ("\r", "\n"):
+                sys.stderr.write("\n")
+                sys.stderr.flush()
+                return "".join(buf)
+            if ch in ("\x7f", "\x08"):
+                if buf:
+                    buf.pop()
+                    sys.stderr.write("\b \b")
+                    sys.stderr.flush()
+                continue
+            if ch.isprintable():
+                buf.append(ch)
+                sys.stderr.write(ch)
+                sys.stderr.flush()
+    finally:
+        termios.tcsetattr(fd, termios.TCSADRAIN, old)
+
+
 def _prompt_line(prompt_text: str, current: str = "") -> str | None:
-    """Temporarily restore normal cursor to read one clean line of input."""
+    """Temporarily restore normal cursor to read one clean line of input (Esc cancels)."""
     sys.stderr.write(f"{_ESC}[?25h\n {_BOLD}{_BRIGHT_CYAN}{prompt_text}{_RESET}")
     if current:
         sys.stderr.write(f" {_DIM}[current: {current}]{_RESET}")
-    sys.stderr.write(": ")
+    sys.stderr.write(f" {_DIM}(Esc to cancel){_RESET}: ")
     sys.stderr.flush()
     try:
-        val = input()
-    except (EOFError, KeyboardInterrupt):
-        return None
+        val = _read_line_with_esc()
     finally:
         sys.stderr.write(f"{_ESC}[?25l")
         sys.stderr.flush()
-    return val.strip()
+    return None if val is None else val.strip()
 
 
 def _parse_graphs_selection(raw: str, recent: list[Path]) -> tuple[list[str] | None, bool]:
@@ -269,16 +383,16 @@ def _prompt_graphs_selection(recent: list[Path]) -> tuple[list[str] | None, bool
         sys.stderr.write(f"   {_DIM}... and {len(recent) - len(show)} older run(s){_RESET}\n")
     sys.stderr.write(
         f" {_BOLD}{_BRIGHT_CYAN}Open graphs — Enter for latest, or pick run #(s) e.g. 1 or 1,2{_RESET}"
-        f" {_DIM}(q to cancel){_RESET}: "
+        f" {_DIM}(Esc to cancel){_RESET}: "
     )
     sys.stderr.flush()
     try:
-        val = input()
-    except (EOFError, KeyboardInterrupt):
-        return None, True
+        val = _read_line_with_esc()
     finally:
         sys.stderr.write(f"{_ESC}[?25l")
         sys.stderr.flush()
+    if val is None:
+        return None, True
     return _parse_graphs_selection(val, recent)
 
 
@@ -304,22 +418,65 @@ def _wrap_plain(text: str, max_w: int) -> list[str]:
 def _scenario_tag(spec: dict[str, Any]) -> str:
     mode = spec["mode"]
     if mode == "suite":
-        return f"{len(spec['suite_stages'])}-stage gauntlet"
-    if mode in ("find-max", "find-knee"):
+        tag = f"{len(spec['suite_stages'])}-stage gauntlet"
+    elif mode in ("find-max", "find-knee"):
         lo_r = f"{float(spec.get('knee_start_rps', spec.get('rps', 1.0))):g}"
         hi_r = f"{float(spec.get('knee_max_rps', 64.0)):g}"
         slo_t = f"{float(spec.get('knee_target_slo_pct', 90.0)):g}"
-        return f"find-max {lo_r}-{hi_r}rps ≥{slo_t}%"
-    if mode == "sweep":
+        tag = f"find-max {lo_r}-{hi_r}rps ≥{slo_t}%"
+    elif mode == "sweep":
         rps_stages = spec.get("rps_stages")
         if rps_stages:
             lo_r = f"{float(rps_stages[0]):g}"
             hi_r = f"{float(rps_stages[-1]):g}"
-            return f"open sweep {lo_r}-{hi_r}rps" if len(rps_stages) > 1 else f"open sweep {lo_r}rps"
-        return f"sweep C={spec['stages']}"
-    if mode == "open-loop":
-        return f"open {spec['rps']}rps"
-    return f"C={spec['concurrency']} · {format_duration_short(spec['duration_seconds'])}"
+            tag = f"open sweep {lo_r}-{hi_r}rps" if len(rps_stages) > 1 else f"open sweep {lo_r}rps"
+        else:
+            tag = f"sweep C={spec['stages']}"
+    elif mode == "open-loop":
+        tag = f"open {spec['rps']}rps"
+    elif mode == "matrix":
+        cs = ",".join(str(c) for c in (spec.get("matrix_concurrencies") or []))
+        ctxs = [int(x) for x in (spec.get("matrix_contexts") or [])]
+        if len(ctxs) >= 2:
+            ctx_span = f"{format_context_label(ctxs[0])}-{format_context_label(ctxs[-1])}"
+        elif len(ctxs) == 1:
+            ctx_span = format_context_label(ctxs[0])
+        else:
+            ctx_span = "0K"
+        tag = f"matrix C={cs} × {ctx_span}"
+    else:
+        c_val = int(spec["concurrency"])
+        min_r = spec.get("min_concurrency_ratio")
+        if min_r is not None and float(min_r) < 1.0 and c_val > 1:
+            min_c = max(1, int(c_val * float(min_r)))
+            c_txt = f"C={min_c}-{c_val} rand" if spec.get("random_class_per_request") else f"C={min_c}-{c_val}"
+        else:
+            c_txt = f"C={c_val} rand" if spec.get("random_class_per_request") else f"C={c_val}"
+        tag = f"{c_txt} · {format_duration_short(spec['duration_seconds'])}"
+    cr = float(spec.get("cancel_rate") or 0.0)
+    if cr > 0.0:
+        tag = f"{tag} abort {cr * 100:.0f}%"
+    return tag
+
+
+_LAUNCHER_TABS: tuple[tuple[str, str], ...] = (
+    ("core", "Core"),
+    ("capabilities", "Capabilities"),
+    ("all", "All"),
+)
+
+
+def _format_tab_bar(active_tab: str, *, narrow: bool) -> str:
+    parts: list[str] = []
+    for tab_id, label in _LAUNCHER_TABS:
+        cnt = len(get_scenario_tab_names(tab_id))
+        short_lbl = "Caps" if (narrow and tab_id == "capabilities") else label
+        pill = f"{short_lbl}({cnt})" if narrow else f"{short_lbl} ({cnt})"
+        if tab_id == active_tab:
+            parts.append(f"{_BOLD}{_BRIGHT_CYAN}[{pill}]{_RESET}")
+        else:
+            parts.append(f"{_DIM}{pill}{_RESET}")
+    return "  ".join(parts)
 
 
 def render_launcher_frame(
@@ -332,9 +489,10 @@ def render_launcher_frame(
     width: int = 104,
     height: int = 34,
     status_notice: str = "",
+    active_tab: str = "core",
 ) -> str:
     """Render one responsive frame of the interactive TUI launcher menu."""
-    w = max(44, min(124, int(width)))
+    w = max(44, min(96, int(width)))
     max_lines = max(16, int(height) - 1)
     narrow = w < 78
     clr = f"{_ESC}[K"
@@ -363,10 +521,11 @@ def render_launcher_frame(
     push(" " + status_line)
     push(f"{_GRAY}{'─' * w}{_RESET}")
 
-    # 2. Scenario Picker List (2-column compact if >10 scenarios on wide terminal, else scrollable)
-    two_col = not narrow and len(scenario_names) > 10
+    # 2. Scenario Picker List with 3 clean [Tab] views: Core (10) · Capabilities (6) · All (27)
+    tab_bar = _format_tab_bar(active_tab, narrow=narrow)
+    two_col = not narrow and len(scenario_names) > 12
     if two_col:
-        push(f" {_BOLD}Scenarios{_RESET} {_DIM}(↑/↓/←/→ or j/k to select, Enter to launch){_RESET}")
+        push(f" {tab_bar}  {_DIM}Tab switch · ↑/↓/←/→ select · Enter run{_RESET}")
         half = (len(scenario_names) + 1) // 2
         col_w = max(36, (w - 4) // 2)
         for r in range(half):
@@ -384,16 +543,16 @@ def render_launcher_frame(
                 cells.append(cell + (" " * pad))
             push(" " + "".join(cells))
     else:
-        max_visible = max(5, max_lines - 20)
+        max_visible = max(4, max_lines - 23)
         total_scen = len(scenario_names)
         if total_scen > max_visible:
             win_start = max(0, min(selected_idx - max_visible // 2, total_scen - max_visible))
             win_end = win_start + max_visible
-            nav_hint = f"{win_start + 1}-{win_end}/{total_scen} · ↑/↓ or j/k"
+            nav_hint = f"{win_start + 1}-{win_end}/{total_scen} · Tab/↑/↓"
         else:
             win_start, win_end = 0, total_scen
-            nav_hint = "↑/↓ or j/k to select, Enter to launch"
-        push(f" {_BOLD}Scenarios{_RESET} {_DIM}({nav_hint}){_RESET}")
+            nav_hint = "Tab switch · ↑/↓ select · Enter run" if not narrow else "Tab · ↑/↓"
+        push(f" {tab_bar}  {_DIM}{nav_hint}{_RESET}")
         for idx in range(win_start, win_end):
             name = scenario_names[idx]
             tag = _scenario_tag(SCENARIOS[name])
@@ -411,7 +570,7 @@ def render_launcher_frame(
     # 3. Clean, Concise Scenario Card ("What it simulates" + "How it runs")
     sel_name = scenario_names[selected_idx]
     spec = SCENARIOS[sel_name]
-    is_multistage = spec["mode"] in ("sweep", "suite", "find-max", "find-knee")
+    is_multistage = spec["mode"] in ("sweep", "suite", "find-max", "find-knee", "matrix")
     eff_c = cfg.concurrency if (cfg.concurrency is not None and not is_multistage) else spec.get("concurrency", 32)
     eff_dur_s = parse_duration_seconds(cfg.duration) if cfg.duration else float(spec.get("duration_seconds", 90.0))
     warm_s = float(spec.get("warmup_seconds", 15.0))
@@ -491,11 +650,30 @@ def render_launcher_frame(
                 f"Open-loop Poisson @ {spec.get('rps', 3.0)} req/s (cap {eff_c}) · "
                 f"{format_duration_short(warm_s)} warmup → {format_duration_short(eff_dur_s)} measure · checkpoints {cp_lbl}"
             )
-        else:
+        elif spec["mode"] == "matrix":
+            cs_lbl = ",".join(str(c) for c in (spec.get("matrix_concurrencies") or []))
+            ctx_lbl = ",".join(format_context_label(int(x)) for x in (spec.get("matrix_contexts") or []))
+            max_tok = int(spec.get("matrix_max_tokens", 512))
             how_str = (
-                f"Closed-loop C={eff_c} · {format_duration_short(warm_s)} warmup → "
-                f"{format_duration_short(eff_dur_s)} measure → {format_duration_short(drain_s)} drain · checkpoints {cp_lbl}"
+                f"Pure prefill + decode matrix C=[{cs_lbl}] × [{ctx_lbl}] (max_tokens={max_tok}) · "
+                f"each cell: {format_duration_short(warm_s)} warmup → {format_duration_short(eff_dur_s)} measure → "
+                f"{format_duration_short(drain_s)} drain"
             )
+        else:
+            min_r = spec.get("min_concurrency_ratio")
+            if min_r is not None and float(min_r) < 1.0 and int(eff_c) > 1:
+                min_c = max(1, int(int(eff_c) * float(min_r)))
+                rand_note = ", random workload/req" if spec.get("random_class_per_request") else ""
+                how_str = (
+                    f"Seeded variable C={min_c}-{eff_c} (fluctuates C/2..C{rand_note}) · "
+                    f"{format_duration_short(warm_s)} warmup → {format_duration_short(eff_dur_s)} measure → "
+                    f"{format_duration_short(drain_s)} drain · checkpoints {cp_lbl}"
+                )
+            else:
+                how_str = (
+                    f"Closed-loop C={eff_c} · {format_duration_short(warm_s)} warmup → "
+                    f"{format_duration_short(eff_dur_s)} measure → {format_duration_short(drain_s)} drain · checkpoints {cp_lbl}"
+                )
 
     for hl in _wrap_plain("How it runs: " + how_str, max(32, w - 4)):
         push(f"  {_DIM}{hl}{_RESET}")
@@ -505,7 +683,28 @@ def render_launcher_frame(
     # 4. Current Run Settings + Single-Key Controls
     lbl_show = cfg.label or "(auto)"
     key_show = "set" if cfg.api_key else "none"
-    c_disp = "(auto-max)" if spec["mode"] in ("find-max", "find-knee") else ("(stages)" if is_multistage else str(eff_c))
+    if spec["mode"] in ("find-max", "find-knee"):
+        c_disp = "(auto-max)"
+    elif spec["mode"] == "matrix":
+        c_disp = "(matrix)"
+    elif is_multistage:
+        c_disp = "(stages)"
+    else:
+        c_disp = str(eff_c)
+    can_txt = f"{_GREEN}ON{_RESET}" if cfg.canary else f"{_DIM}OFF{_RESET}"
+    grp_txt = f"{_GREEN}ON{_RESET}" if cfg.auto_open else f"{_DIM}OFF{_RESET}"
+    thk_txt = f"{_YELLOW}OFF{_RESET}" if cfg.no_thinking else f"{_GREEN}ON{_RESET}"
+    sz_val = "approx" if cfg.token_sizing == "approx" else "strict"
+    sz_txt = f"{_YELLOW}{sz_val}{_RESET}" if sz_val == "approx" else f"{_WHITE}{sz_val}{_RESET}"
+    tr_val = cfg.transport if cfg.transport in ("auto", "async", "threads") else "auto"
+    tr_txt = f"{_WHITE}{tr_val}{_RESET}" if tr_val == "auto" else f"{_BRIGHT_CYAN}{tr_val}{_RESET}"
+    if cfg.repeats <= 1 and not cfg.discard_first:
+        rep_txt = f"{_WHITE}1{_RESET}"
+    elif cfg.discard_first:
+        rep_txt = f"{_GREEN}{cfg.repeats}+disc{_RESET}"
+    else:
+        rep_txt = f"{_GREEN}{cfg.repeats}{_RESET}"
+
     if narrow:
         auth_flag = "*" if cfg.api_key else ""
         push(
@@ -515,6 +714,16 @@ def render_launcher_frame(
         push(
             f" {_YELLOW}[L]{_RESET}Lbl:{lbl_show[:8]} {_YELLOW}[A]{_RESET}Auth{auth_flag} "
             f"{_YELLOW}[R]{_RESET}Prb {_YELLOW}[V]{_RESET}Cmp({len(recent_runs)}) {_YELLOW}[G]{_RESET}Graphs"
+        )
+        push(
+            f" {_YELLOW}[K]{_RESET}Canary:{can_txt}  "
+            f"{_YELLOW}[O]{_RESET}Graphs:{grp_txt}  "
+            f"{_YELLOW}[X]{_RESET}Think:{thk_txt}"
+        )
+        push(
+            f" {_YELLOW}[S]{_RESET}Size:{sz_txt}  "
+            f"{_YELLOW}[T]{_RESET}Trans:{tr_txt}  "
+            f"{_YELLOW}[M]{_RESET}Rep:{rep_txt}"
         )
     else:
         fixed_len = 63 + len(key_show) + len(str(len(recent_runs)))
@@ -532,6 +741,18 @@ def render_launcher_frame(
             f"{_YELLOW}[V]{_RESET} Compare({len(recent_runs)})  "
             f"{_YELLOW}[G]{_RESET} Graphs"
         )
+        if w < 100:
+            push(
+                f" {_YELLOW}[K]{_RESET}Can:{can_txt} {_YELLOW}[O]{_RESET}Grph:{grp_txt} "
+                f"{_YELLOW}[X]{_RESET}Thk:{thk_txt} {_YELLOW}[S]{_RESET}Sz:{sz_txt} "
+                f"{_YELLOW}[T]{_RESET}Tr:{tr_txt} {_YELLOW}[M]{_RESET}Rep:{rep_txt}"
+            )
+        else:
+            push(
+                f" {_YELLOW}[K]{_RESET} Canary={can_txt}  {_YELLOW}[O]{_RESET} Graphs={grp_txt}  "
+                f"{_YELLOW}[X]{_RESET} Think={thk_txt}  {_YELLOW}[S]{_RESET} Size={sz_txt}  "
+                f"{_YELLOW}[T]{_RESET} Trans={tr_txt}  {_YELLOW}[M]{_RESET} Rep={rep_txt}"
+            )
 
     # Equivalent CLI command (shell-quoted)
     cli_parts = ["python", "tokbench.pyz", cfg.base_url]
@@ -547,6 +768,20 @@ def render_launcher_frame(
         cli_parts += ["--model", shlex.quote(cfg.model)]
     if cfg.label:
         cli_parts += ["--label", shlex.quote(cfg.label)]
+    if cfg.canary:
+        cli_parts += ["--canary"]
+    if tr_val != "auto":
+        cli_parts += ["--transport", tr_val]
+    if cfg.repeats > 1:
+        cli_parts += ["--repeats", str(cfg.repeats)]
+    if cfg.discard_first:
+        cli_parts += ["--discard-first"]
+    if cfg.auto_open:
+        cli_parts += ["--open"]
+    if cfg.no_thinking:
+        cli_parts += ["--no-thinking"]
+    if sz_val != "strict":
+        cli_parts += ["--token-sizing", sz_val]
     push(f" {_DIM}CLI:{_RESET} {_CYAN}{' '.join(cli_parts)}{_RESET}")
     notice_txt = f"  {_YELLOW}{status_notice}{_RESET}" if status_notice else ""
     push(f" {_GREEN}{_BOLD}[Enter] Launch Benchmark{_RESET}    {_DIM}[Q] Quit{_RESET}{notice_txt}")
@@ -567,20 +802,56 @@ def run_interactive_launcher(
     insecure_tls: bool = False,
     url_explicit: bool = False,
     scenario_explicit: bool = False,
+    initial_canary: bool = False,
+    initial_transport: str = "auto",
+    initial_repeats: int = 1,
+    initial_discard_first: bool = False,
+    initial_auto_open: bool = False,
+    initial_no_thinking: bool = False,
+    initial_token_sizing: str = "strict",
 ) -> LaunchConfig:
     """Run the interactive TUI launcher menu and return the chosen LaunchConfig."""
     enable_windows_vt100()
-    scenario_names = list(SCENARIOS.keys())
+    tab_order = [tab_id for tab_id, _ in _LAUNCHER_TABS]
+    if initial_scenario in get_scenario_tab_names("core"):
+        active_tab = "core"
+    elif initial_scenario in get_scenario_tab_names("capabilities"):
+        active_tab = "capabilities"
+    else:
+        active_tab = "all"
+    scenario_names = get_scenario_tab_names(active_tab)
     selected_idx = scenario_names.index(initial_scenario) if initial_scenario in scenario_names else 0
     user_picked_scenario = bool(scenario_explicit)
     user_picked_concurrency = initial_concurrency is not None
 
+    saved_prefs = load_saved_prefs()
+
     effective_url = initial_url
     raw_url = (initial_url or "").strip()
     if not url_explicit and (not raw_url or _normalize_url_input(raw_url) == "http://127.0.0.1:8000"):
-        saved_url = load_saved_prefs().get("last_url")
+        saved_url = saved_prefs.get("last_url")
         if isinstance(saved_url, str) and saved_url.strip():
             effective_url = saved_url
+
+    eff_canary = bool(initial_canary)
+    if not initial_canary and isinstance(saved_prefs.get("canary"), bool):
+        eff_canary = saved_prefs["canary"]
+
+    eff_transport = initial_transport if initial_transport in ("auto", "async", "threads") else "auto"
+    if eff_transport == "auto" and saved_prefs.get("transport") in ("auto", "async", "threads"):
+        eff_transport = str(saved_prefs["transport"])
+
+    eff_auto_open = bool(initial_auto_open)
+    if not initial_auto_open and isinstance(saved_prefs.get("auto_open"), bool):
+        eff_auto_open = saved_prefs["auto_open"]
+
+    eff_no_thinking = bool(initial_no_thinking)
+    if not initial_no_thinking and isinstance(saved_prefs.get("no_thinking"), bool):
+        eff_no_thinking = saved_prefs["no_thinking"]
+
+    eff_token_sizing = initial_token_sizing if initial_token_sizing in ("strict", "approx") else "strict"
+    if eff_token_sizing == "strict" and saved_prefs.get("token_sizing") in ("strict", "approx"):
+        eff_token_sizing = str(saved_prefs["token_sizing"])
 
     cfg = LaunchConfig(
         action="quit",
@@ -592,12 +863,22 @@ def run_interactive_launcher(
         label=initial_label,
         api_key=initial_api_key,
         model=initial_model,
+        canary=eff_canary,
+        transport=eff_transport,
+        repeats=max(1, int(initial_repeats)),
+        discard_first=bool(initial_discard_first),
+        auto_open=eff_auto_open,
+        no_thinking=eff_no_thinking,
+        token_sizing=eff_token_sizing,
     )
 
-    def _save_last_url(url: str) -> None:
+    def _save_prefs(**updates: Any) -> None:
         prefs = load_saved_prefs()
-        prefs["last_url"] = url
+        prefs.update(updates)
         save_saved_prefs(prefs)
+
+    def _save_last_url(url: str) -> None:
+        _save_prefs(last_url=url)
 
     probe_state: dict[str, Any] = {
         "status": "probing",
@@ -682,6 +963,17 @@ def run_interactive_launcher(
                         if not user_picked_concurrency:
                             cfg.concurrency = auto_c
                         dirty = True
+                    elif active_tab == "core" and auto_scen in SCENARIOS:
+                        # Stay on Core (10) tab while adapting concurrency to server max_c
+                        fallback_scen = "mixed-c8" if mc < 16 else "mixed-c32"
+                        if fallback_scen in scenario_names:
+                            selected_idx = scenario_names.index(fallback_scen)
+                            cfg.scenario = fallback_scen
+                            if not user_picked_concurrency:
+                                eff_auto_c = auto_c if auto_c is not None else int(SCENARIOS[auto_scen].get("concurrency", 32))
+                                default_c = int(SCENARIOS[fallback_scen].get("concurrency", 32))
+                                cfg.concurrency = None if eff_auto_c == default_c else eff_auto_c
+                            dirty = True
             if dirty or cur_probe_version != last_probe_version or (cols, rows) != last_size:
                 recent = list_recent_runs()
                 frame = render_launcher_frame(
@@ -693,6 +985,7 @@ def run_interactive_launcher(
                     width=cols,
                     height=rows,
                     status_notice=status_notice,
+                    active_tab=active_tab,
                 )
                 sys.stderr.write(f"{_ESC}[H" + frame + f"{_ESC}[J")
                 sys.stderr.flush()
@@ -713,17 +1006,30 @@ def run_interactive_launcher(
                 status_notice = ""
                 dirty = True
 
-            w = max(44, min(124, int(cols)))
+            w = max(44, min(96, int(cols)))
             narrow = w < 78
             k_low = key.lower()
-            if key == "UP" or k_low == "k":
+            if key in ("TAB", "]") or key in ("SHIFT_TAB", "["):
+                step = -1 if key in ("SHIFT_TAB", "[") else 1
+                active_tab = tab_order[(tab_order.index(active_tab) + step) % len(tab_order)]
+                scenario_names = get_scenario_tab_names(active_tab)
+                if cfg.scenario in scenario_names:
+                    selected_idx = scenario_names.index(cfg.scenario)
+                else:
+                    selected_idx = 0
+                    cfg.scenario = scenario_names[0]
+                    if not user_picked_concurrency:
+                        cfg.concurrency = None
+                user_picked_scenario = True
+                dirty = True
+            elif key == "UP":
                 selected_idx = (selected_idx - 1) % len(scenario_names)
                 cfg.scenario = scenario_names[selected_idx]
                 user_picked_scenario = True
                 if not user_picked_concurrency:
                     cfg.concurrency = None
                 dirty = True
-            elif key == "DOWN" or k_low == "j":
+            elif key == "DOWN":
                 selected_idx = (selected_idx + 1) % len(scenario_names)
                 cfg.scenario = scenario_names[selected_idx]
                 user_picked_scenario = True
@@ -731,7 +1037,7 @@ def run_interactive_launcher(
                     cfg.concurrency = None
                 dirty = True
             elif key == "RIGHT":
-                if not narrow and len(scenario_names) > 10:
+                if not narrow and len(scenario_names) > 12:
                     half = (len(scenario_names) + 1) // 2
                     if selected_idx + half < len(scenario_names):
                         selected_idx += half
@@ -741,7 +1047,7 @@ def run_interactive_launcher(
                             cfg.concurrency = None
                         dirty = True
             elif key == "LEFT":
-                if not narrow and len(scenario_names) > 10:
+                if not narrow and len(scenario_names) > 12:
                     half = (len(scenario_names) + 1) // 2
                     if selected_idx - half >= 0:
                         selected_idx -= half
@@ -778,7 +1084,7 @@ def run_interactive_launcher(
                     _save_last_url(cfg.base_url)
                     trigger_probe()
             elif k_low == "c":
-                if SCENARIOS[cfg.scenario]["mode"] in ("sweep", "suite", "find-max", "find-knee"):
+                if SCENARIOS[cfg.scenario]["mode"] in ("sweep", "suite", "find-max", "find-knee", "matrix"):
                     continue
                 cur_c = cfg.concurrency or SCENARIOS[cfg.scenario].get("concurrency", 32)
                 val = _prompt_line("Concurrency (Enter to cycle 4/8/16/32/64, or type number)", str(cur_c))
@@ -847,6 +1153,34 @@ def run_interactive_launcher(
                         return cfg
                     if not cancelled:
                         status_notice = f"Pick 1-{len(recent)} (e.g. 1 or 1,2)"
+            elif k_low == "k":
+                cfg.canary = not cfg.canary
+                _save_prefs(canary=cfg.canary)
+                dirty = True
+            elif k_low == "o":
+                cfg.auto_open = not cfg.auto_open
+                _save_prefs(auto_open=cfg.auto_open)
+                dirty = True
+            elif k_low == "x":
+                cfg.no_thinking = not cfg.no_thinking
+                _save_prefs(no_thinking=cfg.no_thinking)
+                dirty = True
+            elif k_low == "s":
+                cfg.token_sizing = "approx" if cfg.token_sizing == "strict" else "strict"
+                _save_prefs(token_sizing=cfg.token_sizing)
+                dirty = True
+            elif k_low == "t":
+                trans_cycle = ("auto", "async", "threads")
+                t_idx = trans_cycle.index(cfg.transport) if cfg.transport in trans_cycle else 0
+                cfg.transport = trans_cycle[(t_idx + 1) % len(trans_cycle)]
+                _save_prefs(transport=cfg.transport)
+                dirty = True
+            elif k_low == "m":
+                rep_cycle = ((1, False), (2, True), (3, True))
+                cur_rep = (cfg.repeats, cfg.discard_first)
+                r_idx = rep_cycle.index(cur_rep) if cur_rep in rep_cycle else 0
+                cfg.repeats, cfg.discard_first = rep_cycle[(r_idx + 1) % len(rep_cycle)]
+                dirty = True
     finally:
         sys.stderr.write(f"{_ESC}[?25h{_ESC}[?1049l")
         sys.stderr.flush()

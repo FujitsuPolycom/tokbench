@@ -4,8 +4,62 @@ from __future__ import annotations
 
 import copy
 import json
+import math
 from pathlib import Path
+import re
 from typing import Any
+
+
+_TOKEN_COUNT_RE = re.compile(r"^(\d+(?:\.\d+)?)\s*([kKmM]?)$")
+
+
+def parse_token_count(raw: str | int) -> int:
+    """Parse a token count from an int or string like '0', '8k', '16K', '2048', '1M'."""
+    if isinstance(raw, bool):
+        raise ValueError(f"Invalid token count {raw!r}: boolean values are not allowed")
+    if isinstance(raw, int):
+        if raw < 0:
+            raise ValueError(f"Invalid token count {raw!r}: must be non-negative")
+        return raw
+    if not isinstance(raw, str):
+        raise ValueError(f"Invalid token count {raw!r}: expected int or string")
+    text = raw.strip()
+    if not text:
+        raise ValueError("Invalid token count '': empty string")
+    if text.startswith("-"):
+        raise ValueError(f"Invalid token count {raw!r}: must be non-negative")
+    match = _TOKEN_COUNT_RE.match(text)
+    if not match:
+        raise ValueError(
+            f"Invalid token count {raw!r}: expected non-negative integer with optional K/M suffix (e.g. '0', '8k', '1M')"
+        )
+    num_str, suffix = match.groups()
+    if not suffix:
+        if "." in num_str:
+            raise ValueError(f"Invalid token count {raw!r}: fractional count requires a K or M suffix")
+        return int(num_str)
+    mult = 1024 if suffix in ("k", "K") else 1048576
+    val = float(num_str) * mult
+    if not math.isfinite(val) or val < 0.0:
+        raise ValueError(f"Invalid token count {raw!r}: out of range")
+    return int(round(val))
+
+
+def format_context_label(tokens: int) -> str:
+    """Format a context token count into a compact human label ('0K', '8K', '1M', ...)."""
+    n = int(tokens)
+    if n == 0:
+        return "0K"
+    if n > 0 and n % 1048576 == 0:
+        return f"{n // 1048576}M"
+    if n > 0 and n % 1024 == 0:
+        return f"{n // 1024}K"
+    if n >= 1000:
+        s = f"{n / 1000.0:.1f}"
+        if s.endswith(".0"):
+            s = s[:-2]
+        return f"{s}K"
+    return str(n)
 
 
 def _mixed_classes(w_int: int, w_agt: int, w_prf: int, w_dec: int, *, prod: bool = False) -> list[dict[str, Any]]:
@@ -915,6 +969,158 @@ SCENARIOS: dict[str, dict[str, Any]] = {
         "temperature": 0.0,
         "classes": _mixed_classes(10, 12, 4, 6),
     },
+    "abort-storm": {
+        "name": "abort-storm",
+        "description": (
+            "C=24 client disconnect resilience stress (20% intentional mid-prefill & mid-decode TCP aborts "
+            "mixed with Chat/Code/Docs traffic) — exposes KV page leaks, orphaned active slots, and collateral stalls."
+        ),
+        "mode": "closed-loop",
+        "concurrency": 24,
+        "warmup_seconds": 10.0,
+        "duration_seconds": 60.0,
+        "drain_seconds": 15.0,
+        "stagger_seconds": 2.0,
+        "temperature": 0.0,
+        "cancel_rate": 0.20,
+        "classes": _mixed_classes(8, 8, 4, 4),
+    },
+    "matrix-quick": {
+        "name": "matrix-quick",
+        "description": (
+            "Pure isolated prefill + decode throughput matrix (C=1,4,8 × 0K,8K,32K contexts, 12s/cell) — "
+            "fast raw speed check across single-GPU and clusters."
+        ),
+        "mode": "matrix",
+        "concurrency": 8,
+        "matrix_concurrencies": [1, 4, 8],
+        "matrix_contexts": [0, 8192, 32768],
+        "matrix_max_tokens": 512,
+        "warmup_seconds": 3.0,
+        "duration_seconds": 12.0,
+        "drain_seconds": 15.0,
+        "stagger_seconds": 0.5,
+        "temperature": 0.0,
+        "classes": [
+            {
+                "name": "interactive",
+                "weight": 1,
+                "kind": "cold",
+                "prompt_tokens": [256, 256],
+                "output_tokens": [512, 512],
+                "think_time_ms": [0, 0],
+            },
+        ],
+    },
+    "matrix-standard": {
+        "name": "matrix-standard",
+        "description": (
+            "Full pure prefill + decode throughput matrix (C=1,4,8,16 × 0K,8K,16K,32K,64K contexts, 15s/cell) "
+            "with auto KV-cap & max-concurrency cell skipping."
+        ),
+        "mode": "matrix",
+        "concurrency": 16,
+        "matrix_concurrencies": [1, 4, 8, 16],
+        "matrix_contexts": [0, 8192, 16384, 32768, 65536],
+        "matrix_max_tokens": 512,
+        "warmup_seconds": 4.0,
+        "duration_seconds": 15.0,
+        "drain_seconds": 18.0,
+        "stagger_seconds": 0.5,
+        "temperature": 0.0,
+        "classes": [
+            {
+                "name": "interactive",
+                "weight": 1,
+                "kind": "cold",
+                "prompt_tokens": [256, 256],
+                "output_tokens": [512, 512],
+                "think_time_ms": [0, 0],
+            },
+        ],
+    },
+    "random-mix": {
+        "name": "random-mix",
+        "description": (
+            "Seeded variable-concurrency random assortment (takes any -c N; fluctuates active streams "
+            "between C/2 and C, e.g. 4-8 at C=8): every lane rolls a fresh random workload per request "
+            "(Chat, multi-turn Code, heavy cold Docs, Long decode, strict JSON, Tool calls) — repeatable with --seed."
+        ),
+        "mode": "closed-loop",
+        "concurrency": 8,
+        "min_concurrency_ratio": 0.5,
+        "fluctuate_dwell_seconds": [4.0, 9.0],
+        "random_class_per_request": True,
+        "warmup_seconds": 12.0,
+        "duration_seconds": 90.0,
+        "drain_seconds": 20.0,
+        "stagger_seconds": 2.0,
+        "temperature": 0.0,
+        "classes": [
+            {
+                "name": "interactive",
+                "weight": 5,
+                "kind": "cold",
+                "length_skew": "log",
+                "prompt_tokens": [300, 2200],
+                "output_tokens": [96, 320],
+                "think_time_ms": [80, 450],
+            },
+            {
+                "name": "agentic_multiturn",
+                "weight": 5,
+                "kind": "agentic_multiturn",
+                "echo_assistant": True,
+                "use_tools": True,
+                "shared_prefix_pool": "random_mix_agent",
+                "shared_prefix_slots": 2,
+                "shared_prefix_tokens": 1536,
+                "prompt_tokens": [3000, 9000],
+                "turn_delta_tokens": [300, 900],
+                "turns_per_session": [2, 4],
+                "output_tokens": [140, 380],
+                "think_time_ms": [120, 600],
+            },
+            {
+                "name": "heavy_prefill",
+                "weight": 3,
+                "kind": "cold",
+                "length_skew": "log",
+                "prompt_tokens": [12000, 48000],
+                "output_tokens": [96, 256],
+                "think_time_ms": [150, 600],
+                "slo_ttft_ms": 15000.0,
+            },
+            {
+                "name": "long_decode",
+                "weight": 3,
+                "kind": "cold",
+                "length_skew": "log",
+                "prompt_tokens": [800, 3000],
+                "output_tokens": [420, 880],
+                "think_time_ms": [80, 400],
+            },
+            {
+                "name": "structured_json",
+                "weight": 2,
+                "kind": "structured_json",
+                "prompt_tokens": [600, 2800],
+                "output_tokens": [256, 640],
+                "think_time_ms": [80, 400],
+                "slo_ttft_ms": 3000.0,
+            },
+            {
+                "name": "tool_calling",
+                "weight": 2,
+                "kind": "tool_calling",
+                "tool_choice": "required",
+                "prompt_tokens": [600, 2800],
+                "output_tokens": [256, 640],
+                "think_time_ms": [80, 400],
+                "slo_ttft_ms": 3000.0,
+            },
+        ],
+    },
 }
 
 
@@ -990,8 +1196,8 @@ def validate_scenario(spec: dict[str, Any]) -> None:
     if not isinstance(spec, dict):
         raise ValueError("Scenario must be a JSON object")
     mode = spec.get("mode")
-    if mode not in ("closed-loop", "open-loop", "sweep", "suite", "find-max", "find-knee"):
-        raise ValueError("Scenario 'mode' must be 'closed-loop', 'open-loop', 'sweep', 'suite', or 'find-max'")
+    if mode not in ("closed-loop", "open-loop", "sweep", "suite", "find-max", "find-knee", "matrix"):
+        raise ValueError("Scenario 'mode' must be 'closed-loop', 'open-loop', 'sweep', 'suite', 'find-max', or 'matrix'")
     if mode == "suite":
         sstages = spec.get("suite_stages")
         if not isinstance(sstages, list) or not sstages:
@@ -1031,39 +1237,151 @@ def validate_scenario(spec: dict[str, Any]) -> None:
             raise ValueError("find-max scenario 'knee_target_slo_pct' must be in (0, 100]")
         if max_steps <= 0:
             raise ValueError("find-max scenario 'knee_max_steps' must be > 0")
+    if mode == "matrix":
+        m_concs = spec.get("matrix_concurrencies")
+        if (
+            not isinstance(m_concs, list)
+            or not m_concs
+            or any(isinstance(c, bool) or not isinstance(c, int) or c <= 0 for c in m_concs)
+        ):
+            raise ValueError("Matrix scenario must define non-empty positive integer 'matrix_concurrencies'")
+        m_ctxs = spec.get("matrix_contexts")
+        if (
+            not isinstance(m_ctxs, list)
+            or not m_ctxs
+            or any(isinstance(ctx, bool) or not isinstance(ctx, int) or ctx < 0 for ctx in m_ctxs)
+        ):
+            raise ValueError("Matrix scenario must define non-empty non-negative integer 'matrix_contexts'")
+        m_max_tok = spec.get("matrix_max_tokens", 512)
+        if isinstance(m_max_tok, bool) or not isinstance(m_max_tok, int) or m_max_tok <= 0:
+            raise ValueError("Matrix scenario 'matrix_max_tokens' must be a positive integer")
+    if "cancel_rate" in spec and spec["cancel_rate"] is not None:
+        try:
+            cancel_rate = float(spec["cancel_rate"])
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"Scenario 'cancel_rate' must be a number in [0.0, 0.9): {spec['cancel_rate']!r}") from exc
+        if not (0.0 <= cancel_rate < 0.9):
+            raise ValueError(f"Scenario 'cancel_rate' must be in [0.0, 0.9), got {cancel_rate}")
+    if "min_concurrency_ratio" in spec and spec["min_concurrency_ratio"] is not None:
+        try:
+            ratio = float(spec["min_concurrency_ratio"])
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"Scenario 'min_concurrency_ratio' must be in (0.0, 1.0]: {spec['min_concurrency_ratio']!r}") from exc
+        if not (0.0 < ratio <= 1.0):
+            raise ValueError(f"Scenario 'min_concurrency_ratio' must be in (0.0, 1.0], got {ratio}")
+    if "fluctuate_dwell_seconds" in spec and spec["fluctuate_dwell_seconds"] is not None:
+        dwell = spec["fluctuate_dwell_seconds"]
+        if (
+            not isinstance(dwell, (list, tuple))
+            or len(dwell) != 2
+            or float(dwell[0]) <= 0.0
+            or float(dwell[1]) < float(dwell[0])
+        ):
+            raise ValueError(f"Scenario 'fluctuate_dwell_seconds' must be [lo, hi] with 0 < lo <= hi, got {dwell!r}")
+
+
+CORE_SCENARIOS: tuple[str, ...] = (
+    "mixed-c32",
+    "mixed-c8",
+    "random-mix",
+    "realistic-prod",
+    "agentic-coding",
+    "cold-heavy-mix",
+    "find-max",
+    "matrix-quick",
+    "matrix-standard",
+    "soak-5m",
+    "doc-analysis",
+)
+
+CAPABILITY_SCENARIOS: tuple[str, ...] = (
+    "tool-calling",
+    "structured-json",
+    "vision-mixed",
+    "abort-storm",
+    "full-diagnostic",
+    "decode-saturation",
+)
+
+
+def get_scenario_groups() -> list[tuple[str, str, list[str]]]:
+    """Return ordered (group_id, title, scenario_names) covering every built-in scenario."""
+    core = [name for name in CORE_SCENARIOS if name in SCENARIOS]
+    caps = [name for name in CAPABILITY_SCENARIOS if name in SCENARIOS and name not in core]
+    used = set(core) | set(caps)
+    more = [name for name in SCENARIOS if name not in used]
+    groups: list[tuple[str, str, list[str]]] = [
+        ("core", "Core Everyday", core),
+        ("capabilities", "Capabilities & Resilience", caps),
+    ]
+    if more:
+        groups.append(("more", "Sizing & Specialty Sweeps", more))
+    return groups
+
+
+def get_scenario_tab_names(tab: str = "core") -> list[str]:
+    """Return ordered scenario names for a launcher tab ('core', 'capabilities', or 'all')."""
+    groups = {gid: names for gid, _title, names in get_scenario_groups()}
+    if tab == "core":
+        return list(groups.get("core", []))
+    if tab == "capabilities":
+        return list(groups.get("capabilities", []))
+    # 'all' puts Core first, then Capabilities, then Sizing & Specialty Sweeps
+    ordered: list[str] = []
+    for _gid, _title, names in get_scenario_groups():
+        ordered.extend(names)
+    return ordered
 
 
 def list_scenarios_summary() -> str:
-    """Return a formatted plain-text summary of all built-in scenarios."""
+    """Return a formatted plain-text summary of all built-in scenarios grouped by category."""
     lines: list[str] = ["Built-in scenarios:\n"]
-    for name, spec in SCENARIOS.items():
-        mode = spec["mode"]
-        if mode == "suite":
-            n_st = len(spec["suite_stages"])
-            shape = f"{n_st}-stage diagnostic gauntlet (~{spec['duration_seconds']:.0f}s/stage)"
-            classes = " → ".join(f"{s['name']}(C={s['concurrency']})" for s in spec["suite_stages"])
-        elif mode in ("find-max", "find-knee"):
-            lo_r = f"{float(spec.get('knee_start_rps', spec.get('rps', 1.0))):g}"
-            hi_r = f"{float(spec.get('knee_max_rps', 64.0)):g}"
-            slo_t = f"{float(spec.get('knee_target_slo_pct', 90.0)):g}"
-            shape = f"find-max {lo_r}-{hi_r}rps, target>={slo_t}% SLO, cap={spec['concurrency']}, {spec['duration_seconds']:.0f}s/step"
-            classes = ", ".join(f"{c['name']}(w={c['weight']})" for c in spec["classes"])
-        elif mode == "sweep":
-            if spec.get("rps_stages"):
-                cap = spec.get("concurrency", 96)
-                shape = f"open-sweep rps={spec['rps_stages']}, cap={cap}, {spec['duration_seconds']:.0f}s/stage"
+    for _gid, title, names in get_scenario_groups():
+        lines.append(f"=== {title} ({len(names)}) ===\n")
+        for name in names:
+            spec = SCENARIOS[name]
+            mode = spec["mode"]
+            if mode == "suite":
+                n_st = len(spec["suite_stages"])
+                shape = f"{n_st}-stage diagnostic gauntlet (~{spec['duration_seconds']:.0f}s/stage)"
+                classes = " → ".join(f"{s['name']}(C={s['concurrency']})" for s in spec["suite_stages"])
+            elif mode in ("find-max", "find-knee"):
+                lo_r = f"{float(spec.get('knee_start_rps', spec.get('rps', 1.0))):g}"
+                hi_r = f"{float(spec.get('knee_max_rps', 64.0)):g}"
+                slo_t = f"{float(spec.get('knee_target_slo_pct', 90.0)):g}"
+                shape = f"find-max {lo_r}-{hi_r}rps, target>={slo_t}% SLO, cap={spec['concurrency']}, {spec['duration_seconds']:.0f}s/step"
+                classes = ", ".join(f"{c['name']}(w={c['weight']})" for c in spec["classes"])
+            elif mode == "sweep":
+                if spec.get("rps_stages"):
+                    cap = spec.get("concurrency", 96)
+                    shape = f"open-sweep rps={spec['rps_stages']}, cap={cap}, {spec['duration_seconds']:.0f}s/stage"
+                else:
+                    shape = f"stages={spec['stages']}, {spec['duration_seconds']:.0f}s/stage"
+                classes = ", ".join(f"{c['name']}(w={c['weight']})" for c in spec["classes"])
+            elif mode == "open-loop":
+                shape = f"open-loop rps={spec['rps']}, cap={spec['concurrency']}, {spec['duration_seconds']:.0f}s"
+                classes = ", ".join(f"{c['name']}(w={c['weight']})" for c in spec["classes"])
+            elif mode == "matrix":
+                cs_str = ",".join(str(c) for c in (spec.get("matrix_concurrencies") or []))
+                ctx_str = ",".join(format_context_label(int(ctx)) for ctx in (spec.get("matrix_contexts") or []))
+                shape = f"matrix C={cs_str} × {ctx_str}, {spec['duration_seconds']:.0f}s/cell"
+                classes = ", ".join(f"{c['name']}(w={c['weight']})" for c in spec["classes"])
             else:
-                shape = f"stages={spec['stages']}, {spec['duration_seconds']:.0f}s/stage"
-            classes = ", ".join(f"{c['name']}(w={c['weight']})" for c in spec["classes"])
-        elif mode == "open-loop":
-            shape = f"open-loop rps={spec['rps']}, cap={spec['concurrency']}, {spec['duration_seconds']:.0f}s"
-            classes = ", ".join(f"{c['name']}(w={c['weight']})" for c in spec["classes"])
-        else:
-            shape = f"C={spec['concurrency']}, warmup={spec['warmup_seconds']:.0f}s + measure={spec['duration_seconds']:.0f}s"
-            classes = ", ".join(f"{c['name']}(w={c['weight']})" for c in spec["classes"])
-        lines.append(f"  {name:<18} [{shape}]")
-        lines.append(f"    {spec['description']}")
-        lines.append(f"    {'Stages' if mode == 'suite' else 'Mix'}: {classes}\n")
+                c_val = int(spec["concurrency"])
+                min_r = spec.get("min_concurrency_ratio")
+                if min_r is not None and float(min_r) < 1.0 and c_val > 1:
+                    min_c = max(1, int(c_val * float(min_r)))
+                    c_lbl = f"C={min_c}-{c_val} rand" if spec.get("random_class_per_request") else f"C={min_c}-{c_val}"
+                else:
+                    c_lbl = f"C={c_val} rand" if spec.get("random_class_per_request") else f"C={c_val}"
+                shape = f"{c_lbl}, warmup={spec['warmup_seconds']:.0f}s + measure={spec['duration_seconds']:.0f}s"
+                classes = ", ".join(f"{c['name']}(w={c['weight']})" for c in spec["classes"])
+            cr = float(spec.get("cancel_rate") or 0.0)
+            if cr > 0.0:
+                shape = f"{shape}, abort={cr * 100:.0f}%"
+            lines.append(f"  {name:<18} [{shape}]")
+            lines.append(f"    {spec['description']}")
+            lines.append(f"    {'Stages' if mode == 'suite' else 'Mix'}: {classes}\n")
     return "\n".join(lines)
 
 

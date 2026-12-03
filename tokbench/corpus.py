@@ -13,6 +13,7 @@ import copy
 import hashlib
 import json
 import random
+import threading
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -21,6 +22,13 @@ from .media import generate_synthetic_png_data_uri
 # Calibrated ~3.05 chars/token for dense Rust/telemetry technical blocks on
 # DeepSeek/Qwen/Llama BPE tokenizers (prevents +25-40% prompt overshoot).
 CHARS_PER_TOKEN = 3.05
+_MIN_CHARS_PER_TOKEN = 1.8
+_MAX_CHARS_PER_TOKEN = 7.5
+_MAX_TOOLS_JSON_CHARS = 65536
+
+
+def _clamp_chars_per_token(val: float) -> float:
+    return max(_MIN_CHARS_PER_TOKEN, min(_MAX_CHARS_PER_TOKEN, float(val)))
 
 # Deterministic minimal coding-agent tool schema so DeepSeek-V4.1 / Qwen
 # multi-turn agentic workloads preserve thinking/prefix continuity cleanly.
@@ -480,8 +488,9 @@ _VISION_TASKS = (
 )
 
 
-def estimate_tokens(text: str) -> int:
-    return max(1, int(round(len(text) / CHARS_PER_TOKEN)))
+def estimate_tokens(text: str, chars_per_token: float = CHARS_PER_TOKEN) -> int:
+    cpt = _clamp_chars_per_token(chars_per_token)
+    return max(1, int(round(len(text) / cpt)))
 
 
 def _make_code_snippet(rng: random.Random, idx: int, sub: str, op: str) -> str:
@@ -535,9 +544,19 @@ def _make_telemetry_block(rng: random.Random, idx: int, sub: str, op: str) -> st
     )
 
 
-def build_technical_body(rng: random.Random, target_tokens: int, *, tag: str) -> str:
+def build_technical_body(
+    rng: random.Random,
+    target_tokens: int,
+    *,
+    tag: str = "",
+    chars_per_token: float = CHARS_PER_TOKEN,
+) -> str:
     """Build realistic, non-repetitive technical context close to target_tokens."""
-    target_chars = max(120, int(target_tokens * CHARS_PER_TOKEN))
+    cpt = _clamp_chars_per_token(chars_per_token)
+    if cpt == CHARS_PER_TOKEN:
+        target_chars = max(120, int(target_tokens * CHARS_PER_TOKEN))
+    else:
+        target_chars = max(32, int(round(target_tokens * cpt)))
     parts: list[str] = [f"[ContextTag: {tag}]"]
     total_chars = len(parts[0])
     block_idx = 0
@@ -634,6 +653,78 @@ class GeneratedRequest:
             self.prompt_fingerprint = h.hexdigest()[:16]
 
 
+def measure_request_prompt_chars(req: GeneratedRequest) -> int:
+    """Return total prompt text characters for req, excluding base64 image data URIs."""
+    total = 0
+    for msg in req.messages:
+        if not isinstance(msg, dict):
+            continue
+        content = msg.get("content")
+        if isinstance(content, str):
+            total += len(content)
+        elif isinstance(content, list):
+            for part in content:
+                if isinstance(part, dict):
+                    if part.get("type") == "image_url" or ("image_url" in part and "text" not in part):
+                        continue
+                    text = part.get("text")
+                    if isinstance(text, str):
+                        total += len(text)
+                elif isinstance(part, str):
+                    total += len(part)
+        reasoning = msg.get("reasoning_content")
+        if isinstance(reasoning, str):
+            total += len(reasoning)
+
+    if req.tools:
+        try:
+            tools_json = json.dumps(req.tools, ensure_ascii=False, separators=(",", ":"))
+            total += min(len(tools_json), _MAX_TOOLS_JSON_CHARS)
+        except (TypeError, ValueError):
+            pass
+    return total
+
+
+def make_calibration_request(run_nonce: str = "cal") -> GeneratedRequest:
+    """Build a deterministic ~256-token technical probe request for tokenizer calibration."""
+    h = hashlib.blake2b(f"calibration:{run_nonce}".encode("utf-8"), digest_size=8).digest()
+    rng = random.Random(int.from_bytes(h, "little"))
+    sys_content = (
+        "You are a precise systems performance engineer. "
+        "Answer thoroughly with concrete technical detail."
+    )
+    task = "Identify the primary latency bottleneck in the telemetry excerpt below in one concise phrase."
+    target_tokens = 256
+    body_budget = max(
+        128,
+        target_tokens
+        - estimate_tokens(sys_content, CHARS_PER_TOKEN)
+        - estimate_tokens(task, CHARS_PER_TOKEN),
+    )
+    session_id = f"{run_nonce}-cal-probe-0"
+    context = build_technical_body(
+        rng,
+        body_budget,
+        tag=f"{session_id} class=calibration",
+        chars_per_token=CHARS_PER_TOKEN,
+    )
+    messages = [
+        {"role": "system", "content": sys_content},
+        {"role": "user", "content": f"{task}\n\n{context}"},
+    ]
+    return GeneratedRequest(
+        request_id="cal-probe-0",
+        traffic_class="calibration",
+        lane_id=0,
+        turn_index=0,
+        session_id=session_id,
+        expected_cache_mode="cold",
+        target_prompt_tokens=target_tokens,
+        max_tokens=1,
+        messages=messages,
+    )
+
+
 @dataclass
 class AgenticSessionState:
     """Tracks multi-turn conversation history for a prefix-sharing agentic lane."""
@@ -672,15 +763,19 @@ class DeterministicPromptFactory:
         output_scale: float = 1.0,
         echo_assistant: bool = False,
         lane_classes: list[dict[str, Any]] | None = None,
+        chars_per_token: float = CHARS_PER_TOKEN,
     ) -> None:
         self.seed = seed
         self.run_nonce = run_nonce
         self.prompt_scale = max(0.05, float(prompt_scale))
         self.output_scale = max(0.05, float(output_scale))
         self.echo_assistant = echo_assistant
+        self._cpt_lock = threading.Lock()
+        self._chars_per_token: float = _clamp_chars_per_token(chars_per_token)
+        self._cpt_calibrated: bool = False
         self._sessions: dict[int, AgenticSessionState] = {}
         self._lane_counters: dict[int, int] = {}
-        self._shared_prefixes: dict[tuple[str, int, int], str] = {}
+        self._shared_prefixes: dict[tuple[str, int, int, float], str] = {}
         self._class_lane_ranks: dict[tuple[str, int], int] = {}
         if lane_classes:
             per_cls: dict[str, int] = {}
@@ -689,12 +784,35 @@ class DeterministicPromptFactory:
                 self._class_lane_ranks[(cname, lid)] = per_cls.get(cname, 0)
                 per_cls[cname] = per_cls.get(cname, 0) + 1
 
+    @property
+    def chars_per_token(self) -> float:
+        with self._cpt_lock:
+            return self._chars_per_token
+
+    def calibrate_chars_per_token(self, observed_chars: int, actual_prompt_tokens: int) -> float:
+        """Update chars_per_token from observed prompt chars and server-reported prompt_tokens."""
+        with self._cpt_lock:
+            if observed_chars < 200 or actual_prompt_tokens < 40:
+                return self._chars_per_token
+            sample_cpt = _clamp_chars_per_token(observed_chars / float(actual_prompt_tokens))
+            if not self._cpt_calibrated:
+                self._chars_per_token = sample_cpt
+                self._cpt_calibrated = True
+            else:
+                self._chars_per_token = 0.30 * sample_cpt + 0.70 * self._chars_per_token
+            return self._chars_per_token
+
     def record_assistant_reply(self, lane_id: int, content: str, reasoning: str = "") -> None:
         """Store actual server reply so Turn N+1 preserves exact terminal KV snapshots."""
         sess = self._sessions.get(lane_id)
         if sess is not None and (content or reasoning):
             sess.last_assistant_content = content
             sess.last_assistant_reasoning = reasoning
+
+    def has_open_session(self, lane_id: int) -> bool:
+        """Return True when lane_id is mid-way through a multi-turn agentic session."""
+        sess = self._sessions.get(lane_id)
+        return sess is not None and sess.turn < sess.max_turns
 
     def _class_rank(self, cls_name: str, lane_id: int) -> int:
         rank = self._class_lane_ranks.get((cls_name, lane_id))
@@ -721,8 +839,16 @@ class DeterministicPromptFactory:
             return max(lo_i, min(hi_i, int(round(val))))
         return rng.randint(lo_i, hi_i)
 
-    def _get_shared_prefix(self, pool_name: str, slot_idx: int, target_tokens: int) -> str:
-        key = (pool_name, slot_idx, target_tokens)
+    def _get_shared_prefix(
+        self,
+        pool_name: str,
+        slot_idx: int,
+        target_tokens: int,
+        *,
+        chars_per_token: float | None = None,
+    ) -> str:
+        cpt = self.chars_per_token if chars_per_token is None else _clamp_chars_per_token(chars_per_token)
+        key = (pool_name, slot_idx, target_tokens, round(cpt, 2))
         cached = self._shared_prefixes.get(key)
         if cached is not None:
             return cached
@@ -732,6 +858,7 @@ class DeterministicPromptFactory:
             srng,
             max(128, target_tokens),
             tag=f"{self.run_nonce}-shared-{pool_name}-{slot_idx} tool_schema_and_policy",
+            chars_per_token=cpt,
         )
         text = f"{_AGENTIC_SYSTEM_PROMPT}\n\nShared Workspace & Tool Definitions:\n{blob}"
         self._shared_prefixes[key] = text
@@ -783,23 +910,24 @@ class DeterministicPromptFactory:
         else:
             task = rng.choice(_INTERACTIVE_TASKS)
 
+        cpt = self.chars_per_token
         shared_pool = class_spec.get("shared_prefix_pool")
         shared_toks = self._scale_prompt(int(class_spec.get("shared_prefix_tokens", 0))) if shared_pool else 0
         if shared_pool and shared_toks > 0:
             pool_slots = max(1, int(class_spec.get("shared_prefix_slots", 2)))
             slot_idx = self._class_rank(cls_name, lane_id) % pool_slots
-            sys_content = self._get_shared_prefix(str(shared_pool), slot_idx, shared_toks)
-            body_budget = max(64, target_prompt - shared_toks - estimate_tokens(task) - 16)
+            sys_content = self._get_shared_prefix(str(shared_pool), slot_idx, shared_toks, chars_per_token=cpt)
+            body_budget = max(64, target_prompt - shared_toks - estimate_tokens(task, cpt) - 16)
             expected_cache = "shared_prefix"
         else:
             sys_content = (
                 "You are a precise systems performance engineer. "
                 "Answer thoroughly with concrete technical detail."
             )
-            body_budget = max(40, target_prompt - estimate_tokens(task) - 16)
+            body_budget = max(40, target_prompt - estimate_tokens(task, cpt) - 16)
             expected_cache = "cold"
 
-        context = build_technical_body(rng, body_budget, tag=tag)
+        context = build_technical_body(rng, body_budget, tag=tag, chars_per_token=cpt)
         user_content = f"{task}\n\n{context}"
         messages = [
             {"role": "system", "content": sys_content},
@@ -841,23 +969,24 @@ class DeterministicPromptFactory:
         schema_obj = copy.deepcopy(STRUCTURED_SCHEMAS[schema_name])
         task = _STRUCTURED_JSON_TASKS[schema_name]
 
+        cpt = self.chars_per_token
         shared_pool = class_spec.get("shared_prefix_pool")
         shared_toks = self._scale_prompt(int(class_spec.get("shared_prefix_tokens", 0))) if shared_pool else 0
         if shared_pool and shared_toks > 0:
             pool_slots = max(1, int(class_spec.get("shared_prefix_slots", 2)))
             slot_idx = self._class_rank(cls_name, lane_id) % pool_slots
-            sys_content = self._get_shared_prefix(str(shared_pool), slot_idx, shared_toks)
-            body_budget = max(64, target_prompt - shared_toks - estimate_tokens(task) - 16)
+            sys_content = self._get_shared_prefix(str(shared_pool), slot_idx, shared_toks, chars_per_token=cpt)
+            body_budget = max(64, target_prompt - shared_toks - estimate_tokens(task, cpt) - 16)
             expected_cache = "shared_prefix"
         else:
             sys_content = (
                 "You are a precise systems reliability analyzer. "
                 "Respond exclusively with valid JSON conforming strictly to the requested JSON Schema."
             )
-            body_budget = max(40, target_prompt - estimate_tokens(task) - 16)
+            body_budget = max(40, target_prompt - estimate_tokens(task, cpt) - 16)
             expected_cache = "cold"
 
-        context = build_technical_body(rng, body_budget, tag=tag)
+        context = build_technical_body(rng, body_budget, tag=tag, chars_per_token=cpt)
         user_content = f"{task}\n\n{context}"
         messages = [
             {"role": "system", "content": sys_content},
@@ -966,13 +1095,14 @@ class DeterministicPromptFactory:
                 f"- max_wait_seconds: {max_wait_seconds}"
             )
 
+        cpt = self.chars_per_token
         shared_pool = class_spec.get("shared_prefix_pool")
         shared_toks = self._scale_prompt(int(class_spec.get("shared_prefix_tokens", 0))) if shared_pool else 0
         if shared_pool and shared_toks > 0:
             pool_slots = max(1, int(class_spec.get("shared_prefix_slots", 2)))
             slot_idx = self._class_rank(cls_name, lane_id) % pool_slots
-            sys_content = self._get_shared_prefix(str(shared_pool), slot_idx, shared_toks)
-            body_budget = max(64, target_prompt - shared_toks - estimate_tokens(task) - 16)
+            sys_content = self._get_shared_prefix(str(shared_pool), slot_idx, shared_toks, chars_per_token=cpt)
+            body_budget = max(64, target_prompt - shared_toks - estimate_tokens(task, cpt) - 16)
             expected_cache = "shared_prefix"
         else:
             sys_content = (
@@ -980,10 +1110,10 @@ class DeterministicPromptFactory:
                 "Always invoke the appropriate declared tool(s) via structured function calling using the "
                 "exact parameter values provided in the prompt. Never emit raw XML tags or prose instead of tool calls."
             )
-            body_budget = max(40, target_prompt - estimate_tokens(task) - 16)
+            body_budget = max(40, target_prompt - estimate_tokens(task, cpt) - 16)
             expected_cache = "cold"
 
-        context = build_technical_body(rng, body_budget, tag=tag)
+        context = build_technical_body(rng, body_budget, tag=tag, chars_per_token=cpt)
         user_content = f"{task}\n\n{context}"
         messages = [
             {"role": "system", "content": sys_content},
@@ -1047,13 +1177,14 @@ class DeterministicPromptFactory:
             img_seed = (self.seed * 1315423911 + slot * 2654435761) & 0x7FFFFFFF
             data_uris.append(generate_synthetic_png_data_uri(img_seed, width=img_w, height=img_h))
 
+        cpt = self.chars_per_token
         task = rng.choice(_VISION_TASKS)
         sys_content = (
             "You are a multimodal systems performance analyst. "
             "Inspect all attached diagnostic images and telemetry excerpts accurately."
         )
-        body_budget = max(40, target_prompt - estimate_tokens(task) - 16)
-        context = build_technical_body(rng, body_budget, tag=tag)
+        body_budget = max(40, target_prompt - estimate_tokens(task, cpt) - 16)
+        context = build_technical_body(rng, body_budget, tag=tag, chars_per_token=cpt)
         user_text = f"{task}\n\n[ImageSpec: count={images_per_req} size={img_w}x{img_h}]\n{context}"
 
         user_parts: list[dict[str, Any]] = [{"type": "text", "text": user_text}]
@@ -1091,6 +1222,7 @@ class DeterministicPromptFactory:
         turns_min, turns_max = class_spec.get("turns_per_session", (4, 6))
         skew = class_spec.get("length_skew", "log")
 
+        cpt = self.chars_per_token
         use_tools = bool(class_spec.get("use_tools", False))
         tools_payload = AGENTIC_TOOLS if use_tools else None
 
@@ -1106,9 +1238,14 @@ class DeterministicPromptFactory:
             if shared_pool and shared_toks > 0:
                 pool_slots = max(1, int(class_spec.get("shared_prefix_slots", 2)))
                 slot_idx = self._class_rank(cls_name, lane_id) % pool_slots
-                shared_header = self._get_shared_prefix(str(shared_pool), slot_idx, shared_toks)
+                shared_header = self._get_shared_prefix(str(shared_pool), slot_idx, shared_toks, chars_per_token=cpt)
                 repo_budget = max(128, base_tokens - shared_toks - 60)
-                repo_blob = build_technical_body(rng, repo_budget, tag=f"{session_id} repo_snapshot")
+                repo_blob = build_technical_body(
+                    rng,
+                    repo_budget,
+                    tag=f"{session_id} repo_snapshot",
+                    chars_per_token=cpt,
+                )
                 system_msg = {"role": "system", "content": shared_header}
                 first_user = {
                     "role": "user",
@@ -1124,6 +1261,7 @@ class DeterministicPromptFactory:
                     rng,
                     max(80, base_tokens - 60),
                     tag=f"{session_id} repo_snapshot",
+                    chars_per_token=cpt,
                 )
                 system_msg = {
                     "role": "system",
@@ -1176,6 +1314,7 @@ class DeterministicPromptFactory:
                 rng,
                 max(48, delta_tokens // 2),
                 tag=f"{sess.session_id} assistant_turn_{sess.turn}",
+                chars_per_token=cpt,
             )
             asst_msg = {"role": "assistant", "content": assistant_stub}
         sub = rng.choice(_SUBSYSTEMS)
@@ -1198,12 +1337,13 @@ class DeterministicPromptFactory:
             rng,
             max(48, delta_tokens // 2),
             tag=f"{sess.session_id} user_turn_{turn_num}",
+            chars_per_token=cpt,
         )
         sess.messages.append(asst_msg)
         sess.messages.append({"role": "user", "content": f"{followup_lead}\n\n{followup_body}"})
         sess.turn = turn_num
 
-        total_est = sum(estimate_tokens(str(m.get("content", ""))) for m in sess.messages)
+        total_est = sum(estimate_tokens(str(m.get("content", "")), cpt) for m in sess.messages)
         return GeneratedRequest(
             request_id=req_id,
             traffic_class=cls_name,

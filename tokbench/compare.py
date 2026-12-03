@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from . import SUPPORTED_SCHEMAS
+from .scenarios import format_context_label
 from .tui import ansi_truncate, ansi_visible_len, enable_windows_vt100, format_endpoint_host
 
 # ANSI color palette
@@ -389,9 +390,9 @@ def _box_lines(title: str, body_lines: list[str], *, width: int, st_c: _Style) -
 def _wrap_finding(badge: str, area: str, message: str, *, width: int, st_c: _Style) -> list[str]:
     """Word-wrap diagnostic lines with a clean hanging indent (no mid-word breaks)."""
     lead_plain = f"  [MEDIUM] ({area}) "
-    indent_w = 12
-    avail_first = max(24, width - len(lead_plain))
-    avail_cont = max(24, width - indent_w)
+    indent_w = 4 if width < 56 else 12
+    avail_first = max(20, width - len(lead_plain))
+    avail_cont = max(20, width - indent_w)
     wrapped = textwrap.wrap(message, width=avail_first, subsequent_indent="")
     if not wrapped:
         return [f"  {badge} {st_c.dim('(' + area + ')')}"]
@@ -400,6 +401,48 @@ def _wrap_finding(badge: str, area: str, message: str, *, width: int, st_c: _Sty
     if rest:
         for chunk in textwrap.wrap(rest, width=avail_cont):
             out.append(" " * indent_w + chunk)
+    return out
+
+
+def _wrap_parts(
+    prefix: str,
+    parts: list[str],
+    *,
+    width: int,
+    sep: str,
+    cont_indent: str,
+) -> list[str]:
+    """Pack pre-styled atomic chunks within `width`, breaking cleanly between chunks."""
+    items = [p for p in parts if p]
+    if not items:
+        return [prefix.rstrip()] if prefix.strip() else []
+    sep_len = ansi_visible_len(sep)
+    pref_len = ansi_visible_len(prefix)
+    cont_len = ansi_visible_len(cont_indent)
+    out: list[str] = []
+    cur = prefix
+    cur_len = pref_len
+    has_on_line = False
+    for item in items:
+        item_len = ansi_visible_len(item)
+        if not has_on_line:
+            if pref_len > cont_len and pref_len + item_len > width and prefix.strip():
+                out.append(prefix.rstrip())
+                cur = cont_indent + item
+                cur_len = cont_len + item_len
+            else:
+                cur = cur + item
+                cur_len += item_len
+            has_on_line = True
+        elif cur_len + sep_len + item_len <= width:
+            cur = cur + sep + item
+            cur_len += sep_len + item_len
+        else:
+            out.append(cur)
+            cur = cont_indent + item
+            cur_len = cont_len + item_len
+    if has_on_line:
+        out.append(cur)
     return out
 
 
@@ -529,6 +572,65 @@ def _sanity_tool_valid_pct(sanity: dict[str, Any] | None) -> float | None:
     return int(sanity.get("tool_valid_count") or 0) / t_chk * 100.0
 
 
+def _matrix_ctx_pairs(mat: dict[str, Any]) -> list[tuple[int, str]]:
+    """Return ordered (context_tokens, context_label) pairs for a matrix artifact section."""
+    ctxs = mat.get("contexts")
+    lbls = mat.get("context_labels")
+    pairs: list[tuple[int, str]] = []
+    if isinstance(ctxs, list) and ctxs:
+        for i, raw_tok in enumerate(ctxs):
+            try:
+                tok = int(raw_tok)
+            except (TypeError, ValueError):
+                continue
+            lbl = (
+                str(lbls[i]).strip()
+                if isinstance(lbls, list) and i < len(lbls) and str(lbls[i]).strip()
+                else format_context_label(tok)
+            )
+            pairs.append((tok, lbl))
+        if pairs:
+            return pairs
+    seen: set[tuple[int, str]] = set()
+    for src_key in ("decode_cells", "prefill_rows"):
+        for item in mat.get(src_key) or []:
+            if not isinstance(item, dict):
+                continue
+            try:
+                tok = int(item.get("context_tokens", 0))
+            except (TypeError, ValueError):
+                tok = 0
+            lbl = str(item.get("context_label") or format_context_label(tok)).strip()
+            pair = (tok, lbl)
+            if pair not in seen:
+                seen.add(pair)
+                pairs.append(pair)
+    return pairs
+
+
+def _matrix_decode_lookups(
+    mat: dict[str, Any],
+) -> tuple[dict[tuple[int, int], dict[str, Any]], dict[tuple[str, int], dict[str, Any]]]:
+    by_tok: dict[tuple[int, int], dict[str, Any]] = {}
+    by_lbl: dict[tuple[str, int], dict[str, Any]] = {}
+    for cell in mat.get("decode_cells") or []:
+        if not isinstance(cell, dict):
+            continue
+        try:
+            conc = int(cell.get("concurrency", 0))
+        except (TypeError, ValueError):
+            continue
+        if cell.get("context_tokens") is not None:
+            try:
+                by_tok[(int(cell["context_tokens"]), conc)] = cell
+            except (TypeError, ValueError):
+                pass
+        lbl = str(cell.get("context_label") or "").strip()
+        if lbl:
+            by_lbl[(lbl, conc)] = cell
+    return by_tok, by_lbl
+
+
 def _format_canary_label(canary: dict[str, Any]) -> tuple[str, bool]:
     passed = bool(canary.get("passed"))
     total = int(canary.get("total_probes") or 0)
@@ -549,12 +651,29 @@ def format_single_summary(
     color: bool | None = None,
     width: int | None = None,
 ) -> str:
-    """Render a colored, responsive, publication-grade summary for a single run."""
+    """Render a colored, responsive, terminal- and phone-friendly summary for a single run."""
     use_color = should_use_color() if color is None else color
     st_c = _Style(use_color)
     w = _detect_width(width)
-    bar_w = min(w, 98)
-    narrow = bar_w < 90
+    # Keep single-run summaries in a crisp <=76-col column (matching the Share Card)
+    # and adapt seamlessly down to 44-col phone terminals with clean chunk wrapping.
+    bar_w = min(w, 76)
+    phone = bar_w < 64
+    narrow = bar_w < 84
+    dot_sep = f" {st_c.dim('·')} "
+    pipe_sep = f" {st_c.dim('│')} "
+    lbl_w = 10 if not phone else 8
+    cont_pad = " " * (4 if phone else (lbl_w + 3))
+
+    def _kv_row(label: str, parts: list[str], *, sep: str | None = None) -> list[str]:
+        pref = f"  {st_c.dim(f'{label:<{lbl_w}}')} "
+        return _wrap_parts(
+            pref,
+            parts,
+            width=bar_w,
+            sep=dot_sep if sep is None else sep,
+            cont_indent=cont_pad,
+        )
 
     meta = artifact["meta"]
     cfg = artifact["config"]
@@ -606,36 +725,47 @@ def format_single_summary(
     if ep_host:
         meta_line_parts.append(ep_host)
     meta_line_parts.extend([
-        f"Window {win_lbl} (wall {artifact['wall_elapsed_seconds']}s)",
+        f"Win {win_lbl} (wall {float(artifact['wall_elapsed_seconds']):.1f}s)",
         f"Seed {cfg['seed']}",
         f"fp {cfg['workload_fingerprint']}",
     ])
     if cfg.get("transport") == "async":
         meta_line_parts.append("transport async")
+    if cfg.get("token_sizing") == "strict" and cfg.get("calibrated_chars_per_token"):
+        meta_line_parts.append(f"strict {float(cfg['calibrated_chars_per_token']):.2f}ch/tok")
+    elif cfg.get("token_sizing") == "approx":
+        meta_line_parts.append("approx sizing")
+    if cfg.get("no_thinking"):
+        meta_line_parts.append("no-think")
+    elif cfg.get("reasoning_effort"):
+        meta_line_parts.append(f"effort {cfg['reasoning_effort']}")
     prompts_base = _path_basename(cfg.get("prompts_file"))
     if prompts_base:
         meta_line_parts.append(f"trace {prompts_base}")
     corpus_base = _path_basename(cfg.get("corpus_dir"))
     if corpus_base:
         meta_line_parts.append(f"corpus {corpus_base}")
-    lines: list[str] = [
-        f"{st_c.wrap('TOKBENCH', _BOLD, _WHITE)}  {st_c.dim('│')}  {id_hdr}  {st_c.dim('│')}  "
-        f"{st_c.wrap(cfg['scenario_name'], _CYAN)} ({st['stage_name']} · {cfg['mode']})  {st_c.dim('│')}  "
+    hdr_parts = [
+        st_c.wrap("TOKBENCH", _BOLD, _WHITE),
+        id_hdr,
+        f"{st_c.wrap(cfg['scenario_name'], _CYAN)} ({st['stage_name']} · {cfg['mode']})",
         f"{st_c.wrap(eng.upper(), _BOLD, eng_col)}{partial_hdr_badge}",
-        st_c.dim(" · ".join(meta_line_parts)) + hw_note,
     ]
+    lines: list[str] = _wrap_parts("", hdr_parts, width=bar_w, sep=pipe_sep, cont_indent="  ")
+    meta_styled = [st_c.dim(p) for p in meta_line_parts] + meta_extras
+    lines.extend(_wrap_parts("", meta_styled, width=bar_w, sep=dot_sep, cont_indent="  "))
 
     # Full-Diagnostic Suite Scorecard (when mode == "suite")
     scorecard = artifact.get("suite_scorecard") or []
     if scorecard:
         lines.append("")
-        lines.append(st_c.section("Full-Diagnostic Engine Scorecard (Strengths & Weaknesses)"))
+        lines.append(st_c.section("Full-Diagnostic Engine Scorecard"))
         for sc in scorecard:
             g = sc["grade"]
             g_col = _GREEN if g == "STRONG" else (_YELLOW if g == "OK" else _RED)
             g_badge = st_c.wrap(f"[{g:<6}]", _BOLD, g_col)
-            axis_s = st_c.bold(f"{sc['axis']:<24}")
-            lines.append(f"  {g_badge} {axis_s} {sc['note']}")
+            axis_s = st_c.bold(sc["axis"])
+            lines.extend(_wrap_finding(g_badge, sc["axis"], str(sc["note"]), width=bar_w, st_c=st_c))
 
     # Goodput Knee Summary (when mode == "find-max" / "find-knee")
     knee = artifact.get("knee_summary") if isinstance(artifact.get("knee_summary"), dict) and artifact.get("knee_summary") else None
@@ -657,81 +787,177 @@ def format_single_summary(
             usr_s = f"{float(k_usr):.1f} tok/s" if k_usr is not None else "-"
             t99_s = f"{float(k_t99):,.0f}ms" if k_t99 is not None else "-"
             slo_s = st_c.grade_pct_high_good(k_slo, good=k_tgt, warn=max(0.0, k_tgt - 15.0))
-            lines.append(
-                f"  {st_c.dim('Max Sustainable Goodput:')} {rps_s} "
-                f"({st_c.bold(tok_s)} · User p50 {st_c.wrap(usr_s, _BRIGHT_CYAN)} · "
-                f"TTFT p99 {t99_s} · SLO {slo_s} >= {k_tgt:.0f}%)"
-            )
+            lines.extend(_wrap_parts(
+                f"  {st_c.dim('Max Sustainable Goodput:')} ",
+                [
+                    rps_s,
+                    st_c.bold(tok_s),
+                    f"User p50 {st_c.wrap(usr_s, _BRIGHT_CYAN)}",
+                    f"TTFT p99 {t99_s}",
+                    f"SLO {slo_s} (>={k_tgt:.0f}%)",
+                ],
+                width=bar_w,
+                sep=dot_sep,
+                cont_indent="    ",
+            ))
         else:
             slo_s = st_c.grade_pct_high_good(k_slo, good=k_tgt, warn=max(0.0, k_tgt - 15.0))
-            lines.append(
-                f"  {st_c.dim('Max Sustainable Goodput:')} {st_c.wrap('None', _BOLD, _RED)} "
-                f"(starting RPS missed target SLO >= {k_tgt:.0f}%; observed SLO {slo_s})"
-            )
+            lines.extend(_wrap_parts(
+                f"  {st_c.dim('Max Sustainable Goodput:')} ",
+                [
+                    st_c.wrap("None", _BOLD, _RED),
+                    f"missed SLO >={k_tgt:.0f}% (got {slo_s})",
+                ],
+                width=bar_w,
+                sep=dot_sep,
+                cont_indent="    ",
+            ))
         if k_fail is not None:
-            lines.append(
-                f"  {st_c.dim('Boundary:')} Breached at {st_c.wrap(f'{float(k_fail):.2f} req/s', _YELLOW)} "
-                f"({k_n} stages tested)"
-            )
+            lines.extend(_kv_row("Boundary", [
+                f"Breached at {st_c.wrap(f'{float(k_fail):.2f} req/s', _YELLOW)}",
+                f"{k_n} stages tested",
+            ]))
         elif k_ceil and k_rps is not None:
-            lines.append(
-                f"  {st_c.dim('Boundary:')} Ceiling hit at {st_c.wrap(f'{float(k_rps):.2f} req/s', _GREEN)} "
-                f"({k_n} stages tested without SLO breach)"
-            )
+            lines.extend(_kv_row("Boundary", [
+                f"Ceiling hit at {st_c.wrap(f'{float(k_rps):.2f} req/s', _GREEN)}",
+                f"{k_n} stages (no breach)",
+            ]))
         else:
-            lines.append(f"  {st_c.dim('Boundary:')} {k_n} stages tested")
+            lines.extend(_kv_row("Boundary", [f"{k_n} stages tested"]))
+
+    # Pure Prefill & Decode Matrix Tables (when mode == "matrix")
+    mat = artifact.get("matrix") if isinstance(artifact.get("matrix"), dict) and artifact.get("matrix") else None
+    if mat:
+        pf_rows = mat.get("prefill_rows") or []
+        if pf_rows:
+            lines.append("")
+            lines.append(st_c.section("Pure Cold Prefill Speed (C=1)"))
+            if narrow:
+                for row in pf_rows:
+                    if not isinstance(row, dict):
+                        continue
+                    ctx_lbl = str(row.get("context_label") or format_context_label(int(row.get("context_tokens") or 0)))
+                    r_st = str(row.get("status") or "ok").lower()
+                    if r_st == "skipped":
+                        reason = str(row.get("skip_reason") or "").strip()
+                        sk_s = f"SKIP ({reason})" if reason else "SKIP"
+                        lines.append(f"  {st_c.bold(f'{ctx_lbl:<8}')} {st_c.wrap(sk_s, _BOLD, _YELLOW)}")
+                    elif r_st == "error":
+                        err_msg = str(row.get("error") or "").strip()
+                        err_part = f" ({err_msg[:40]})" if err_msg else ""
+                        lines.append(f"  {st_c.bold(f'{ctx_lbl:<8}')} {st_c.wrap('ERROR', _BOLD, _RED)}{st_c.dim(err_part)}")
+                    else:
+                        pt_s = _fmt_num(row.get("actual_prompt_tokens"), digits=0)
+                        tt_s = st_c.grade_ms(row.get("ttft_ms"), warn=1500, bad=5000)
+                        pf_s = st_c.wrap(f"{_fmt_num(row.get('prefill_tok_s'))} tok/s", _BOLD, _CYAN)
+                        lines.append(f"  {st_c.bold(f'{ctx_lbl:<8}')} {pt_s} tok  TTFT {tt_s}  {pf_s}")
+            else:
+                lines.append(
+                    st_c.dim(
+                        f"  {'Context':<10} {'Prompt Tok':>12} {'TTFT':>10} {'Prefill tok/s':>15} {'Server tok/s':>14}"
+                    )
+                )
+                for row in pf_rows:
+                    if not isinstance(row, dict):
+                        continue
+                    ctx_lbl = str(row.get("context_label") or format_context_label(int(row.get("context_tokens") or 0)))
+                    r_st = str(row.get("status") or "ok").lower()
+                    if r_st == "skipped":
+                        reason = str(row.get("skip_reason") or "").strip()
+                        sk_s = f"SKIP ({reason})" if reason else "SKIP"
+                        lines.append(f"  {st_c.bold(f'{ctx_lbl:<10}')} {st_c.wrap(sk_s, _BOLD, _YELLOW)}")
+                    elif r_st == "error":
+                        err_msg = str(row.get("error") or "").strip()
+                        err_part = f"  {err_msg[:44]}" if err_msg else ""
+                        lines.append(f"  {st_c.bold(f'{ctx_lbl:<10}')} {st_c.wrap('ERROR', _BOLD, _RED)}{st_c.dim(err_part)}")
+                    else:
+                        pt_s = f"{_fmt_num(row.get('actual_prompt_tokens'), digits=0):>12}"
+                        tt_s = st_c.grade_ms(row.get("ttft_ms"), warn=1500, bad=5000, width=10)
+                        pf_raw = f"{_fmt_num(row.get('prefill_tok_s')):>15}"
+                        srv_v = row.get("server_prefill_tok_s")
+                        srv_raw = f"{_fmt_num(srv_v):>14}" if srv_v is not None else f"{'-':>14}"
+                        srv_s = st_c.wrap(srv_raw, _CYAN) if srv_v is not None else st_c.dim(srv_raw)
+                        lines.append(
+                            f"  {st_c.bold(f'{ctx_lbl:<10}')} {pt_s} {tt_s} "
+                            f"{st_c.wrap(pf_raw, _BOLD, _GREEN)} {srv_s}"
+                        )
+
+        dec_cells = mat.get("decode_cells") or []
+        if dec_cells:
+            lines.append("")
+            lines.append(st_c.section("Pure Sustained Decode Matrix (Total tok/s · Per-User)"))
+            m_concs = [int(c) for c in (mat.get("concurrencies") or []) if isinstance(c, (int, float)) and int(c) > 0]
+            m_ctxs = _matrix_ctx_pairs(mat)
+            by_tok, by_lbl = _matrix_decode_lookups(mat)
+
+            def _fmt_decode_cell(cell: dict[str, Any] | None) -> str:
+                if not isinstance(cell, dict):
+                    return st_c.dim("-")
+                cst = str(cell.get("status") or "ok").lower()
+                if cst == "skipped":
+                    reason = str(cell.get("skip_reason") or "").strip()
+                    sk_txt = f"SKIP ({reason})" if reason else "SKIP"
+                    return st_c.wrap(sk_txt, _YELLOW)
+                if cst == "error":
+                    return st_c.wrap("ERR", _BOLD, _RED)
+                out_txt = _fmt_num(cell.get("output_tok_s"))
+                usr_txt = _fmt_num(cell.get("user_p50_tok_s"))
+                loop_n = int(cell.get("loop_count") or 0)
+                loop_tag = f" {st_c.wrap('!LOOP', _BOLD, _RED)}" if loop_n > 0 else ""
+                return (
+                    f"{st_c.wrap(out_txt, _BOLD, _GREEN)} "
+                    f"{st_c.wrap(f'({usr_txt}/u)', _CYAN)}{loop_tag}"
+                )
+
+            mat_w = min(w, 88)
+            c_col_w = max(16, min(20, (mat_w - 10) // max(1, len(m_concs))))
+            use_grid = (w >= 80) and bool(m_concs) and (10 + len(m_concs) * c_col_w <= mat_w + 4)
+            if use_grid:
+                hdr_c = f"  {'Context':<8}" + "".join(f"{f'C={c}':>{c_col_w}}" for c in m_concs)
+                lines.append(st_c.dim(hdr_c))
+                for ctx_tok, ctx_lbl in m_ctxs:
+                    row_parts = [f"  {st_c.bold(f'{ctx_lbl:<8}')}"]
+                    for conc in m_concs:
+                        cell = by_tok.get((ctx_tok, conc)) or by_lbl.get((ctx_lbl, conc))
+                        c_str = _fmt_decode_cell(cell)
+                        pad = max(1, c_col_w - ansi_visible_len(c_str))
+                        row_parts.append((" " * pad) + c_str)
+                    lines.append("".join(row_parts))
+            else:
+                for ctx_tok, ctx_lbl in m_ctxs:
+                    lines.append(f"  {st_c.bold(ctx_lbl)}")
+                    entries: list[str] = []
+                    for conc in m_concs:
+                        cell = by_tok.get((ctx_tok, conc)) or by_lbl.get((ctx_lbl, conc))
+                        entries.append(f"{st_c.dim(f'C={conc}:')} {_fmt_decode_cell(cell)}")
+                    lines.extend(_wrap_parts("    ", entries, width=bar_w, sep=dot_sep, cont_indent="    "))
 
     # Sweep / Suite / Knee Stages Table
-    if len(artifact["stages"]) > 1:
+    if len(artifact["stages"]) > 1 and not mat:
         lines.append("")
         st_title = "Diagnostic Stages" if scorecard else ("Goodput Knee Search Stages" if knee else "Sweep Stages")
         lines.append(st_c.section(st_title))
-        if narrow:
-            for stage in artifact["stages"]:
-                stp, slat, scmp = stage["throughput"], stage["latency"], stage["comparability"]
-                sname = f"{stage['stage_name']:<14}"
-                lines.append(
-                    f"  {st_c.bold(sname)} "
-                    f"Out {st_c.wrap(_fmt_num(stp['in_window_output_tok_s']), _BOLD, _GREEN)}/s  "
-                    f"TTFT50 {st_c.grade_ms(slat['ttft_ms']['p50'], warn=1000, bad=3000)}  "
-                    f"p99 {st_c.grade_ms(slat['ttft_ms']['p99'], warn=2500, bad=6000)}  "
-                    f"Err {scmp['error_rate_pct']:.1f}%"
-                )
-        else:
-            lines.append(
-                st_c.dim(
-                    f"  {'Stage':<15} {'Out/s':>8} {'Usr50':>6} {'TTFT50':>9} {'TTFT99':>9} "
-                    f"{'Gap50':>8} {'Stall%':>7} {'Cache%':>7} {'SLO%':>6} {'Err%':>6}"
-                )
-            )
-            for stage in artifact["stages"]:
-                stp, slat, scmp = stage["throughput"], stage["latency"], stage["comparability"]
-                s_name = f"{stage['stage_name']:<15}"
-                s_out = f"{_fmt_num(stp['in_window_output_tok_s']):>8}"
-                s_usr = f"{_fmt_num((stp.get('user_decode_tok_s') or {}).get('p50')):>6}"
-                s_step = slat.get("burst_gap_ms") if (slat.get("burst_gap_ms") or {}).get("count") else slat["itl_ms"]
-                s_cache = scmp.get("reported_cache_hit_pct")
-                s_cache_txt = f"{_fmt_num(s_cache):>6}%" if s_cache is not None else "      -"
-                lines.append(
-                    f"  {st_c.bold(s_name)} "
-                    f"{st_c.wrap(s_out, _BOLD, _GREEN)} "
-                    f"{st_c.wrap(s_usr, _BRIGHT_CYAN)} "
-                    f"{st_c.grade_ms(slat['ttft_ms']['p50'], warn=1000, bad=3000, width=9)} "
-                    f"{st_c.grade_ms(slat['ttft_ms']['p99'], warn=2500, bad=6000, width=9)} "
-                    f"{st_c.grade_ms(s_step['p50'], warn=45, bad=90, width=8)} "
-                    f"{st_c.grade_pct_low_good(slat['stalls'].get('pct_decode_time_stalled_gt_250ms'), warn=5, bad=15, width=7)} "
-                    f"{st_c.wrap(s_cache_txt, _CYAN)} "
-                    f"{st_c.grade_pct_high_good(stp.get('slo_goodput_pct'), good=85, warn=65, width=6)} "
-                    f"{st_c.grade_pct_low_good(scmp['error_rate_pct'], warn=0.5, bad=2.0, width=6)}"
-                )
+        for stage in artifact["stages"]:
+            stp, slat, scmp = stage["throughput"], stage["latency"], stage["comparability"]
+            s_usr = (stp.get("user_decode_tok_s") or {}).get("p50")
+            s_parts = [
+                f"Out {st_c.wrap(_fmt_num(stp['in_window_output_tok_s']), _BOLD, _GREEN)}/s",
+                f"Usr50 {st_c.wrap(_fmt_num(s_usr), _BRIGHT_CYAN)}",
+                f"TTFT {st_c.grade_ms(slat['ttft_ms']['p50'], warn=1000, bad=3000)}/{st_c.grade_ms(slat['ttft_ms']['p99'], warn=2500, bad=6000)}",
+                f"SLO {st_c.grade_pct_high_good(stp.get('slo_goodput_pct'), good=85, warn=65)}",
+            ]
+            if scmp["error_rate_pct"] > 0:
+                s_parts.append(f"Err {st_c.grade_pct_low_good(scmp['error_rate_pct'], warn=0.5, bad=2.0)}")
+            lines.append(f"  {st_c.bold(stage['stage_name'])}")
+            lines.extend(_wrap_parts("    ", s_parts, width=bar_w, sep=dot_sep, cont_indent="    "))
 
-    # Unified Performance & Latency (compact, high-density, zero lost metrics)
+    # Unified Performance & Latency (crisp <=76-col column, wraps cleanly on phones)
     lines.append("")
     lines.append(st_c.section("Performance & Latency"))
     out_val = f"{tp['in_window_output_tok_s']:,.1f} tok/s"
     pf_val = f"{tp['in_window_prefill_tok_s']:,.0f} tok/s"
     unc_pf = tp.get("in_window_uncached_prefill_tok_s")
-    unc_val = f"({unc_pf:,.0f} uncached)" if unc_pf is not None else "(cache unreported)"
+    unc_val = f"({unc_pf:,.0f} uncached)" if unc_pf is not None else "(cache n/a)"
     rpm_val = f"{tp['completed_requests_per_min']:,.1f} req/min"
     ok_s = st_c.wrap(str(cmp_d["completed_ok"]), _GREEN)
     err_s = st_c.wrap(str(cmp_d["errors"]), _RED if cmp_d["errors"] else _GREEN)
@@ -740,46 +966,50 @@ def format_single_summary(
     st250_txt = f"{lat['stalls']['gt_250ms']:,}"
     st1s_txt = f"{lat['stalls']['gt_1000ms']:,}"
 
-    if narrow:
-        lines.append(f"  {st_c.dim('Output Speed   ')} {st_c.wrap(out_val, _BOLD, _GREEN)}  {st_c.dim('│')}  {st_c.wrap(pf_val, _CYAN)} fill")
-        if usr.get("p50") is not None:
-            u50 = st_c.wrap(f"{usr['p50']:.1f} tok/s", _BOLD, _BRIGHT_CYAN)
-            u10 = st_c.wrap(f"{usr['p10']:.1f}", _YELLOW if (usr.get("p10") or 0) < 15 else _GREEN)
-            lines.append(
-                f"  {st_c.dim('Per-User Speed ')} {u50} {st_c.dim('(p10:')}{u10}{st_c.dim(')')}  "
-                f"{st_c.dim('TPOT')} {st_c.bold(_fmt_num(avg_tpot, suffix='ms'))}  "
-                f"{st_c.dim('SLO')} {st_c.grade_pct_high_good(slo_pct, good=90.0, warn=70.0)}"
-            )
-        lines.append(f"  {st_c.dim('Requests       ')} {st_c.bold(rpm_val)} ({ok_s} ok · {err_s} err · {cmp_d['cancelled_at_shutdown']} cancel)")
+    pf_part = f"{st_c.dim('Prefill')} {st_c.wrap(pf_val, _CYAN)} {st_c.dim(unc_val)}"
+    lines.extend(_wrap_parts(
+        f"  {st_c.dim('Output Speed  ')} ",
+        [st_c.wrap(out_val, _BOLD, _GREEN), pf_part],
+        width=bar_w,
+        sep=pipe_sep,
+        cont_indent=cont_pad,
+    ))
+    if usr.get("p50") is not None:
+        u50 = st_c.wrap(f"{usr['p50']:.1f} tok/s", _BOLD, _BRIGHT_CYAN)
+        u10 = st_c.wrap(f"{usr['p10']:.1f}", _YELLOW if (usr.get("p10") or 0) < 15 else _GREEN)
+        lines.extend(_wrap_parts(
+            f"  {st_c.dim('Per-User Speed')} ",
+            [
+                f"{u50} {st_c.dim('(p10:')}{u10}{st_c.dim(')')}",
+                f"{st_c.dim('TPOT')} {st_c.bold(_fmt_num(avg_tpot, suffix='ms'))}",
+                f"{st_c.dim('SLO')} {st_c.grade_pct_high_good(slo_pct, good=90.0, warn=70.0)}",
+            ],
+            width=bar_w,
+            sep=dot_sep,
+            cont_indent=cont_pad,
+        ))
     else:
-        c1_w = 36
+        lines.extend(_wrap_parts(
+            f"  {st_c.dim('Per-User Speed')} ",
+            [
+                f"{st_c.dim('TPOT')} {st_c.bold(_fmt_num(avg_tpot, suffix='ms'))}",
+                f"{st_c.dim('SLO')} {st_c.grade_pct_high_good(slo_pct, good=90.0, warn=70.0)}",
+            ],
+            width=bar_w,
+            sep=dot_sep,
+            cont_indent=cont_pad,
+        ))
+    lines.extend(_kv_row("Requests", [
+        st_c.bold(rpm_val),
+        f"{ok_s} ok · {err_s} err · {cmp_d['cancelled_at_shutdown']} cancel",
+    ]))
 
-        def _row2(left: str, right: str) -> str:
-            pad = max(2, c1_w - ansi_visible_len(left))
-            return f"  {left}{' ' * pad}{st_c.dim('│')}  {right}"
-
-        col1_a = f"{st_c.dim('Output    ')} {st_c.wrap(out_val, _BOLD, _GREEN)}"
-        col2_a = f"{st_c.dim('Prefill ')} {st_c.wrap(pf_val, _BOLD, _CYAN)} {st_c.dim(unc_val)}"
-        lines.append(_row2(col1_a, col2_a))
-        if usr.get("p50") is not None:
-            u50_s = f"{usr['p50']:.1f} tok/s"
-            u10_col = _YELLOW if (usr.get("p10") or 0) < 15 else _GREEN
-            u10_s = st_c.wrap(f"{usr['p10']:.1f}", u10_col)
-            col1_b = f"{st_c.dim('Per-User  ')} {st_c.wrap(u50_s, _BOLD, _BRIGHT_CYAN)} {st_c.dim('(p10:')}{u10_s}{st_c.dim(')')}"
-        else:
-            col1_b = f"{st_c.dim('Rate      ')} {st_c.bold(rpm_val)}"
-        tpot_s = st_c.bold(_fmt_num(avg_tpot, suffix=" ms/tok"))
-        slo_s = st_c.grade_pct_high_good(slo_pct, good=90.0, warn=70.0)
-        col2_b = f"{st_c.dim('TPOT    ')} {tpot_s} {st_c.dim('· SLO')} {slo_s} {st_c.dim('·')} {st_c.bold(rpm_val)}"
-        lines.append(_row2(col1_b, col2_b))
-
-    lines.append(
-        f"  {st_c.dim('TTFT      ')} "
-        f"{st_c.dim('p50')} {st_c.grade_ms(lat['ttft_ms']['p50'], warn=1000, bad=3000, width=9)}  "
-        f"{st_c.dim('p90')} {st_c.grade_ms(lat['ttft_ms']['p90'], warn=2000, bad=5000, width=9)}  "
-        f"{st_c.dim('p99')} {st_c.grade_ms(lat['ttft_ms']['p99'], warn=2500, bad=6000, width=9)}  "
-        f"{st_c.dim('max')} {_fmt_num(lat['ttft_ms']['max'], suffix='ms'):>9}"
-    )
+    lines.extend(_kv_row("TTFT", [
+        f"{st_c.dim('p50')} {st_c.grade_ms(lat['ttft_ms']['p50'], warn=1000, bad=3000)}",
+        f"{st_c.dim('p90')} {st_c.grade_ms(lat['ttft_ms']['p90'], warn=2000, bad=5000)}",
+        f"{st_c.dim('p99')} {st_c.grade_ms(lat['ttft_ms']['p99'], warn=2500, bad=6000)}",
+        f"{st_c.dim('max')} {_fmt_num(lat['ttft_ms']['max'], suffix='ms')}",
+    ]))
     reas = st.get("reasoning") if isinstance(st.get("reasoning"), dict) else None
     if reas and int(reas.get("reasoning_request_count") or 0) > 0:
         r_ttfa = reas.get("ttfa_ms") or {}
@@ -789,44 +1019,37 @@ def format_single_summary(
         ans_cnt = int(r_ttfa.get("count") or 0)
         t_p50_s = _fmt_num(r_think.get("p50"), suffix="%")
         if ans_cnt <= 0:
-            lines.append(
-                f"  {st_c.dim('TTFA      ')} "
-                f"{st_c.wrap(f'n/a (0/{r_cnt} answered; hit max_tokens thinking)', _YELLOW)}  "
-                f"{st_c.dim('·')}  Think {st_c.wrap(t_p50_s, _BOLD, _MAGENTA)} "
-                f"{st_c.dim(f'(p50) across {r_cnt}/{r_tot} reqs')}"
-            )
+            ttfa_parts = [
+                st_c.wrap(f"n/a (0/{r_cnt} answered; hit max_tokens)", _YELLOW),
+                f"Think {st_c.wrap(t_p50_s, _BOLD, _MAGENTA)} {st_c.dim(f'(p50, {r_cnt}/{r_tot} reqs)')}",
+            ]
         else:
-            ans_note = f"  {st_c.dim(f'({ans_cnt}/{r_cnt} answered)')}" if ans_cnt < r_cnt else ""
-            lines.append(
-                f"  {st_c.dim('TTFA      ')} "
-                f"{st_c.dim('p50')} {st_c.grade_ms(r_ttfa.get('p50'), warn=2500, bad=8000, width=9)}  "
-                f"{st_c.dim('p99')} {st_c.grade_ms(r_ttfa.get('p99'), warn=5000, bad=15000, width=9)}{ans_note}  "
-                f"{st_c.dim('·')}  Think {st_c.wrap(t_p50_s, _BOLD, _MAGENTA)} "
-                f"{st_c.dim(f'(p50) across {r_cnt}/{r_tot} reqs')}"
-            )
-    lines.append(
-        f"  {st_c.dim(f'{step_label:<10}')} "
-        f"{st_c.dim('p50')} {st_c.grade_ms(step_lat['p50'], warn=45, bad=90, width=9)}  "
-        f"{st_c.dim('p90')} {st_c.grade_ms(step_lat['p90'], warn=90, bad=200, width=9)}  "
-        f"{st_c.dim('p99')} {st_c.grade_ms(step_lat['p99'], warn=200, bad=500, width=9)}  "
-        f"{st_c.dim('max')} {_fmt_num(step_lat['max'], suffix='ms'):>9}"
-    )
-    lines.append(
-        f"  {st_c.dim('Stalls    ')} "
-        f">100ms {lat['stalls']['gt_100ms']:,} · "
-        f">250ms {st_c.wrap(st250_txt, _BOLD, st_col)} · "
-        f">500ms {lat['stalls']['gt_500ms']:,} · "
-        f">1s {st_c.wrap(st1s_txt, _RED if lat['stalls']['gt_1000ms'] else _GREEN)} "
-        f"({st_c.wrap(f'{st_pct:.1f}%', _BOLD, st_col)} stalled)"
-    )
-    lines.append(
-        f"  {st_c.dim('Workload  ')} "
-        f"{ok_s} ok · {err_s} err · {cmp_d['cancelled_at_shutdown']} cancel {st_c.dim('│')} "
-        f"in {_fmt_num(cmp_d['avg_prompt_tokens'], digits=0)} · "
-        f"out {_fmt_num(cmp_d['avg_completion_tokens'], digits=0)} · "
-        f"cache {st_c.wrap(_fmt_num(cmp_d['reported_cache_hit_pct'], suffix='%'), _CYAN)} · "
-        f"early EOS {cmp_d['early_eos_pct']:.1f}%"
-    )
+            ttfa_parts = [
+                f"{st_c.dim('p50')} {st_c.grade_ms(r_ttfa.get('p50'), warn=2500, bad=8000)}",
+                f"{st_c.dim('p99')} {st_c.grade_ms(r_ttfa.get('p99'), warn=5000, bad=15000)}",
+            ]
+            if ans_cnt < r_cnt:
+                ttfa_parts.append(st_c.dim(f"({ans_cnt}/{r_cnt} answered)"))
+            ttfa_parts.append(f"Think {st_c.wrap(t_p50_s, _BOLD, _MAGENTA)} {st_c.dim(f'(p50, {r_cnt}/{r_tot} reqs)')}")
+        lines.extend(_kv_row("TTFA", ttfa_parts))
+    lines.extend(_kv_row(step_label, [
+        f"{st_c.dim('p50')} {st_c.grade_ms(step_lat['p50'], warn=45, bad=90)}",
+        f"{st_c.dim('p90')} {st_c.grade_ms(step_lat['p90'], warn=90, bad=200)}",
+        f"{st_c.dim('p99')} {st_c.grade_ms(step_lat['p99'], warn=200, bad=500)}",
+        f"{st_c.dim('max')} {_fmt_num(step_lat['max'], suffix='ms')}",
+    ]))
+    lines.extend(_kv_row("Stalls", [
+        f">100ms {lat['stalls']['gt_100ms']:,}",
+        f">250ms {st_c.wrap(st250_txt, _BOLD, st_col)}",
+        f">500ms {lat['stalls']['gt_500ms']:,}",
+        f">1s {st_c.wrap(st1s_txt, _RED if lat['stalls']['gt_1000ms'] else _GREEN)} ({st_c.wrap(f'{st_pct:.1f}%', _BOLD, st_col)} stalled)",
+    ]))
+    lines.extend(_kv_row("Workload", [
+        f"in {_fmt_num(cmp_d['avg_prompt_tokens'], digits=0)}",
+        f"out {_fmt_num(cmp_d['avg_completion_tokens'], digits=0)}",
+        f"cache {st_c.wrap(_fmt_num(cmp_d['reported_cache_hit_pct'], suffix='%'), _CYAN)}",
+        f"early EOS {cmp_d['early_eos_pct']:.1f}%",
+    ]))
     ol = st.get("open_loop")
     if isinstance(ol, dict) and ol:
         ol_ach = ol.get("achieved_rps")
@@ -839,12 +1062,11 @@ def format_single_summary(
         cap_s = st_c.wrap(str(ol_cap), _BOLD, _RED) if ol_cap else st_c.wrap("0", _GREEN)
         q50 = st_c.grade_ms(ol_qw.get("p50"), warn=50, bad=250)
         q99 = st_c.grade_ms(ol_qw.get("p99"), warn=250, bad=1000)
-        lines.append(
-            f"  {st_c.dim('Open-Loop ')} "
-            f"achieved {st_c.wrap(ach_txt, _BOLD, ach_col)} / target {tgt_txt} rps · "
-            f"queue wait p50 {q50} p99 {q99} · "
-            f"cap-blocked {cap_s}"
-        )
+        lines.extend(_kv_row("Open-Loop", [
+            f"achieved {st_c.wrap(ach_txt, _BOLD, ach_col)}/{tgt_txt} rps",
+            f"queue p50 {q50} p99 {q99}",
+            f"cap-blocked {cap_s}",
+        ]))
 
     sanity = st.get("sanity") if isinstance(st.get("sanity"), dict) else None
     canary = artifact.get("canary") if isinstance(artifact.get("canary"), dict) and artifact.get("canary") else None
@@ -857,40 +1079,60 @@ def format_single_summary(
         loops_s = st_c.wrap(f"{loops_n} loops", _BOLD, _RED) if loops_n else "0 loops"
         garb_s = st_c.wrap(f"{garb_n} garbled", _BOLD, _RED) if garb_n else "0 garbled"
         empty_s = st_c.wrap(f"{empty_n} empty", _BOLD, _RED) if empty_n else "0 empty"
-        san_line = (
-            f"  {st_c.dim('Sanity    ')} "
-            f"{st_c.wrap(f'{clean_pct:.1f}%', _BOLD, clean_col)} clean "
-            f"({loops_s} · {garb_s} · {empty_s})"
-        )
+        san_parts = [
+            f"{st_c.wrap(f'{clean_pct:.1f}%', _BOLD, clean_col)} clean ({loops_s}, {garb_s}, {empty_s})"
+            if not phone
+            else f"{st_c.wrap(f'{clean_pct:.1f}%', _BOLD, clean_col)} clean",
+        ]
+        if phone:
+            san_parts.append(f"{loops_s} · {garb_s} · {empty_s}")
         json_pct = _sanity_json_valid_pct(sanity)
         json_trunc = int(sanity.get("json_truncated_count") or 0)
         if json_pct is not None:
             json_s = st_c.grade_pct_high_good(json_pct, good=99.0, warn=95.0)
             trunc_s = st_c.dim(f" ({json_trunc} trunc)") if json_trunc else ""
-            san_line += f" · JSON {json_s}{trunc_s}"
+            san_parts.append(f"JSON {json_s}{trunc_s}")
         elif json_trunc > 0:
-            san_line += f" · JSON {st_c.wrap(f'n/a ({json_trunc} trunc)', _YELLOW)}"
+            san_parts.append(f"JSON {st_c.wrap(f'n/a ({json_trunc} trunc)', _YELLOW)}")
         tool_pct = _sanity_tool_valid_pct(sanity)
         tool_trunc = int(sanity.get("tool_truncated_count") or 0)
         tool_leak = int(sanity.get("tool_leak_count") or 0)
         if tool_pct is not None:
             tool_s = st_c.grade_pct_high_good(tool_pct, good=99.0, warn=95.0)
             t_trunc_s = st_c.dim(f" ({tool_trunc} trunc)") if tool_trunc else ""
-            san_line += f" · Tools {tool_s}{t_trunc_s}"
+            san_parts.append(f"Tools {tool_s}{t_trunc_s}")
         elif tool_trunc > 0:
-            san_line += f" · Tools {st_c.wrap(f'n/a ({tool_trunc} trunc)', _YELLOW)}"
+            san_parts.append(f"Tools {st_c.wrap(f'n/a ({tool_trunc} trunc)', _YELLOW)}")
         if tool_leak > 0:
             leak_word = "tag leak" if tool_leak == 1 else "tag leaks"
-            san_line += f" · {st_c.wrap(f'{tool_leak} {leak_word}', _BOLD, _RED)}"
+            san_parts.append(st_c.wrap(f"{tool_leak} {leak_word}", _BOLD, _RED))
         if canary is not None:
             can_lbl, can_ok = _format_canary_label(canary)
             can_s = st_c.wrap(can_lbl, _BOLD, _GREEN if can_ok else _RED)
-            san_line += f" · Canary {can_s}"
-        lines.append(san_line)
+            san_parts.append(f"Canary {can_s}")
+        lines.extend(_kv_row("Sanity", san_parts))
     elif canary is not None:
         can_lbl, can_ok = _format_canary_label(canary)
         can_s = st_c.wrap(can_lbl, _BOLD, _GREEN if can_ok else _RED)
-        lines.append(f"  {st_c.dim('Canary    ')} {can_s}")
+        lines.extend(_kv_row("Canary", [can_s]))
+
+    ar = st.get("abort_resilience") if isinstance(st.get("abort_resilience"), dict) else None
+    if ar and int(ar.get("aborted_count") or 0) > 0:
+        ab_cnt = int(ar.get("aborted_count") or 0)
+        ab_pre = int(ar.get("prefill_aborts") or 0)
+        ab_dec = int(ar.get("decode_aborts") or 0)
+        surv_err_pct = float(ar.get("surviving_error_rate_pct") or 0.0)
+        post_slots = ar.get("post_drain_active_slots")
+        leak = bool(ar.get("leak_suspected"))
+        err_s_ab = st_c.grade_pct_low_good(surv_err_pct, warn=0.5, bad=2.0)
+        ab_parts = [
+            f"{st_c.bold(str(ab_cnt))} intentional ({ab_pre} prefill, {ab_dec} decode)",
+            f"surviving err {err_s_ab}",
+        ]
+        if post_slots is not None:
+            badge_txt = st_c.wrap("[LEAK SUSPECTED]", _BOLD, _RED) if leak else st_c.wrap("[NO LEAK]", _BOLD, _GREEN)
+            ab_parts.append(f"post-drain active {st_c.bold(str(post_slots))} {badge_txt}")
+        lines.extend(_kv_row("Aborts", ab_parts))
 
     # Multi-Repeat Summary (when --repeats > 1 or --discard-first)
     rep = artifact.get("repeats")
@@ -916,11 +1158,7 @@ def format_single_summary(
             if usr_rng:
                 row1_parts.append(f"{st_c.dim('Per-User p50')} {st_c.wrap(usr_rng, _BOLD, _BRIGHT_CYAN)}")
             if row1_parts:
-                if narrow:
-                    for part in row1_parts:
-                        lines.append(f"  {part}")
-                else:
-                    lines.append("  " + f"  {st_c.dim('·')}  ".join(row1_parts))
+                lines.extend(_wrap_parts("  ", row1_parts, width=bar_w, sep=dot_sep, cont_indent="  "))
 
             row2_parts: list[str] = []
             if t50_rng:
@@ -928,11 +1166,7 @@ def format_single_summary(
             if t99_rng:
                 row2_parts.append(f"{st_c.dim('TTFT p99')} {st_c.bold(t99_rng)}")
             if row2_parts:
-                if narrow:
-                    for part in row2_parts:
-                        lines.append(f"  {part}")
-                else:
-                    lines.append("  " + f"  {st_c.dim('·')}  ".join(row2_parts))
+                lines.extend(_wrap_parts("  ", row2_parts, width=bar_w, sep=dot_sep, cont_indent="  "))
 
             row3_parts: list[str] = []
             if stl_rng:
@@ -942,7 +1176,7 @@ def format_single_summary(
             if ple_rng:
                 row3_parts.append(f"{st_c.dim('PLE wait')} {st_c.bold(ple_rng)}")
             if row3_parts:
-                lines.append("  " + f"  {st_c.dim('·')}  ".join(row3_parts))
+                lines.extend(_wrap_parts("  ", row3_parts, width=bar_w, sep=dot_sep, cont_indent="  "))
         else:
             lines.append(st_c.section("Multi-Repeat Summary (n=1, Run 1 discarded)"))
 
@@ -957,113 +1191,65 @@ def format_single_summary(
                 if ds.get("ple_wait_pct") is not None:
                     d_parts.append(f"PLE {_fmt_num(ds.get('ple_wait_pct'))}%")
                 if d_parts:
-                    lines.append(f"  {st_c.dim('Discarded Run 1: ' + ', '.join(d_parts))}")
+                    lines.extend(_wrap_parts(f"  {st_c.dim('Discarded Run 1:')} ", [st_c.dim(p) for p in d_parts], width=bar_w, sep=st_c.dim(", "), cont_indent="    "))
                 else:
                     lines.append(f"  {st_c.dim('Discarded Run 1: cold-cache warmup pass excluded')}")
             else:
                 lines.append(f"  {st_c.dim('Discarded Run 1: cold-cache warmup pass excluded')}")
 
-    # Per-Traffic-Class Breakdown (Responsive!)
-    lines.append("")
-    lines.append(st_c.section("Per-Traffic-Class"))
-    if narrow:
+    # Per-Traffic-Class Breakdown (Terminal & Phone Friendly!)
+    if st.get("by_class"):
+        lines.append("")
+        lines.append(st_c.section("Per-Traffic-Class"))
         for cname, cdata in st["by_class"].items():
             c_usr = (cdata.get("user_tok_s") or {}).get("p50")
             c_step = cdata.get("burst_gap_ms") if (cdata.get("burst_gap_ms") or {}).get("count") else cdata["itl_ms"]
-            lines.append(
-                f"  {st_c.cls_name(cname)}  "
-                f"ok={cdata['completed']}  in={_fmt_num(cdata['avg_prompt_tokens'], digits=0)}  "
-                f"out={_fmt_num(cdata['avg_completion_tokens'], digits=0)}  "
-                f"cache={_fmt_num(cdata['cache_hit_pct'], suffix='%')}"
-            )
-            lines.append(
-                f"    TTFT p50 {st_c.grade_ms(cdata['ttft_ms']['p50'], warn=1000, bad=3000)} "
-                f"p99 {st_c.grade_ms(cdata['ttft_ms']['p99'], warn=2500, bad=6000)} │ "
-                f"Gap p50 {st_c.grade_ms(c_step['p50'], warn=45, bad=90)} "
-                f"p99 {st_c.grade_ms(c_step['p99'], warn=200, bad=500)} │ "
-                f"usr {st_c.wrap(_fmt_num(c_usr, suffix='/s'), _BRIGHT_CYAN)}"
-            )
-    else:
-        gap_hdr = "Gap p50" if use_burst else "ITL p50"
-        gap_hdr99 = "Gap p99" if use_burst else "ITL p99"
-        lines.append(
-            st_c.dim(
-                f"  {'Class':<19} {'OK':>4} {'Prompt':>7} {'Out':>5} {'Cache%':>7} "
-                f"{'Usr/s':>6} {'TTFT p50':>10} {'TTFT p99':>10} {gap_hdr:>9} {gap_hdr99:>9}"
-            )
-        )
-        for cname, cdata in st["by_class"].items():
-            c_usr = (cdata.get("user_tok_s") or {}).get("p50")
-            c_step = cdata.get("burst_gap_ms") if (cdata.get("burst_gap_ms") or {}).get("count") else cdata["itl_ms"]
-            c_cache_s = f"{_fmt_num(cdata['cache_hit_pct'], suffix='%'):>7}"
-            c_usr_s = f"{_fmt_num(c_usr):>6}"
-            lines.append(
-                f"  {st_c.cls_name(cname, 19)} {cdata['completed']:>4} "
-                f"{_fmt_num(cdata['avg_prompt_tokens'], digits=0):>7} "
-                f"{_fmt_num(cdata['avg_completion_tokens'], digits=0):>5} "
-                f"{st_c.wrap(c_cache_s, _CYAN)} "
-                f"{st_c.wrap(c_usr_s, _BRIGHT_CYAN)} "
-                f"{st_c.grade_ms(cdata['ttft_ms']['p50'], warn=1000, bad=3000, width=10)} "
-                f"{st_c.grade_ms(cdata['ttft_ms']['p99'], warn=2500, bad=6000, width=10)} "
-                f"{st_c.grade_ms(c_step['p50'], warn=45, bad=90, width=9)} "
-                f"{st_c.grade_ms(c_step['p99'], warn=200, bad=500, width=9)}"
-            )
+            hdr_c_parts = [
+                st_c.cls_name(cname),
+                f"ok={cdata['completed']}",
+                f"in={_fmt_num(cdata['avg_prompt_tokens'], digits=0)}",
+                f"out={_fmt_num(cdata['avg_completion_tokens'], digits=0)}",
+                f"cache={st_c.wrap(_fmt_num(cdata['cache_hit_pct'], suffix='%'), _CYAN)}",
+                f"usr={st_c.wrap(_fmt_num(c_usr, suffix='/s'), _BRIGHT_CYAN)}",
+            ]
+            lines.extend(_wrap_parts("  ", hdr_c_parts, width=bar_w, sep=dot_sep, cont_indent="    "))
+            lat_c_parts = [
+                f"TTFT p50 {st_c.grade_ms(cdata['ttft_ms']['p50'], warn=1000, bad=3000)} p99 {st_c.grade_ms(cdata['ttft_ms']['p99'], warn=2500, bad=6000)}",
+                f"Gap p50 {st_c.grade_ms(c_step['p50'], warn=45, bad=90)} p99 {st_c.grade_ms(c_step['p99'], warn=200, bad=500)}",
+            ]
+            lines.extend(_wrap_parts("    ", lat_c_parts, width=bar_w, sep=pipe_sep, cont_indent="    "))
 
     # Rolling Checkpoints
     checkpoints = st.get("checkpoints") or []
     if checkpoints:
         lines.append("")
         lines.append(st_c.section("Rolling Checkpoints (Interval vs Cumulative)"))
-        if narrow:
-            for cp in checkpoints:
-                kv = (cp.get("flare") or {}).get("avg_kv_pct")
-                kv_s = f" KV={kv:.0f}%" if kv is not None else ""
-                cp_lbl = f"{cp['label']:<9}"
-                cp_int = f"{cp['interval_output_tok_s']:.1f}"
-                cp_cum = f"{cp['cumulative_output_tok_s']:.1f}"
-                lines.append(
-                    f"  {st_c.wrap(cp_lbl, _CYAN)} "
-                    f"int={st_c.wrap(cp_int, _GREEN)} "
-                    f"cum={st_c.wrap(cp_cum, _BRIGHT_CYAN)} tok/s │ "
-                    f"TTFT50={_fmt_num(cp['interval_ttft_p50_ms'], suffix='ms')} "
-                    f"st={cp['interval_stalls_gt_250ms']}{kv_s}"
-                )
-        else:
-            lines.append(
-                st_c.dim(
-                    f"  {'Interval':<12} {'Int tok/s':>10} {'Cum tok/s':>10} {'Prefill/s':>10} "
-                    f"{'TTFT p50':>10} {'TTFT p99':>10} {'ITL p50':>9} {'Stall>250':>10} {'KV%':>6}"
-                )
-            )
-            for cp in checkpoints:
-                kv = (cp.get("flare") or {}).get("avg_kv_pct")
-                cp_lbl = f"{cp['label']:<12}"
-                cp_int = f"{_fmt_num(cp['interval_output_tok_s']):>10}"
-                cp_cum = f"{_fmt_num(cp['cumulative_output_tok_s']):>10}"
-                lines.append(
-                    f"  {st_c.wrap(cp_lbl, _CYAN)} "
-                    f"{st_c.wrap(cp_int, _GREEN)} "
-                    f"{st_c.wrap(cp_cum, _BRIGHT_CYAN)} "
-                    f"{_fmt_num(cp['interval_prefill_tok_s'], digits=0):>10} "
-                    f"{st_c.grade_ms(cp['interval_ttft_p50_ms'], warn=1000, bad=3000, width=10)} "
-                    f"{st_c.grade_ms(cp['interval_ttft_p99_ms'], warn=2500, bad=6000, width=10)} "
-                    f"{st_c.grade_ms(cp['interval_itl_p50_ms'], warn=45, bad=90, width=9)} "
-                    f"{_fmt_num(cp['interval_stalls_gt_250ms'], digits=0):>10} "
-                    f"{st_c.grade_pct_low_good(kv, warn=80, bad=92, width=6)}"
-                )
+        for cp in checkpoints:
+            kv = (cp.get("flare") or {}).get("avg_kv_pct")
+            cp_int = f"{cp['interval_output_tok_s']:.1f}"
+            cp_cum = f"{cp['cumulative_output_tok_s']:.1f}"
+            cp_parts = [
+                f"int={st_c.wrap(cp_int, _GREEN)} cum={st_c.wrap(cp_cum, _BRIGHT_CYAN)}/s",
+                f"TTFT50={_fmt_num(cp['interval_ttft_p50_ms'], suffix='ms')}",
+                f"st={cp['interval_stalls_gt_250ms']}",
+            ]
+            if kv is not None:
+                cp_parts.append(f"KV={kv:.0f}%")
+            cp_lbl = f"{cp['label']:<9}"
+            lines.extend(_wrap_parts(f"  {st_c.wrap(cp_lbl, _CYAN)} ", cp_parts, width=bar_w, sep=dot_sep, cont_indent="    "))
         stab = st.get("stability")
         if isinstance(stab, dict) and stab.get("checkpoint_count"):
             g = str(stab.get("grade") or "-")
             g_col = _GREEN if g == "STEADY" else (_YELLOW if g == "DRIFT" else _RED)
             fl = float(stab.get("first_to_last_pct") or 0.0)
             fl_sign = "+" if fl >= 0 else ""
-            lines.append(
-                f"  {st_c.dim('Stability  ')} {st_c.wrap(f'[{g}]', _BOLD, g_col)} "
-                f"{_fmt_num(stab.get('min_tok_s'))}–{_fmt_num(stab.get('max_tok_s'))} tok/s "
-                f"({stab['checkpoint_count']} intervals) · 1st→last {fl_sign}{fl:.1f}% · CV {stab.get('cv_pct', 0.0):.1f}%"
-            )
+            lines.extend(_kv_row("Stability", [
+                f"{st_c.wrap(f'[{g}]', _BOLD, g_col)} {_fmt_num(stab.get('min_tok_s'))}–{_fmt_num(stab.get('max_tok_s'))} tok/s ({stab['checkpoint_count']}x)",
+                f"1st→last {fl_sign}{fl:.1f}%",
+                f"CV {stab.get('cv_pct', 0.0):.1f}%",
+            ]))
 
-    # Flare Helios Internal Telemetry (compact 3 rows on wide)
+    # Flare Helios Internal Telemetry (compact & strictly width-wrapped)
     tel = st.get("telemetry") or {}
     if tel.get("engine_detected") == "flare" and tel.get("summary"):
         fs = tel["summary"]
@@ -1077,40 +1263,34 @@ def format_single_summary(
         alloc_kv = fs.get("avg_kv_allocated_pct", fs.get("avg_kv_occupancy_pct"))
         peak_alloc_kv = fs.get("peak_kv_allocated_pct", fs.get("peak_kv_occupancy_pct"))
         cached_tail = fs.get("avg_kv_cached_tail_pct", fs.get("avg_cached_kv_pct"))
-        kv_cache_note = f" · cache tails {st_c.wrap(f'{cached_tail:.1f}%', _CYAN)}" if cached_tail is not None else ""
         cap_s = _fmt_compact_tokens(fs.get("total_kv_token_capacity"))
         wall_ple_note = f"({fs['ple_readiness_wait_pct_of_wall']:.2f}% wall)"
 
-        if narrow:
-            lines.append(
-                f"  {st_c.dim('Slots / Queue')} active {st_c.bold(act_s)} (max {fs['max_active_slots']}) · "
-                f"pending {st_c.wrap(pend_s, _RED if fs['avg_pending_queue'] >= 1 else _GREEN)} (max {fs['max_pending_queue']})"
-            )
-            lines.append(
-                f"  {st_c.dim('GPU / PLE    ')} GPU {st_c.grade_pct_high_good(fs['gpu_busy_pct'], good=80, warn=65)} · "
-                f"PLE wait {st_c.grade_pct_low_good(fs['ple_readiness_wait_pct_of_gpu'], warn=5, bad=12)} {st_c.dim(wall_ple_note)}"
-            )
-        else:
-            lines.append(
-                f"  {st_c.dim('Slots / GPU ')} "
-                f"active {st_c.bold(act_s)} (max {fs['max_active_slots']}) · "
-                f"pending {st_c.wrap(pend_s, _RED if fs['avg_pending_queue'] >= 1 else _GREEN)} (max {fs['max_pending_queue']}) "
-                f"{st_c.dim('│')} GPU {st_c.grade_pct_high_good(fs['gpu_busy_pct'], good=80, warn=65)} · "
-                f"PLE wait {st_c.grade_pct_low_good(fs['ple_readiness_wait_pct_of_gpu'], warn=5, bad=12)} {st_c.dim(wall_ple_note)}"
-            )
-        lines.append(
-            f"  {st_c.dim('Decode / MTP')} "
-            f"server {st_c.wrap(gen_s, _GREEN)} · "
-            f"batch/step {_fmt_num(fs['avg_batch_per_verify_step'])} · "
-            f"accept {st_c.wrap(_fmt_num(acc_pct, suffix='%'), _BRIGHT_CYAN)} · "
-            f"{_fmt_num(fs['tokens_per_verify_round'])} tok/round"
-        )
-        lines.append(
-            f"  {st_c.dim('KV Pool     ')} "
-            f"alloc {st_c.grade_pct_low_good(alloc_kv, warn=92, bad=98)} "
-            f"(peak {st_c.grade_pct_low_good(peak_alloc_kv, warn=95, bad=99)}){kv_cache_note} · "
-            f"cap {cap_s} tok · reuse {st_c.wrap(reuse_s, _CYAN)} · host hits {fs['host_hits']}"
-        )
+        lines.extend(_kv_row("Slots", [
+            f"active {st_c.bold(act_s)} (max {fs['max_active_slots']})",
+            f"pending {st_c.wrap(pend_s, _RED if fs['avg_pending_queue'] >= 1 else _GREEN)} (max {fs['max_pending_queue']})",
+        ]))
+        lines.extend(_kv_row("GPU / PLE", [
+            f"GPU {st_c.grade_pct_high_good(fs['gpu_busy_pct'], good=80, warn=65)}",
+            f"PLE wait {st_c.grade_pct_low_good(fs['ple_readiness_wait_pct_of_gpu'], warn=5, bad=12)} {st_c.dim(wall_ple_note)}",
+        ]))
+        lines.extend(_kv_row("Decode/MTP", [
+            f"srv {st_c.wrap(gen_s, _GREEN)}",
+            f"batch {_fmt_num(fs['avg_batch_per_verify_step'])}",
+            f"accept {st_c.wrap(_fmt_num(acc_pct, suffix='%'), _BRIGHT_CYAN)}",
+            f"{_fmt_num(fs['tokens_per_verify_round'])} tok/rd",
+        ]))
+        kv_f_parts = [
+            f"alloc {st_c.grade_pct_low_good(alloc_kv, warn=92, bad=98)} (peak {st_c.grade_pct_low_good(peak_alloc_kv, warn=95, bad=99)})",
+        ]
+        if cached_tail is not None:
+            kv_f_parts.append(f"cache tails {st_c.wrap(f'{cached_tail:.1f}%', _CYAN)}")
+        kv_f_parts.extend([
+            f"cap {cap_s} tok",
+            f"reuse {st_c.wrap(reuse_s, _CYAN)}",
+            f"host hits {fs['host_hits']}",
+        ])
+        lines.extend(_kv_row("KV Pool", kv_f_parts))
     elif (
         tel.get("engine_detected") in _NON_FLARE_INTERNALS_TITLES
         and isinstance(tel.get("summary"), dict)
@@ -1159,18 +1339,10 @@ def format_single_summary(
         if slot_parts or kv_parts:
             lines.append("")
             lines.append(st_c.section(_NON_FLARE_INTERNALS_TITLES[tel["engine_detected"]]))
-            slot_joined = " · ".join(slot_parts)
-            kv_joined = " · ".join(kv_parts)
-            if slot_parts and kv_parts:
-                if narrow:
-                    lines.append(f"  {st_c.dim('Slots       ')} {slot_joined}")
-                    lines.append(f"  {st_c.dim('KV Cache    ')} {kv_joined}")
-                else:
-                    lines.append(f"  {st_c.dim('Slots / KV  ')} {slot_joined} {st_c.dim('│')} {kv_joined}")
-            elif slot_parts:
-                lines.append(f"  {st_c.dim('Slots       ')} {slot_joined}")
-            else:
-                lines.append(f"  {st_c.dim('KV Cache    ')} {kv_joined}")
+            if slot_parts:
+                lines.extend(_kv_row("Slots", slot_parts))
+            if kv_parts:
+                lines.extend(_kv_row("KV Cache", kv_parts))
 
     # Combined Diagnostics & Bottleneck Findings (one compact block)
     all_diags: list[dict[str, Any]] = list(st.get("client_diagnostics") or [])
@@ -1189,24 +1361,23 @@ def format_single_summary(
             cls_s = str(iss.get("class") or "")
             tags = ", ".join(str(x) for x in (iss.get("issues") or [])) or "issue"
             raw_exc = str(iss.get("excerpt") or "").replace("\r", " ").replace("\n", " ").strip()
-            if len(raw_exc) > 72:
-                raw_exc = raw_exc[:69] + "..."
+            if len(raw_exc) > 64:
+                raw_exc = raw_exc[:61] + "..."
             cls_part = f"/{cls_s}" if cls_s else ""
             exc_part = f': "{raw_exc}"' if raw_exc else ""
-            lines.append(
-                f"  {st_c.wrap('!', _BOLD, _YELLOW)} {st_c.dim('sanity')} "
-                f"[{req_id}{cls_part}] {st_c.wrap(tags, _RED)}{exc_part}"
-            )
+            lines.extend(_wrap_finding(st_c.wrap("!", _BOLD, _YELLOW), "sanity", f"[{req_id}{cls_part}] {tags}{exc_part}", width=bar_w, st_c=st_c))
 
     if cmp_d.get("sample_errors"):
         lines.append("")
         lines.append(st_c.section("Sample Errors"))
         for err in cmp_d["sample_errors"]:
-            lines.append(f"  {st_c.wrap('✗', _RED)} {err}")
+            for idx_e, chunk in enumerate(textwrap.wrap(str(err), width=max(24, bar_w - 4))):
+                lead_e = f"  {st_c.wrap('✗', _RED)} " if idx_e == 0 else "    "
+                lines.append(f"{lead_e}{chunk}")
 
     # Compact, screenshot-ready Summary Card at the bottom of the final page
     lines.append("")
-    lines.extend(_format_share_card(artifact, st_c=st_c, width=w))
+    lines.extend(_format_share_card(artifact, st_c=st_c, width=bar_w))
 
     return "\n".join(lines)
 
@@ -1226,7 +1397,7 @@ def _format_share_card(
     cmp_d = st["comparability"]
     usr = tp.get("user_decode_tok_s") or {}
 
-    card_w = min(88, max(46, width))
+    card_w = min(76, max(44, width))
     inner = card_w - 4  # "│ " + content + " │"
 
     def _box_row(content: str) -> str:
@@ -1258,7 +1429,8 @@ def _format_share_card(
     is_partial = bool(artifact.get("stopped_early") or st.get("stopped_early"))
     partial_tag_plain = " PARTIAL" if is_partial else ""
     partial_tag_styled = f" {st_c.wrap('PARTIAL', _BOLD, _YELLOW)}" if is_partial else ""
-    if len(stages) > 1:
+    mat_card = artifact.get("matrix") if isinstance(artifact.get("matrix"), dict) and artifact.get("matrix") else None
+    if len(stages) > 1 or mat_card is not None:
         inline_title_plain = f"tokbench · {id_plain} · {scen_s} · {eng_s}{rep_tag_plain}{partial_tag_plain}"
         inline_title = (
             f"{st_c.wrap('tokbench', _BOLD, _WHITE)} {st_c.dim('·')} {id_part} "
@@ -1273,7 +1445,11 @@ def _format_share_card(
         elif mode_s == "open-loop":
             conc_tag = f"{cfg.get('rps') or st.get('target_rps')} rps"
         else:
-            conc_tag = f"C={st['concurrency']}"
+            min_c_cfg = cfg.get("min_concurrency")
+            if isinstance(min_c_cfg, int) and 0 < min_c_cfg < int(st["concurrency"]):
+                conc_tag = f"C={min_c_cfg}-{st['concurrency']}"
+            else:
+                conc_tag = f"C={st['concurrency']}"
         planned_s = st.get("planned_measure_seconds") or cfg.get("duration_seconds")
         win_s = (
             f"{float(st.get('measure_seconds') or 0):.0f}s/{float(planned_s):.0f}s"
@@ -1300,7 +1476,15 @@ def _format_share_card(
         title_txt = f"tokbench{rep_tag_plain}"
         top_fill = max(2, card_w - len(title_txt) - 5)
         out.append(st_c.dim("╭─ ") + st_c.wrap("tokbench", _BOLD, _WHITE) + rep_tag_styled + st_c.dim(" " + "─" * top_fill + "╮"))
-        out.append(_box_row(hdr))
+        if ansi_visible_len(hdr) <= inner:
+            out.append(_box_row(hdr))
+        else:
+            if len(stages) > 1 or mat_card is not None:
+                out.append(_box_row(f"{id_part} {st_c.dim('·')} {st_c.wrap(eng_s, _BOLD, eng_col)}{partial_tag_styled}"))
+                out.append(_box_row(st_c.wrap(scen_s, _CYAN)))
+            else:
+                out.append(_box_row(f"{id_part} {st_c.dim('·')} {st_c.wrap(eng_s, _BOLD, eng_col)} {st_c.dim('(' + win_s + ')')}{partial_tag_styled}"))
+                out.append(_box_row(f"{st_c.wrap(scen_s, _CYAN)} ({conc_tag})"))
 
     meta_parts: list[str] = []
     hw_tag = str(meta.get("hardware") or "").strip()
@@ -1312,7 +1496,94 @@ def _format_share_card(
     if meta_parts:
         out.append(_box_row(st_c.dim(" · ".join(meta_parts))))
 
-    if len(stages) > 1:
+    if mat_card is not None:
+        peaks = mat_card.get("peaks") or {}
+        su_v = peaks.get("single_user_decode_tok_s")
+        su_c = str(peaks.get("single_user_context") or "").strip()
+        ag_v = peaks.get("aggregate_decode_tok_s")
+        ag_c = str(peaks.get("aggregate_cell") or "").strip()
+        pf_v = peaks.get("cold_prefill_tok_s")
+        pf_c = str(peaks.get("cold_prefill_context") or "").strip()
+
+        m_ctxs_c = _matrix_ctx_pairs(mat_card)
+        m_concs_c = [int(c) for c in (mat_card.get("concurrencies") or []) if isinstance(c, (int, float)) and int(c) > 0]
+        su_txt = f"{_fmt_num(su_v)} tok/s" + (f" ({su_c})" if su_c else "") if su_v is not None else "-"
+        ag_txt = f"{_fmt_num(ag_v)} tok/s" + (f" ({ag_c})" if ag_c else "") if ag_v is not None else "-"
+        pf_txt = f"{_fmt_num(pf_v, digits=0)} tok/s" + (f" ({pf_c})" if pf_c else "") if pf_v is not None else "-"
+        grid_txt = f"{len(m_ctxs_c)} contexts × {len(m_concs_c)} concurrencies"
+
+        if card_w >= 68:
+            left_mw = 36 if card_w >= 78 else 32
+
+            def _mpair(lbl_l: str, val_l: str, lbl_r: str, val_r: str) -> str:
+                l_txt = f"{st_c.dim(f'{lbl_l:<10}')} {val_l}"
+                l_pad = max(1, left_mw - ansi_visible_len(l_txt))
+                r_txt = f"{st_c.dim(f'{lbl_r:<9}')} {val_r}"
+                return f"{l_txt}{' ' * l_pad}{st_c.dim('│')}  {r_txt}"
+
+            out.append(
+                _box_row(
+                    _mpair(
+                        "Peak C=1",
+                        st_c.wrap(su_txt, _BOLD, _BRIGHT_CYAN),
+                        "Peak Agg",
+                        st_c.wrap(ag_txt, _BOLD, _GREEN),
+                    )
+                )
+            )
+            out.append(
+                _box_row(
+                    _mpair(
+                        "Prefill",
+                        st_c.wrap(pf_txt, _BOLD, _CYAN),
+                        "Grid",
+                        st_c.bold(grid_txt),
+                    )
+                )
+            )
+        else:
+            out.append(_box_row(f"{st_c.dim('Peak C=1 ')} {st_c.wrap(su_txt, _BOLD, _BRIGHT_CYAN)}"))
+            out.append(_box_row(f"{st_c.dim('Peak Agg ')} {st_c.wrap(ag_txt, _BOLD, _GREEN)}"))
+            out.append(_box_row(f"{st_c.dim('Prefill  ')} {st_c.wrap(pf_txt, _BOLD, _CYAN)}"))
+            out.append(_box_row(f"{st_c.dim('Grid     ')} {st_c.bold(grid_txt)}"))
+
+        m_dec_cells = mat_card.get("decode_cells") or []
+        if m_dec_cells and m_ctxs_c and m_concs_c:
+            c_by_tok, c_by_lbl = _matrix_decode_lookups(mat_card)
+            for ctx_tok, ctx_lbl in m_ctxs_c[:6]:
+                cell_snips: list[str] = []
+                for conc in m_concs_c:
+                    cell = c_by_tok.get((ctx_tok, conc)) or c_by_lbl.get((ctx_lbl, conc))
+                    if not isinstance(cell, dict):
+                        continue
+                    cst = str(cell.get("status") or "ok").lower()
+                    if cst == "ok" and cell.get("output_tok_s") is not None:
+                        cell_snips.append(
+                            f"{st_c.dim(f'C={conc}')} {st_c.wrap(_fmt_num(cell.get('output_tok_s')), _GREEN)}"
+                        )
+                    elif cst == "skipped":
+                        cell_snips.append(f"{st_c.dim(f'C={conc}')} {st_c.wrap('SKIP', _YELLOW)}")
+                    elif cst == "error":
+                        cell_snips.append(f"{st_c.dim(f'C={conc}')} {st_c.wrap('ERR', _RED)}")
+                if cell_snips:
+                    sep_c = f" {st_c.dim('·')} "
+                    out.append(_box_row(f"{st_c.bold(f'{ctx_lbl:<6}')} {sep_c.join(cell_snips)}"))
+        else:
+            m_pf_rows = mat_card.get("prefill_rows") or []
+            pf_snips: list[str] = []
+            for prow in m_pf_rows[:6]:
+                if not isinstance(prow, dict):
+                    continue
+                plbl = str(prow.get("context_label") or format_context_label(int(prow.get("context_tokens") or 0)))
+                pst = str(prow.get("status") or "ok").lower()
+                if pst == "ok" and prow.get("prefill_tok_s") is not None:
+                    pf_snips.append(f"{st_c.bold(plbl)} {st_c.wrap(_fmt_num(prow.get('prefill_tok_s'), digits=0), _CYAN)}/s")
+                elif pst == "skipped":
+                    pf_snips.append(f"{st_c.bold(plbl)} {st_c.wrap('SKIP', _YELLOW)}")
+            if pf_snips:
+                sep_p = f" {st_c.dim('·')} "
+                out.append(_box_row(f"{st_c.dim('Contexts ')} {sep_p.join(pf_snips)}"))
+    elif len(stages) > 1:
         scorecard = artifact.get("suite_scorecard") or []
         grade_by_stage = {sc["stage"]: sc.get("grade", "-") for sc in scorecard}
         has_grades = bool(grade_by_stage)
@@ -1424,7 +1695,11 @@ def _format_share_card(
             out.append(_box_row(f"{st_c.dim('TTFT    ')} {ttft_val}"))
             out.append(_box_row(f"{st_c.dim('TPOT    ')} {st_c.bold(tpot_val)}"))
             out.append(_box_row(f"{st_c.dim('Stalls  ')} {stall_val}"))
-            out.append(_box_row(f"{st_c.dim('Requests')} {req_val}  {st_c.dim('SLO')} {slo_val}"))
+            if card_w >= 62:
+                out.append(_box_row(f"{st_c.dim('Requests')} {req_val}  {st_c.dim('SLO')} {slo_val}"))
+            else:
+                out.append(_box_row(f"{st_c.dim('Requests')} {req_val}"))
+                out.append(_box_row(f"{st_c.dim('SLO     ')} {slo_val}"))
 
         ol_card = st.get("open_loop")
         if isinstance(ol_card, dict) and ol_card:
@@ -1539,6 +1814,19 @@ def _format_share_card(
         sep_dot = f" {st_c.dim('·')} "
         out.append(_box_row(f"{st_c.dim(row_lbl)} {sep_dot.join(int_parts)}"))
 
+    ar_card = st.get("abort_resilience") if isinstance(st.get("abort_resilience"), dict) else None
+    if ar_card and int(ar_card.get("aborted_count") or 0) > 0:
+        ab_cnt = int(ar_card.get("aborted_count") or 0)
+        ab_pre = int(ar_card.get("prefill_aborts") or 0)
+        ab_dec = int(ar_card.get("decode_aborts") or 0)
+        post_slots = ar_card.get("post_drain_active_slots")
+        leak = bool(ar_card.get("leak_suspected"))
+        ab_card_txt = f"{st_c.bold(str(ab_cnt))} ({ab_pre} fill · {ab_dec} dec)"
+        if post_slots is not None:
+            badge_txt = st_c.wrap("[LEAK SUSPECTED]", _BOLD, _RED) if leak else st_c.wrap("[NO LEAK]", _BOLD, _GREEN)
+            ab_card_txt += f" {st_c.dim('·')} active {st_c.bold(str(post_slots))} {badge_txt}"
+        out.append(_box_row(f"{st_c.dim('Aborts  ')} {ab_card_txt}"))
+
     avg_in_s = _fmt_short_tok(cmp_d.get("avg_prompt_tokens"))
     avg_out_s = _fmt_short_tok(cmp_d.get("avg_completion_tokens"))
     eos_v = cmp_d.get("early_eos_pct")
@@ -1550,7 +1838,12 @@ def _format_share_card(
     if len(footer_txt) > inner:
         compact_slo = re.sub(r"\([^)]*\)", "", slo_rule)
         footer_txt = f"In {avg_in_s}/Out {avg_out_s} · EOS {eos_s} · SLO: {compact_slo}"
-    out.append(_box_row(st_c.dim(footer_txt)))
+    if len(footer_txt) > inner:
+        out.append(_box_row(st_c.dim(f"Avg {avg_in_s} in / {avg_out_s} out · EOS {eos_s}")))
+        for fl in textwrap.wrap(f"SLO: {slo_rule}", width=max(20, inner)):
+            out.append(_box_row(st_c.dim(fl)))
+    else:
+        out.append(_box_row(st_c.dim(footer_txt)))
 
     out.append(st_c.dim("╰" + "─" * (card_w - 2) + "╯"))
     return out
@@ -1570,7 +1863,7 @@ def format_comparison(
     use_color = False if markdown else (should_use_color() if color is None else color)
     st_c = _Style(use_color)
     w = _detect_width(width)
-    narrow = (not markdown) and w < 88
+    narrow = (not markdown) and w < 84
 
     audit = audit_comparability(artifacts)
     labels = [a["meta"]["label"] for a in artifacts]
@@ -1609,6 +1902,20 @@ def format_comparison(
         return round(1000.0 / u50, 2) if u50 and u50 > 0 else None
 
     add_metric("Output tok/s (in-window)", lambda p: p["throughput"]["in_window_output_tok_s"])
+    all_matrix = all(isinstance(a.get("matrix"), dict) and bool(a["matrix"]) for a in artifacts)
+    if all_matrix:
+        for m_name, pk_key, m_digs in (
+            ("Peak C=1 Decode (tok/s)", "single_user_decode_tok_s", 1),
+            ("Peak Aggregate Decode (tok/s)", "aggregate_decode_tok_s", 1),
+            ("Peak Cold Prefill (tok/s)", "cold_prefill_tok_s", 0),
+        ):
+            m_vals = [(a["matrix"].get("peaks") or {}).get(pk_key) for a in artifacts]
+            m_fmt = [_fmt_num(v, digits=m_digs) for v in m_vals]
+            if len(m_vals) == 2:
+                d_str, d_sent = _fmt_delta(m_vals[0], m_vals[1], lower_is_better=False)
+            else:
+                d_str, d_sent = "-", "neutral"
+            rows.append((m_name, m_fmt, d_str, d_sent))
     add_metric("Per-user speed p50 (tok/s)", lambda p: (p["throughput"].get("user_decode_tok_s") or {}).get("p50"))
     add_metric("Per-user speed p10 (tok/s)", lambda p: (p["throughput"].get("user_decode_tok_s") or {}).get("p10"))
     add_metric("Median TPOT (ms/tok)", _med_tpot, lower_is_better=True)
@@ -1765,9 +2072,60 @@ def format_comparison(
                 delta_str, sent = "-", "neutral"
             class_rows.append((metric_label, formatted, delta_str, sent))
 
-    # Multi-stage comparison (for full-diagnostic or sweep-quick comparisons!)
+    # Multi-stage or Matrix cell-by-cell comparison
     stage_rows: list[tuple[str, list[str], str, str]] = []
-    if all(len(a.get("stages") or []) > 1 for a in artifacts):
+    stage_section_title = "Stage-by-Stage Comparison"
+    if all_matrix:
+        stage_section_title = "Matrix Cell-by-Cell Comparison"
+        union_concs = sorted({
+            int(c)
+            for a in artifacts
+            for c in (a["matrix"].get("concurrencies") or [])
+            if isinstance(c, (int, float)) and int(c) > 0
+        })
+        union_ctxs: list[tuple[int, str]] = []
+        seen_u_ctxs: set[int] = set()
+        for a in artifacts:
+            for c_tok, c_lbl in _matrix_ctx_pairs(a["matrix"]):
+                if c_tok not in seen_u_ctxs:
+                    seen_u_ctxs.add(c_tok)
+                    union_ctxs.append((c_tok, c_lbl))
+        mat_lookups = [_matrix_decode_lookups(a["matrix"]) for a in artifacts]
+        for c_tok, c_lbl in union_ctxs:
+            for conc in union_concs:
+                matched_cells = [
+                    by_t.get((c_tok, conc)) or by_l.get((c_lbl, conc))
+                    for by_t, by_l in mat_lookups
+                ]
+                if not any(isinstance(mc, dict) for mc in matched_cells):
+                    continue
+                num_vals: list[float | None] = []
+                fmt_vals: list[str] = []
+                for mc in matched_cells:
+                    if not isinstance(mc, dict):
+                        num_vals.append(None)
+                        fmt_vals.append("-")
+                    else:
+                        cst = str(mc.get("status") or "ok").lower()
+                        if cst == "ok" and mc.get("output_tok_s") is not None:
+                            v = float(mc["output_tok_s"])
+                            num_vals.append(v)
+                            fmt_vals.append(_fmt_num(v, digits=1))
+                        elif cst == "skipped":
+                            num_vals.append(None)
+                            fmt_vals.append("SKIP")
+                        elif cst == "error":
+                            num_vals.append(None)
+                            fmt_vals.append("ERR")
+                        else:
+                            num_vals.append(None)
+                            fmt_vals.append("-")
+                if len(num_vals) == 2 and num_vals[0] is not None and num_vals[1] is not None:
+                    d_str, d_sent = _fmt_delta(num_vals[0], num_vals[1], lower_is_better=False)
+                else:
+                    d_str, d_sent = "-", "neutral"
+                stage_rows.append((f"[Matrix {c_lbl}@C={conc}] Out tok/s", fmt_vals, d_str, d_sent))
+    elif all(len(a.get("stages") or []) > 1 for a in artifacts):
         stage_names = [s["stage_name"] for s in artifacts[0]["stages"]]
         for sname in stage_names:
             matched = [next((s for s in a["stages"] if s["stage_name"] == sname), None) for a in artifacts]
@@ -1798,7 +2156,7 @@ def format_comparison(
             cols = [m, *vals] + ([delta] if len(artifacts) == 2 else [])
             out.append("| " + " | ".join(cols) + " |")
     else:
-        bar_w = min(w, 98)
+        bar_w = min(w, 84)
         out.append(st_c.rule(bar_w, "═"))
         out.append(st_c.wrap("TOKBENCH SIDE-BY-SIDE COMPARISON", _BOLD, _WHITE))
         out.append(st_c.rule(bar_w, "═"))
@@ -1821,60 +2179,64 @@ def format_comparison(
                 col = _BRIGHT_CYAN if idx == 0 else _MAGENTA
                 out.append(f"  {st_c.wrap(f'[{tag}] {lbl}', _BOLD, col)}")
             out.append("")
-            for m, vals, delta, sent in rows:
-                pairs = "  ".join(f"{chr(ord('A') + i)}={st_c.bold(v)}" for i, v in enumerate(vals))
-                d_part = f"  {color_delta(delta, sent)}" if len(artifacts) == 2 and delta != "-" else ""
-                out.append(f"  {st_c.wrap(m, _WHITE)}")
-                out.append(f"    {pairs}{d_part}")
+
+            def _narrow_cmp_block(items: list[tuple[str, list[str], str, str]]) -> None:
+                for m, vals, delta, sent in items:
+                    pair_parts = [f"{chr(ord('A') + i)}={st_c.bold(v)}" for i, v in enumerate(vals)]
+                    if len(artifacts) == 2 and delta != "-":
+                        pair_parts.append(color_delta(delta, sent))
+                    out.append(f"  {st_c.wrap(m, _WHITE)}")
+                    out.extend(_wrap_parts("    ", pair_parts, width=bar_w, sep="  ", cont_indent="    "))
+
+            _narrow_cmp_block(rows)
             if stage_rows:
                 out.append("")
-                out.append(st_c.section("Stage-by-Stage Comparison"))
-                for m, vals, delta, sent in stage_rows:
-                    pairs = "  ".join(f"{chr(ord('A') + i)}={v}" for i, v in enumerate(vals))
-                    d_part = f"  {color_delta(delta, sent)}" if len(artifacts) == 2 and delta != "-" else ""
-                    out.append(f"  {m}: {pairs}{d_part}")
-            out.append("")
-            out.append(st_c.section("Per-Traffic-Class Breakdown"))
-            for m, vals, delta, sent in class_rows:
-                pairs = "  ".join(f"{chr(ord('A') + i)}={v}" for i, v in enumerate(vals))
-                d_part = f"  {color_delta(delta, sent)}" if len(artifacts) == 2 and delta != "-" else ""
-                out.append(f"  {m}: {pairs}{d_part}")
+                out.append(st_c.section(stage_section_title))
+                _narrow_cmp_block(stage_rows)
+            if class_rows:
+                out.append("")
+                out.append(st_c.section("Per-Traffic-Class Breakdown"))
+                _narrow_cmp_block(class_rows)
         else:
-            col_w = max(16, min(24, max(len(l) for l in labels) + 2))
-            hdr_parts = [st_c.dim(f"{'Metric':<30}")]
+            m_w = 30
+            d_w = 20 if len(artifacts) == 2 else 0
+            avail_val_w = max(14 * len(labels), bar_w - m_w - d_w)
+            col_w = max(13, min(18, avail_val_w // max(1, len(labels))))
+            hdr_parts = [st_c.dim(f"{'Metric':<{m_w}}")]
             for i, lbl in enumerate(labels):
                 col = _BRIGHT_CYAN if i == 0 else (_MAGENTA if i == 1 else _YELLOW)
                 hdr_parts.append(st_c.wrap(f"{lbl[:col_w - 1]:>{col_w}}", _BOLD, col))
             if len(artifacts) == 2:
-                hdr_parts.append(st_c.dim(f"{'Delta (B vs A)':>22}"))
-            rule_w = min(bar_w, 30 + col_w * len(labels) + (22 if len(artifacts) == 2 else 0))
+                hdr_parts.append(st_c.dim(f"{'Delta (B vs A)':>{d_w}}"))
+            rule_w = min(bar_w, m_w + col_w * len(labels) + d_w)
             out.append("".join(hdr_parts))
             out.append(st_c.rule(rule_w))
 
             for m, vals, delta, sent in rows:
-                line = f"{m:<30}" + "".join(f"{v:>{col_w}}" for v in vals)
+                line = f"{m:<{m_w}}" + "".join(f"{v:>{col_w}}" for v in vals)
                 if len(artifacts) == 2:
-                    line += color_delta(delta, sent, 22)
+                    line += color_delta(delta, sent, d_w)
                 out.append(line)
 
             if stage_rows:
                 out.append("")
-                out.append(st_c.section("Stage-by-Stage Comparison"))
+                out.append(st_c.section(stage_section_title))
                 out.append(st_c.rule(rule_w))
                 for m, vals, delta, sent in stage_rows:
-                    line = f"{m:<30}" + "".join(f"{v:>{col_w}}" for v in vals)
+                    line = f"{m:<{m_w}}" + "".join(f"{v:>{col_w}}" for v in vals)
                     if len(artifacts) == 2:
-                        line += color_delta(delta, sent, 22)
+                        line += color_delta(delta, sent, d_w)
                     out.append(line)
 
-            out.append("")
-            out.append(st_c.section("Per-Traffic-Class Breakdown"))
-            out.append(st_c.rule(rule_w))
-            for m, vals, delta, sent in class_rows:
-                line = f"{m:<30}" + "".join(f"{v:>{col_w}}" for v in vals)
-                if len(artifacts) == 2:
-                    line += color_delta(delta, sent, 22)
-                out.append(line)
+            if class_rows:
+                out.append("")
+                out.append(st_c.section("Per-Traffic-Class Breakdown"))
+                out.append(st_c.rule(rule_w))
+                for m, vals, delta, sent in class_rows:
+                    line = f"{m:<{m_w}}" + "".join(f"{v:>{col_w}}" for v in vals)
+                    if len(artifacts) == 2:
+                        line += color_delta(delta, sent, d_w)
+                    out.append(line)
 
     # Concise 1-line comparability & SLO footnote below the table
     slo_rule_0 = format_slo_rule(artifacts[0])
@@ -1916,10 +2278,12 @@ def format_comparison(
     if markdown:
         out.append(f"_{footnote_plain}_")
     else:
-        out.append(st_c.dim(footnote_plain))
+        for fn_ln in textwrap.wrap(footnote_plain, width=max(32, min(w, 84))):
+            out.append(st_c.dim(fn_ln))
 
     # Append Flare diagnostic findings for any Flare runs
     flare_blocks: list[str] = []
+    cmp_w = min(w, 84)
     for a in artifacts:
         tel = a["primary"].get("telemetry") or {}
         if tel.get("engine_detected") == "flare" and tel.get("diagnostics"):
@@ -1932,12 +2296,16 @@ def format_comparison(
                 f"kv_peak={_fmt_num(fs.get('peak_kv_occupancy_pct'), suffix='%')}):"
             )
             flare_blocks.append("")
-            flare_blocks.append(hdr_txt if markdown else st_c.section(hdr_txt))
+            if markdown:
+                flare_blocks.append(hdr_txt)
+            else:
+                for hi, hln in enumerate(textwrap.wrap(hdr_txt, width=max(32, cmp_w - 2))):
+                    flare_blocks.append(st_c.section(hln) if hi == 0 else f"  {st_c.dim(hln)}")
             for f in tel["diagnostics"]:
                 if markdown:
                     flare_blocks.append(f"- **[{f['severity'].upper()}]** (`{f['area']}`) {f['message']}")
                 else:
-                    flare_blocks.append(f"  {st_c.badge(f['severity'])} {st_c.dim('(' + f['area'] + ')')} {f['message']}")
+                    flare_blocks.extend(_wrap_finding(st_c.badge(f["severity"]), f["area"], f["message"], width=cmp_w, st_c=st_c))
     if flare_blocks:
         out.extend(flare_blocks)
 
@@ -2134,6 +2502,25 @@ def evaluate_regression(
             det_txt = f" ({', '.join(det_parts)})" if det_parts else ""
             failures.append(f"Canary integrity check FAILED{det_txt}")
 
+    b_ar = b_pri.get("abort_resilience") if isinstance(b_pri.get("abort_resilience"), dict) else None
+    c_ar = c_pri.get("abort_resilience") if isinstance(c_pri.get("abort_resilience"), dict) else None
+    b_leak = bool(b_ar.get("leak_suspected")) if b_ar else False
+    c_leak = bool(c_ar.get("leak_suspected")) if c_ar else False
+    if c_leak and not b_leak:
+        c_slots = c_ar.get("post_drain_active_slots") if c_ar else None
+        c_ab = int(c_ar.get("aborted_count") or 0) if c_ar else 0
+        checks.append({
+            "metric": "Post-drain KV/slot leak",
+            "baseline": 0.0,
+            "candidate": float(c_slots) if c_slots is not None else 1.0,
+            "delta_pct": None,
+            "regressed": True,
+            "unit": "",
+        })
+        failures.append(
+            f"Post-drain KV/slot leak detected (active slots={c_slots} after {c_ab} client aborts)"
+        )
+
     # Check matching stages when both artifacts are multi-stage (e.g., full-diagnostic / sweep)
     b_stages = baseline.get("stages") or []
     c_stages = candidate.get("stages") or []
@@ -2199,21 +2586,24 @@ def format_regression_verdict(
                 lines.append(f"  - {reason}")
         return "\n".join(lines)
 
+    w = _detect_width(width)
+    bar_w = min(w, 76)
     if passed:
         badge = st_c.wrap("[PASS]", _BOLD, _GREEN)
         lim_txt = st_c.dim(f"(<={thr:.1f}%){scope}:")
-        return f"  {badge} {st_c.bold('Regression Gate')} {lim_txt} all checked metrics within threshold"
+        return "\n".join(_wrap_parts(f"  {badge} {st_c.bold('Regression Gate')} ", [lim_txt, "all checked metrics within threshold"], width=bar_w, sep=" ", cont_indent="    "))
 
     badge = st_c.wrap("[FAIL]", _BOLD, _RED)
     lim_txt = st_c.dim(f"(>{thr:.1f}%){scope}:")
     if len(failures) == 1:
-        return f"  {badge} {st_c.bold('Regression Gate')} {lim_txt} {failures[0]}"
-    w = _detect_width(width)
-    bar_w = min(w, 98)
-    out = [f"  {badge} {st_c.bold('Regression Gate')} {lim_txt} {len(failures)} regressions"]
+        out = _wrap_parts(f"  {badge} {st_c.bold('Regression Gate')} ", [lim_txt], width=bar_w, sep=" ", cont_indent="    ")
+        for chunk in textwrap.wrap(failures[0], width=max(24, bar_w - 4)):
+            out.append(f"    {chunk}")
+        return "\n".join(out)
+    out = _wrap_parts(f"  {badge} {st_c.bold('Regression Gate')} ", [f"{lim_txt} {len(failures)} regressions"], width=bar_w, sep=" ", cont_indent="    ")
     bullet = st_c.wrap("·", _RED)
     for reason in failures:
-        for idx, chunk in enumerate(textwrap.wrap(reason, width=max(28, bar_w - 6))):
+        for idx, chunk in enumerate(textwrap.wrap(reason, width=max(24, bar_w - 6))):
             prefix = f"    {bullet} " if idx == 0 else "      "
             out.append(f"{prefix}{chunk}")
     return "\n".join(out)
@@ -2227,11 +2617,12 @@ def format_baseline_delta(
     color: bool | None = None,
     width: int | None = None,
 ) -> tuple[str, bool]:
-    """Render a compact Δ vs Baseline block (4-7 lines) and optional regression gate verdict."""
+    """Render a compact Δ vs Baseline block (terminal & phone friendly) and optional regression gate verdict."""
     use_color = should_use_color() if color is None else color
     st_c = _Style(use_color)
     w = _detect_width(width)
-    narrow = min(w, 98) < 88
+    bar_w = min(w, 76)
+    phone = bar_w < 64
 
     b_meta = baseline["meta"]
     b_lbl = str(b_meta.get("label") or b_meta.get("model") or "baseline")
@@ -2285,20 +2676,14 @@ def format_baseline_delta(
     stl_s = f"{st_c.bold(_fmt_num(c_stl, suffix='%'))} {_delta_tag(b_stl, c_stl, lower_is_better=True, is_pp=True)}"
     slo_s = f"{st_c.bold(_fmt_num(c_slo, suffix='%'))} {_delta_tag(b_slo, c_slo, lower_is_better=False, is_pp=True)}"
 
-    sep = st_c.dim("│")
+    pipe_sep = f" {st_c.dim('│')} "
+    dot_sep = f" {st_c.dim('·')} "
+    cont_d = "    " if phone else "            "
     lines: list[str] = [st_c.section(f"Δ vs Baseline ({b_lbl})")]
-    if narrow:
-        lines.append(f"  {st_c.dim('Output   ')} {out_s} {sep} {st_c.dim('Usr50')} {usr_s}")
-        lines.append(f"  {st_c.dim('Prefill  ')} {pf_s} {sep} {st_c.dim('SLO')} {slo_s}")
-        lines.append(f"  {st_c.dim('TTFT     ')} {st_c.dim('p50')} {t50_s} · {st_c.dim('p99')} {t99_s}")
-        lines.append(f"  {st_c.dim('Stalls   ')} {stl_s}")
-    else:
-        lines.append(
-            f"  {st_c.dim('Throughput ')} Output {out_s} {sep} Per-User p50 {usr_s} {sep} Prefill {pf_s}"
-        )
-        lines.append(
-            f"  {st_c.dim('Latency    ')} TTFT p50 {t50_s} · p99 {t99_s} {sep} Stalls {stl_s} {sep} SLO {slo_s}"
-        )
+    lines.extend(_wrap_parts(f"  {st_c.dim('Output   ')} ", [out_s, f"{st_c.dim('Usr50')} {usr_s}"], width=bar_w, sep=pipe_sep, cont_indent=cont_d))
+    lines.extend(_wrap_parts(f"  {st_c.dim('Prefill  ')} ", [pf_s, f"{st_c.dim('SLO')} {slo_s}"], width=bar_w, sep=pipe_sep, cont_indent=cont_d))
+    lines.extend(_wrap_parts(f"  {st_c.dim('TTFT     ')} ", [f"{st_c.dim('p50')} {t50_s}", f"{st_c.dim('p99')} {t99_s}"], width=bar_w, sep=dot_sep, cont_indent=cont_d))
+    lines.append(f"  {st_c.dim('Stalls   ')} {stl_s}")
 
     if max_regression_pct is not None:
         reg = evaluate_regression(baseline, candidate, max_regression_pct=max_regression_pct)
@@ -2315,10 +2700,9 @@ def format_baseline_delta(
         if len(warn_items) > 4:
             check_names += f" (+{len(warn_items) - 4} more)"
         warn_badge = st_c.wrap("[WARN]", _BOLD, _YELLOW)
-        hint = st_c.dim("(run `tokbench compare` for full audit)")
-        lines.append(f"  {warn_badge} Comparability drift: {check_names} {hint}")
+        lines.extend(_wrap_finding(warn_badge, "drift", f"{check_names} (run `tokbench compare` for full audit)", width=bar_w, st_c=st_c))
 
     if reg is not None:
-        lines.append(format_regression_verdict(reg, markdown=False, color=use_color, width=w))
+        lines.append(format_regression_verdict(reg, markdown=False, color=use_color, width=bar_w))
 
     return "\n".join(lines), passed

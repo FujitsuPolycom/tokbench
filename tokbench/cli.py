@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import re
 import sys
 import tempfile
@@ -27,8 +28,15 @@ from .compare import (
     should_use_color,
 )
 from .engine import parse_duration_seconds, run_benchmark
-from .report import write_html_report
-from .scenarios import SCENARIOS, load_scenario, select_default_mixed_scenario
+from .report import write_html_report, write_trend_html_report
+from .scenarios import (
+    SCENARIOS,
+    format_context_label,
+    get_scenario_groups,
+    load_scenario,
+    parse_token_count,
+    select_default_mixed_scenario,
+)
 from .telemetry import discover_model
 from .tui import should_use_tui
 from .tui_launcher import run_interactive_launcher
@@ -74,33 +82,91 @@ def _make_checkpoint_printer(quiet: bool) -> Any:
 
 def cmd_scenarios(_args: argparse.Namespace) -> int:
     print("Built-in scenarios:\n")
-    for name, spec in SCENARIOS.items():
-        mode = spec["mode"]
-        if mode == "suite":
-            shape = f"{len(spec['suite_stages'])}-stage diagnostic gauntlet (~{spec['duration_seconds']:.0f}s/stage)"
-            classes = " → ".join(f"{s['name']}(C={s['concurrency']})" for s in spec["suite_stages"])
-        elif mode == "sweep":
-            if spec.get("rps_stages"):
-                shape = f"open-sweep rps={spec['rps_stages']}, cap={spec['concurrency']}, {spec['duration_seconds']:.0f}s/stage"
+    for _gid, title, names in get_scenario_groups():
+        print(f"=== {title} ({len(names)}) ===\n")
+        for name in names:
+            spec = SCENARIOS[name]
+            mode = spec["mode"]
+            if mode == "suite":
+                shape = f"{len(spec['suite_stages'])}-stage diagnostic gauntlet (~{spec['duration_seconds']:.0f}s/stage)"
+                classes = " → ".join(f"{s['name']}(C={s['concurrency']})" for s in spec["suite_stages"])
+            elif mode == "sweep":
+                if spec.get("rps_stages"):
+                    shape = f"open-sweep rps={spec['rps_stages']}, cap={spec['concurrency']}, {spec['duration_seconds']:.0f}s/stage"
+                else:
+                    shape = f"stages={spec['stages']}, {spec['duration_seconds']:.0f}s/stage"
+                classes = ", ".join(f"{c['name']}(w={c['weight']})" for c in spec["classes"])
+            elif mode in ("find-max", "find-knee"):
+                start_rps = float(spec.get("knee_start_rps", spec.get("rps", 1.0)))
+                max_rps = float(spec.get("knee_max_rps", 64.0))
+                target_slo = float(spec.get("knee_target_slo_pct", 90.0))
+                shape = f"find-max {start_rps:g}->{max_rps:g} rps, target SLO>={target_slo:.0f}%"
+                classes = ", ".join(f"{c['name']}(w={c['weight']})" for c in spec["classes"])
+            elif mode == "open-loop":
+                shape = f"open-loop rps={spec['rps']}, cap={spec['concurrency']}, {spec['duration_seconds']:.0f}s"
+                classes = ", ".join(f"{c['name']}(w={c['weight']})" for c in spec["classes"])
+            elif mode == "matrix":
+                cs = ",".join(str(c) for c in (spec.get("matrix_concurrencies") or []))
+                ctxs = ",".join(format_context_label(int(x)) for x in (spec.get("matrix_contexts") or []))
+                shape = f"matrix C={cs} × {ctxs}, {spec['duration_seconds']:.0f}s/cell"
+                classes = ", ".join(f"{c['name']}(w={c['weight']})" for c in spec["classes"])
             else:
-                shape = f"stages={spec['stages']}, {spec['duration_seconds']:.0f}s/stage"
-            classes = ", ".join(f"{c['name']}(w={c['weight']})" for c in spec["classes"])
-        elif mode in ("find-max", "find-knee"):
-            start_rps = float(spec.get("knee_start_rps", spec.get("rps", 1.0)))
-            max_rps = float(spec.get("knee_max_rps", 64.0))
-            target_slo = float(spec.get("knee_target_slo_pct", 90.0))
-            shape = f"find-max {start_rps:g}->{max_rps:g} rps, target SLO>={target_slo:.0f}%"
-            classes = ", ".join(f"{c['name']}(w={c['weight']})" for c in spec["classes"])
-        elif mode == "open-loop":
-            shape = f"open-loop rps={spec['rps']}, cap={spec['concurrency']}, {spec['duration_seconds']:.0f}s"
-            classes = ", ".join(f"{c['name']}(w={c['weight']})" for c in spec["classes"])
-        else:
-            shape = f"C={spec['concurrency']}, warmup={spec['warmup_seconds']:.0f}s + measure={spec['duration_seconds']:.0f}s"
-            classes = ", ".join(f"{c['name']}(w={c['weight']})" for c in spec["classes"])
-        print(f"  {name:<18} [{shape}]")
-        print(f"    {spec['description']}")
-        print(f"    {'Stages' if mode == 'suite' else 'Mix'}: {classes}\n")
+                c_val = int(spec["concurrency"])
+                min_r = spec.get("min_concurrency_ratio")
+                if min_r is not None and float(min_r) < 1.0 and c_val > 1:
+                    min_c = max(1, int(c_val * float(min_r)))
+                    c_lbl = f"C={min_c}-{c_val} rand" if spec.get("random_class_per_request") else f"C={min_c}-{c_val}"
+                else:
+                    c_lbl = f"C={c_val} rand" if spec.get("random_class_per_request") else f"C={c_val}"
+                shape = f"{c_lbl}, warmup={spec['warmup_seconds']:.0f}s + measure={spec['duration_seconds']:.0f}s"
+                classes = ", ".join(f"{c['name']}(w={c['weight']})" for c in spec["classes"])
+            cr = float(spec.get("cancel_rate") or 0.0)
+            if cr > 0.0:
+                shape = f"{shape}, abort={cr * 100:.0f}%"
+            print(f"  {name:<18} [{shape}]")
+            print(f"    {spec['description']}")
+            print(f"    {'Stages' if mode == 'suite' else 'Mix'}: {classes}\n")
     return 0
+
+
+def _parse_matrix_concurrencies(raw: str | list[int] | int | None) -> list[int] | None:
+    if raw is None:
+        return None
+    if isinstance(raw, list):
+        vals = [int(x) for x in raw]
+    elif isinstance(raw, int):
+        vals = [raw]
+    else:
+        parts = [p.strip() for p in str(raw).split(",") if p.strip()]
+        if not parts:
+            raise SystemExit(
+                "Error: --concurrency in matrix mode must be a comma-separated list of positive integers (e.g. '1,4,8,16')."
+            )
+        vals = []
+        for part in parts:
+            try:
+                val = int(part)
+            except ValueError as exc:
+                raise SystemExit(f"Error: --concurrency value {part!r} is not a valid positive integer.") from exc
+            vals.append(val)
+    if not vals or any(v <= 0 for v in vals):
+        raise SystemExit(f"Error: --concurrency values must be positive integers, got {raw!r}.")
+    return sorted(set(vals))
+
+
+def _parse_matrix_contexts(raw: str | None) -> list[int] | None:
+    if raw is None:
+        return None
+    parts = [p.strip() for p in str(raw).split(",") if p.strip()]
+    if not parts:
+        raise SystemExit("Error: --contexts must be a comma-separated list of token counts (e.g. '0k,8k,32k').")
+    vals: list[int] = []
+    for part in parts:
+        try:
+            vals.append(parse_token_count(part))
+        except ValueError as exc:
+            raise SystemExit(f"Error: --contexts value {part!r}: {exc}") from exc
+    return sorted(set(vals))
 
 
 def _slug(text: str) -> str:
@@ -258,12 +324,10 @@ def cmd_run(args: argparse.Namespace) -> int:
     scenario_explicit = args.scenario is not None
 
     # Interactive menu if explicitly requested via --menu (or zero-arg TTY launch)
-    launched_from_menu = False
     if getattr(args, "menu", False):
         if not sys.stdin.isatty() or not sys.stderr.isatty():
             sys.stderr.write("Note: --menu requires an interactive terminal; running directly.\n")
         else:
-            launched_from_menu = True
             choice = run_interactive_launcher(
                 initial_url=base_url,
                 initial_scenario=args.scenario or "mixed-c32",
@@ -276,6 +340,13 @@ def cmd_run(args: argparse.Namespace) -> int:
                 insecure_tls=args.insecure,
                 url_explicit=bool(args.base_url or args.url),
                 scenario_explicit=scenario_explicit,
+                initial_canary=bool(getattr(args, "canary", False)),
+                initial_transport=str(getattr(args, "transport", "auto") or "auto"),
+                initial_repeats=int(getattr(args, "repeats", 1) or 1),
+                initial_discard_first=bool(getattr(args, "discard_first", False)),
+                initial_auto_open=bool(getattr(args, "open", False)),
+                initial_no_thinking=bool(getattr(args, "no_thinking", False)),
+                initial_token_sizing=str(getattr(args, "token_sizing", "strict") or "strict"),
             )
             if choice.action == "quit":
                 return 0
@@ -307,6 +378,14 @@ def cmd_run(args: argparse.Namespace) -> int:
                 args.api_key = choice.api_key
             if choice.model is not None:
                 args.model = choice.model
+            args.canary = bool(choice.canary)
+            args.transport = choice.transport
+            args.repeats = int(choice.repeats)
+            args.discard_first = bool(choice.discard_first)
+            if choice.auto_open:
+                args.open = True
+            args.no_thinking = bool(choice.no_thinking)
+            args.token_sizing = choice.token_sizing
 
     if args.scenario is None:
         if corpus_dir:
@@ -375,6 +454,9 @@ def cmd_run(args: argparse.Namespace) -> int:
         raise SystemExit("Error: --timeout must be > 0.")
     if args.repeats < 1:
         raise SystemExit("Error: --repeats must be >= 1.")
+    cancel_rate_arg = getattr(args, "cancel_rate", None)
+    if cancel_rate_arg is not None and (not math.isfinite(cancel_rate_arg) or not (0.0 <= cancel_rate_arg < 0.9)):
+        raise SystemExit("Error: --cancel-rate must be in [0.0, 0.9).")
     target_slo_arg = getattr(args, "target_slo", None)
     max_rps_arg = getattr(args, "max_rps", None)
     max_steps_arg = getattr(args, "max_steps", None)
@@ -384,6 +466,20 @@ def cmd_run(args: argparse.Namespace) -> int:
         raise SystemExit("Error: --max-rps must be > 0.")
     if max_steps_arg is not None and max_steps_arg < 2:
         raise SystemExit("Error: --max-steps must be >= 2.")
+
+    prefill_only_arg = bool(getattr(args, "prefill_only", False))
+    decode_only_arg = bool(getattr(args, "decode_only", False))
+    if prefill_only_arg and decode_only_arg:
+        raise SystemExit("Error: --prefill-only and --decode-only cannot be combined.")
+    matrix_contexts_arg = _parse_matrix_contexts(getattr(args, "contexts", None))
+    matrix_concurrencies_arg = getattr(args, "_matrix_concurrencies", None)
+    max_tokens_arg = getattr(args, "max_tokens", None)
+    if max_tokens_arg is not None and max_tokens_arg <= 0:
+        raise SystemExit("Error: --max-tokens must be > 0.")
+    kv_budget_arg = getattr(args, "kv_budget", None)
+    if kv_budget_arg is not None and kv_budget_arg <= 0:
+        raise SystemExit("Error: --kv-budget must be > 0.")
+    matrix_no_skip_arg = bool(getattr(args, "no_skip", False))
 
     rps_stages: list[float] | None = None
     if args.rps_stages is not None:
@@ -461,6 +557,17 @@ def cmd_run(args: argparse.Namespace) -> int:
         target_slo_pct=target_slo_arg,
         knee_max_rps=max_rps_arg,
         knee_max_steps=max_steps_arg,
+        cancel_rate=cancel_rate_arg,
+        token_sizing=str(getattr(args, "token_sizing", "strict") or "strict"),
+        no_thinking=bool(getattr(args, "no_thinking", False)),
+        reasoning_effort=getattr(args, "reasoning_effort", None),
+        matrix_concurrencies=matrix_concurrencies_arg,
+        matrix_contexts=matrix_contexts_arg,
+        matrix_max_tokens=max_tokens_arg,
+        matrix_prefill_only=prefill_only_arg,
+        matrix_decode_only=decode_only_arg,
+        kv_budget_tokens=kv_budget_arg,
+        matrix_no_skip=matrix_no_skip_arg,
     )
 
     if not args.quiet and not use_tui:
@@ -506,15 +613,13 @@ def cmd_run(args: argparse.Namespace) -> int:
         dim = "\x1b[90m" if use_col else ""
         cyn = "\x1b[36m" if use_col else ""
         rst = "\x1b[0m" if use_col else ""
-        saved_parts: list[str] = []
         if out_path is not None:
-            saved_parts.append(f"{dim}Saved JSON{rst} {cyn}{out_path}{rst}")
+            print(f"  {dim}Saved JSON{rst}  {cyn}{out_path}{rst}")
         if html_path is not None:
             html_disp = _osc8_link(html_path, str(html_path), enabled=use_col)
-            saved_parts.append(f"{dim}HTML{rst} {cyn}{html_disp}{rst}")
+            print(f"  {dim}Saved HTML{rst}  {cyn}{html_disp}{rst}")
             if not want_open:
-                saved_parts.append(f"{dim}open: tokbench open{rst}")
-        print("  " + f" {dim}·{rst} ".join(saved_parts))
+                print(f"  {dim}Open graphs:{rst} tokbench open")
 
     exit_code = 0
     if baseline_artifact is not None:
@@ -536,24 +641,6 @@ def cmd_run(args: argparse.Namespace) -> int:
             print(f"  Opened HTML graphs in browser: {html_disp}")
         else:
             print(f"  HTML graphs ready (open manually): {html_disp}")
-    elif (
-        launched_from_menu
-        and html_path is not None
-        and sys.stdin.isatty()
-        and sys.stdout.isatty()
-        and not args.quiet
-    ):
-        ans = ""
-        try:
-            ans = input(
-                "  Press [G] + Enter to open interactive graphs in browser (Enter to skip): "
-            ).strip().lower()
-        except (EOFError, KeyboardInterrupt):
-            ans = ""
-        if ans in ("g", "o"):
-            opened = _open_in_browser(html_path)
-            if not opened:
-                print(f"  Could not auto-launch browser; open manually: {html_path.resolve()}")
 
     return exit_code
 
@@ -645,9 +732,81 @@ def cmd_open(args: argparse.Namespace) -> int:
     no_browser = bool(getattr(args, "no_browser", False))
     latest_n = getattr(args, "latest", None)
     raw_files: list[str] = list(getattr(args, "files", None) or [])
+    want_trend = bool(getattr(args, "trend", False))
+    scenario_filter = getattr(args, "scenario_filter", None)
 
     if latest_n is not None and raw_files:
         raise SystemExit("Error: cannot combine positional files with --latest.")
+
+    if want_trend:
+        artifacts: list[dict[str, Any]] = []
+        if raw_files:
+            paths = [Path(f) for f in raw_files]
+            if any(p.suffix.lower() in (".html", ".htm") for p in paths):
+                raise SystemExit("Error: `open --trend` accepts JSON run artifacts (not HTML files).")
+            for p in paths:
+                if not p.is_file():
+                    raise SystemExit(f"Error: file not found: {p}")
+                try:
+                    artifacts.append(load_artifact(p))
+                except (OSError, json.JSONDecodeError, ValueError) as exc:
+                    raise SystemExit(f"Error: failed to load {p}: {exc}")
+        else:
+            if latest_n is not None and latest_n < 1:
+                raise SystemExit("Error: --latest must be >= 1.")
+            loaded_newest: list[dict[str, Any]] = []
+            for p in _list_recent_run_jsons():
+                try:
+                    loaded_newest.append(load_artifact(p))
+                except Exception:
+                    continue
+            if not loaded_newest:
+                raise SystemExit(
+                    "Error: no saved runs found in ./tokbench-runs/. Run a benchmark first or pass JSON artifact paths."
+                )
+            if scenario_filter:
+                filtered = [
+                    a for a in loaded_newest
+                    if str((a.get("config") or {}).get("scenario_name") or "") == scenario_filter
+                ]
+                if not filtered:
+                    raise SystemExit(
+                        f"Error: no saved runs in ./tokbench-runs/ matched --scenario-filter {scenario_filter!r}."
+                    )
+                loaded_newest = filtered
+            elif latest_n is None:
+                distinct_scens = {
+                    str((a.get("config") or {}).get("scenario_name") or "")
+                    for a in loaded_newest
+                }
+                if len(distinct_scens) > 1:
+                    newest_scen = str((loaded_newest[0].get("config") or {}).get("scenario_name") or "")
+                    loaded_newest = [
+                        a for a in loaded_newest
+                        if str((a.get("config") or {}).get("scenario_name") or "") == newest_scen
+                    ]
+            cap = latest_n if latest_n is not None else 30
+            artifacts = loaded_newest[:cap]
+
+        if output_path is not None:
+            html_path = output_path
+        else:
+            stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+            scen_tag = scenario_filter or str((artifacts[0].get("config") or {}).get("scenario_name") or "runs")
+            html_path = Path("tokbench-runs") / f"{stamp}_trend_{_slug(scen_tag)}.html"
+
+        write_trend_html_report(artifacts, html_path)
+        resolved = html_path.resolve()
+        disp = _osc8_link(resolved, str(resolved), enabled=use_col)
+        if no_browser:
+            print(disp)
+            return 0
+        opened = _open_in_browser(html_path)
+        if opened:
+            print(f"Opened HTML trend dashboard ({len(artifacts)} run(s)): {disp}")
+        else:
+            print(f"HTML trend dashboard ready (open manually): {disp}")
+        return 0
 
     if latest_n is not None:
         if latest_n < 1:
@@ -738,31 +897,358 @@ def cmd_find_max(args: argparse.Namespace) -> int:
     return cmd_run(args)
 
 
-def _add_run_arguments(sp: argparse.ArgumentParser, *, is_find_max: bool = False) -> None:
-    sp.add_argument("url", nargs="?", default=None, help="Optional positional server URL (default: http://127.0.0.1:8000)")
-    sp.add_argument("--base-url", default=None, help="Server base URL (overrides positional url; default: http://127.0.0.1:8000)")
-    sp.add_argument("--model", help="Model ID (auto-discovered from GET /v1/models if omitted)")
-    sp.add_argument("--api-key", help="Optional Bearer API key")
+def cmd_matrix(args: argparse.Namespace) -> int:
+    if getattr(args, "scenario", None) is None:
+        args.scenario = "matrix-quick"
+    if getattr(args, "mode", None) is None:
+        args.mode = "matrix"
+    raw_c = getattr(args, "concurrency", None)
+    args._matrix_concurrencies = _parse_matrix_concurrencies(raw_c)
+    args.concurrency = None
+    return cmd_run(args)
+
+
+def cmd_ab(args: argparse.Namespace) -> int:
+    prompts_file = getattr(args, "prompts", None)
+    replay_timing = bool(getattr(args, "replay_timing", False))
+    corpus_dir = getattr(args, "corpus_dir", None)
+    prompt_template = getattr(args, "template", None)
+    if corpus_dir and prompts_file:
+        raise SystemExit("Error: --corpus-dir cannot be combined with --prompts.")
+    if prompt_template and not corpus_dir:
+        raise SystemExit("Error: --template requires --corpus-dir <folder>.")
+    if replay_timing and not prompts_file:
+        raise SystemExit("Error: --replay-timing requires --prompts <file>.")
+    if prompts_file and not Path(prompts_file).is_file():
+        raise SystemExit(f"Error: --prompts file not found: {prompts_file}")
+    if corpus_dir and not Path(corpus_dir).is_dir():
+        raise SystemExit(f"Error: --corpus-dir folder not found: {corpus_dir}")
+
+    regression_threshold: float | None = None
+    fail_on_reg_raw = getattr(args, "fail_on_regression", None)
+    if fail_on_reg_raw is not None:
+        try:
+            regression_threshold = parse_regression_threshold(fail_on_reg_raw)
+        except ValueError as exc:
+            raise SystemExit(f"Error: {exc}")
+
+    url_a = _ensure_http_url(args.url_a)
+    url_b = _ensure_http_url(args.url_b)
+
+    if args.scenario is None:
+        if corpus_dir:
+            args.scenario = "doc-analysis"
+        elif args.concurrency is not None and args.concurrency > 0:
+            args.scenario, _ = select_default_mixed_scenario(args.concurrency)
+        else:
+            args.scenario = "mixed-c32"
+
+    scenario = load_scenario(args.scenario)
+    extra_body: dict[str, Any] | None = None
+    if args.extra_body:
+        parsed_extra = json.loads(args.extra_body)
+        if not isinstance(parsed_extra, dict):
+            raise SystemExit("Error: --extra-body must be a JSON object (e.g. '{\"chat_template_kwargs\":{...}}').")
+        if parsed_extra.get("stream") is False:
+            raise SystemExit("Error: --extra-body cannot set \"stream\": false (SSE streaming is required).")
+        extra_body = parsed_extra
+
+    if args.concurrency is not None and args.concurrency <= 0:
+        raise SystemExit("Error: --concurrency must be > 0.")
+    if args.timeout <= 0:
+        raise SystemExit("Error: --timeout must be > 0.")
+    if args.repeats < 1:
+        raise SystemExit("Error: --repeats must be >= 1.")
+    cancel_rate_arg = getattr(args, "cancel_rate", None)
+    if cancel_rate_arg is not None and (not math.isfinite(cancel_rate_arg) or not (0.0 <= cancel_rate_arg < 0.9)):
+        raise SystemExit("Error: --cancel-rate must be in [0.0, 0.9).")
+    target_slo_arg = getattr(args, "target_slo", None)
+    max_rps_arg = getattr(args, "max_rps", None)
+    max_steps_arg = getattr(args, "max_steps", None)
+    if target_slo_arg is not None and (not math.isfinite(target_slo_arg) or not (0.0 < target_slo_arg <= 100.0)):
+        raise SystemExit("Error: --target-slo must be in (0, 100].")
+    if max_rps_arg is not None and (not math.isfinite(max_rps_arg) or max_rps_arg <= 0.0):
+        raise SystemExit("Error: --max-rps must be > 0.")
+    if max_steps_arg is not None and max_steps_arg < 2:
+        raise SystemExit("Error: --max-steps must be >= 2.")
+
+    prefill_only_arg = bool(getattr(args, "prefill_only", False))
+    decode_only_arg = bool(getattr(args, "decode_only", False))
+    if prefill_only_arg and decode_only_arg:
+        raise SystemExit("Error: --prefill-only and --decode-only cannot be combined.")
+    matrix_contexts_arg = _parse_matrix_contexts(getattr(args, "contexts", None))
+    matrix_concurrencies_arg = getattr(args, "_matrix_concurrencies", None)
+    max_tokens_arg = getattr(args, "max_tokens", None)
+    if max_tokens_arg is not None and max_tokens_arg <= 0:
+        raise SystemExit("Error: --max-tokens must be > 0.")
+    kv_budget_arg = getattr(args, "kv_budget", None)
+    if kv_budget_arg is not None and kv_budget_arg <= 0:
+        raise SystemExit("Error: --kv-budget must be > 0.")
+    matrix_no_skip_arg = bool(getattr(args, "no_skip", False))
+
+    rps_stages: list[float] | None = None
+    if args.rps_stages is not None:
+        raw_parts = [p.strip() for p in args.rps_stages.split(",") if p.strip()]
+        if not raw_parts:
+            raise SystemExit("Error: --rps-stages must be a comma-separated list of positive numbers (e.g. '2,4,6,8').")
+        rps_stages = []
+        for part in raw_parts:
+            try:
+                val = float(part)
+            except ValueError as exc:
+                raise SystemExit(f"Error: --rps-stages value {part!r} is not a valid number.") from exc
+            if not math.isfinite(val) or val <= 0.0:
+                raise SystemExit(f"Error: --rps-stages value {part!r} must be > 0.")
+            rps_stages.append(val)
+
+    mode_override = args.mode
+    if rps_stages is not None and mode_override is None and scenario.get("mode") != "sweep":
+        mode_override = "sweep"
+
+    warmup_s = parse_duration_seconds(args.warmup) if args.warmup is not None else None
+    duration_s = parse_duration_seconds(args.duration) if args.duration is not None else None
+    drain_s = parse_duration_seconds(args.drain) if args.drain is not None else None
+    checkpoint_s = parse_duration_seconds(args.checkpoint) if getattr(args, "checkpoint", None) is not None else None
+    if duration_s is not None and duration_s <= 0:
+        raise SystemExit("Error: --duration must be > 0.")
+    if drain_s is not None and drain_s <= 0:
+        raise SystemExit("Error: --drain must be > 0.")
+
+    use_tui = should_use_tui(force_tui=bool(getattr(args, "tui", False)), no_tui=args.no_tui, quiet=args.quiet)
+    shared_kwargs: dict[str, Any] = {
+        "scenario": scenario,
+        "hardware": args.hardware,
+        "notes": args.notes,
+        "mode_override": mode_override,
+        "concurrency_override": args.concurrency,
+        "rps_override": args.rps,
+        "rps_stages_override": rps_stages,
+        "warmup_override": warmup_s,
+        "duration_override": duration_s,
+        "drain_override": drain_s,
+        "seed": args.seed,
+        "run_nonce": args.run_nonce,
+        "prompt_scale": args.prompt_scale,
+        "output_scale": args.output_scale,
+        "temperature_override": args.temperature,
+        "echo_assistant": args.echo_assistant,
+        "insecure_tls": args.insecure,
+        "include_stream_options": not args.no_stream_options,
+        "timeout_seconds": args.timeout,
+        "extra_body": extra_body,
+        "use_tui": use_tui,
+        "checkpoint_seconds": checkpoint_s,
+        "checkpoint_cb": None if use_tui else _make_checkpoint_printer(args.quiet),
+        "repeats": args.repeats,
+        "discard_first": args.discard_first,
+        "prompts_file": prompts_file,
+        "replay_timing": replay_timing,
+        "corpus_dir": corpus_dir,
+        "prompt_template": prompt_template,
+        "transport": getattr(args, "transport", "auto"),
+        "run_canary": bool(getattr(args, "canary", False)),
+        "target_slo_pct": target_slo_arg,
+        "knee_max_rps": max_rps_arg,
+        "knee_max_steps": max_steps_arg,
+        "cancel_rate": cancel_rate_arg,
+        "token_sizing": str(getattr(args, "token_sizing", "strict") or "strict"),
+        "no_thinking": bool(getattr(args, "no_thinking", False)),
+        "reasoning_effort": getattr(args, "reasoning_effort", None),
+        "matrix_concurrencies": matrix_concurrencies_arg,
+        "matrix_contexts": matrix_contexts_arg,
+        "matrix_max_tokens": max_tokens_arg,
+        "matrix_prefill_only": prefill_only_arg,
+        "matrix_decode_only": decode_only_arg,
+        "kv_budget_tokens": kv_budget_arg,
+        "matrix_no_skip": matrix_no_skip_arg,
+    }
+
+    if not args.quiet and not use_tui:
+        sys.stderr.write(
+            f"Starting tokbench A/B v{__version__} | [A] {url_a} vs [B] {url_b} | scenario={scenario.get('name')}\n"
+        )
+        sys.stderr.flush()
+
+    art_a = run_benchmark(
+        base_url=url_a,
+        model=getattr(args, "model_a", None),
+        api_key=getattr(args, "api_key_a", None),
+        label=getattr(args, "label_a", None),
+        progress_cb=None if use_tui else _make_progress_printer(args.quiet),
+        **shared_kwargs,
+    )
+    if not args.quiet and not use_tui:
+        sys.stderr.write("\r" + " " * 96 + "\r")
+        sys.stderr.flush()
+
+    art_b = run_benchmark(
+        base_url=url_b,
+        model=getattr(args, "model_b", None),
+        api_key=getattr(args, "api_key_b", None),
+        label=getattr(args, "label_b", None),
+        progress_cb=None if use_tui else _make_progress_printer(args.quiet),
+        **shared_kwargs,
+    )
+    if not args.quiet and not use_tui:
+        sys.stderr.write("\r" + " " * 96 + "\r")
+        sys.stderr.flush()
+
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    html_path: Path | None = Path(args.html) if args.html else None
+    want_open = bool(getattr(args, "open", False))
+    path_a: Path | None = None
+    path_b: Path | None = None
+
+    if not args.no_save:
+        auto_dir = Path("tokbench-runs")
+        slug_a = _slug(getattr(args, "label_a", None) or art_a["meta"].get("label") or art_a["meta"].get("engine_detected", "A"))
+        slug_b = _slug(getattr(args, "label_b", None) or art_b["meta"].get("label") or art_b["meta"].get("engine_detected", "B"))
+        path_a = auto_dir / f"{stamp}_ab_A_{slug_a}.json"
+        path_b = auto_dir / f"{stamp}_ab_B_{slug_b}.json"
+        if path_a.exists() or path_b.exists():
+            ms_suffix = datetime.now().strftime("%f")[:3]
+            stamp = f"{stamp}-{ms_suffix}"
+            path_a = auto_dir / f"{stamp}_ab_A_{slug_a}.json"
+            path_b = auto_dir / f"{stamp}_ab_B_{slug_b}.json"
+        auto_dir.mkdir(parents=True, exist_ok=True)
+        path_a.write_text(json.dumps(art_a, indent=2), encoding="utf-8")
+        path_b.write_text(json.dumps(art_b, indent=2), encoding="utf-8")
+        if html_path is None:
+            html_path = auto_dir / f"{stamp}_ab_compare.html"
+
+    if html_path is None and want_open:
+        html_path = Path(tempfile.gettempdir()) / f"tokbench_{stamp}_ab_compare.html"
+
+    if html_path is not None:
+        write_html_report([art_a, art_b], html_path)
+
+    use_col = should_use_color(force_no_color=getattr(args, "no_color", False))
+    print(format_comparison([art_a, art_b], color=use_col))
+
+    if path_a is not None or path_b is not None or html_path is not None:
+        dim = "\x1b[90m" if use_col else ""
+        cyn = "\x1b[36m" if use_col else ""
+        rst = "\x1b[0m" if use_col else ""
+        if path_a is not None:
+            print(f"  {dim}Saved A JSON{rst}  {cyn}{path_a}{rst}")
+        if path_b is not None:
+            print(f"  {dim}Saved B JSON{rst}  {cyn}{path_b}{rst}")
+        if html_path is not None:
+            html_disp = _osc8_link(html_path, str(html_path), enabled=use_col)
+            print(f"  {dim}Saved HTML  {rst}  {cyn}{html_disp}{rst}")
+
+    passed = True
+    if regression_threshold is not None:
+        reg = evaluate_regression(art_a, art_b, max_regression_pct=regression_threshold)
+        passed = bool(reg["passed"])
+        verdict = format_regression_verdict(
+            reg,
+            baseline_label=str(art_a["meta"].get("label") or "A"),
+            candidate_label=str(art_b["meta"].get("label") or "B"),
+            markdown=False,
+            color=use_col,
+        )
+        print("")
+        print(verdict)
+
+    if want_open and html_path is not None:
+        opened = _open_in_browser(html_path)
+        html_disp = _osc8_link(html_path, str(html_path), enabled=use_col)
+        if opened:
+            print(f"  Opened comparison HTML graphs in browser: {html_disp}")
+        else:
+            print(f"  Comparison HTML graphs ready (open manually): {html_disp}")
+
+    return 0 if passed else 1
+
+
+def _add_run_arguments(
+    sp: argparse.ArgumentParser,
+    *,
+    is_find_max: bool = False,
+    is_ab: bool = False,
+    is_matrix: bool = False,
+) -> None:
+    if is_ab:
+        sp.add_argument("url_a", help="Endpoint A (baseline) server URL")
+        sp.add_argument("url_b", help="Endpoint B (candidate) server URL")
+        sp.add_argument("--label-a", default=None, help="Human-readable label for Endpoint A")
+        sp.add_argument("--label-b", default=None, help="Human-readable label for Endpoint B")
+        sp.add_argument("--api-key-a", default=None, help="Optional Bearer API key for Endpoint A")
+        sp.add_argument("--api-key-b", default=None, help="Optional Bearer API key for Endpoint B")
+        sp.add_argument("--model-a", default=None, help="Optional Model ID override for Endpoint A")
+        sp.add_argument("--model-b", default=None, help="Optional Model ID override for Endpoint B")
+    else:
+        sp.add_argument("url", nargs="?", default=None, help="Optional positional server URL (default: http://127.0.0.1:8000)")
+        sp.add_argument("--base-url", default=None, help="Server base URL (overrides positional url; default: http://127.0.0.1:8000)")
+        sp.add_argument("--model", help="Model ID (auto-discovered from GET /v1/models if omitted)")
+        sp.add_argument("--api-key", help="Optional Bearer API key")
     sp.add_argument(
         "--scenario",
-        default=("find-max" if is_find_max else None),
+        default=("matrix-quick" if is_matrix else ("find-max" if is_find_max else None)),
         help=(
-            "Built-in scenario name or path to custom scenario JSON providing traffic mix (default: find-max)"
-            if is_find_max
-            else "Built-in scenario name or path to custom scenario JSON (default: auto-match server max concurrency, fallback mixed-c32)"
+            "Built-in matrix scenario name or path to custom scenario JSON (default: matrix-quick)"
+            if is_matrix
+            else (
+                "Built-in scenario name or path to custom scenario JSON providing traffic mix (default: find-max)"
+                if is_find_max
+                else "Built-in scenario name or path to custom scenario JSON (default: auto-match server max concurrency, fallback mixed-c32)"
+            )
         ),
     )
     sp.add_argument(
         "--mode",
-        choices=("closed-loop", "open-loop", "sweep", "suite", "find-max", "find-knee"),
-        default=("find-max" if is_find_max else None),
+        choices=("closed-loop", "open-loop", "sweep", "suite", "find-max", "find-knee", "matrix"),
+        default=("matrix" if is_matrix else ("find-max" if is_find_max else None)),
         help="Override scenario driving mode",
     )
+    if is_matrix:
+        sp.add_argument(
+            "-c",
+            "--concurrency",
+            type=str,
+            default=None,
+            help="Comma-separated concurrency levels for matrix mode (e.g. '1,4,8,16')",
+        )
+    else:
+        sp.add_argument(
+            "-c",
+            "--concurrency",
+            type=int,
+            help="Override concurrency (or max in-flight cap in open-loop / find-max)",
+        )
     sp.add_argument(
-        "-c",
-        "--concurrency",
+        "--contexts",
+        type=str,
+        default=None,
+        help="Comma-separated context lengths for matrix mode (e.g. '0k,8k,32k,64k,128k')",
+    )
+    sp.add_argument(
+        "--max-tokens",
         type=int,
-        help="Override concurrency (or max in-flight cap in open-loop / find-max)",
+        default=None,
+        help="Output tokens per decode request in matrix mode (default: 512)",
+    )
+    sp.add_argument(
+        "--prefill-only",
+        action="store_true",
+        help="Matrix mode: run only Phase 1 cold prefill measurements",
+    )
+    sp.add_argument(
+        "--decode-only",
+        action="store_true",
+        help="Matrix mode: run only Phase 2 sustained decode matrix",
+    )
+    sp.add_argument(
+        "--kv-budget",
+        type=int,
+        default=None,
+        help="Override KV cache token budget for matrix capacity auto-skipping (default: auto-detect)",
+    )
+    sp.add_argument(
+        "--no-skip",
+        action="store_true",
+        help="Disable automatic KV-cap / max-concurrency cell skipping in matrix mode",
     )
     sp.add_argument(
         "--rps",
@@ -858,13 +1344,38 @@ def _add_run_arguments(sp: argparse.ArgumentParser, *, is_find_max: bool = False
         action="store_true",
         help="Run deterministic pre/post integrity canary probes to detect load-induced output corruption",
     )
+    sp.add_argument(
+        "--cancel-rate",
+        type=float,
+        default=None,
+        help="Fraction of requests to intentionally abort mid-prefill/decode (0.0-0.89) to test KV leak resilience",
+    )
+    sp.add_argument(
+        "--token-sizing",
+        choices=("strict", "approx"),
+        default="strict",
+        help="Prompt token sizing mode: 'strict' auto-calibrates chars/token from server usage (default), 'approx' uses fixed 3.05 ch/tok",
+    )
+    sp.add_argument(
+        "--no-thinking",
+        action="store_true",
+        help="Disable model thinking/reasoning via chat_template_kwargs.enable_thinking=false",
+    )
+    sp.add_argument(
+        "--reasoning-effort",
+        choices=("none", "low", "medium", "high", "xhigh"),
+        default=None,
+        help="Set reasoning effort level for supported reasoning models",
+    )
     sp.add_argument("--no-stream-options", action="store_true", help="Do not send stream_options={include_usage:true}")
     sp.add_argument("--insecure", action="store_true", help="Skip TLS certificate verification for self-signed HTTPS servers")
     sp.add_argument("--timeout", type=float, default=180.0, help="Per-request HTTP socket timeout in seconds")
-    sp.add_argument("--label", help="Human-readable label for this run (e.g. 'Flare TP4 RAM-PLE' or 'KK TP4')")
+    if not is_ab:
+        sp.add_argument("--label", help="Human-readable label for this run (e.g. 'Flare TP4 RAM-PLE' or 'KK TP4')")
     sp.add_argument("--hardware", help="Optional hardware tag stored in artifact metadata (e.g. '4x RTX 6000 Pro')")
     sp.add_argument("--notes", help="Optional freeform notes stored in artifact metadata")
-    sp.add_argument("-o", "--output", help="Path to write full JSON result artifact (auto-saved under ./tokbench-runs/ if omitted)")
+    if not is_ab:
+        sp.add_argument("-o", "--output", help="Path to write full JSON result artifact (auto-saved under ./tokbench-runs/ if omitted)")
     sp.add_argument("--html", help="Path to write a self-contained HTML visual report (auto-saved alongside JSON if omitted)")
     sp.add_argument(
         "--open",
@@ -872,12 +1383,18 @@ def _add_run_arguments(sp: argparse.ArgumentParser, *, is_find_max: bool = False
         help="Open the generated HTML graphs report in your default browser",
     )
     sp.add_argument("--no-save", action="store_true", help="Do not auto-save JSON/HTML artifacts to ./tokbench-runs/")
-    sp.add_argument("--baseline", help="Path to an existing tokbench JSON artifact to compare against immediately after the run")
+    if not is_ab:
+        sp.add_argument("--baseline", help="Path to an existing tokbench JSON artifact to compare against immediately after the run")
     sp.add_argument(
         "--fail-on-regression",
-        help="Return exit code 1 if key metrics regress beyond this threshold (e.g. '5%%' or '5'; requires --baseline)",
+        help=(
+            "Return exit code 1 if Endpoint B regresses beyond this threshold vs A (e.g. '5%%' or '5')"
+            if is_ab
+            else "Return exit code 1 if key metrics regress beyond this threshold (e.g. '5%%' or '5'; requires --baseline)"
+        ),
     )
-    sp.add_argument("--menu", action="store_true", help="Open interactive scenario/settings launcher menu before running")
+    if not is_ab:
+        sp.add_argument("--menu", action="store_true", help="Open interactive scenario/settings launcher menu before running")
     sp.add_argument("--tui", action="store_true", help="Force live ANSI TUI dashboard (auto-enabled on TTYs)")
     sp.add_argument("--no-tui", action="store_true", help="Disable live TUI and use simple single-line progress")
     sp.add_argument("--no-color", action="store_true", help="Disable ANSI color in terminal summary output")
@@ -911,6 +1428,22 @@ def build_parser() -> argparse.ArgumentParser:
     )
     _add_run_arguments(sp_find, is_find_max=True)
     sp_find.set_defaults(func=cmd_find_max)
+
+    # matrix
+    sp_mat = sub.add_parser(
+        "matrix",
+        help="Run a pure isolated prefill + decode throughput matrix (Context × Concurrency).",
+    )
+    _add_run_arguments(sp_mat, is_matrix=True)
+    sp_mat.set_defaults(func=cmd_matrix)
+
+    # ab
+    sp_ab = sub.add_parser(
+        "ab",
+        help="Run a head-to-head A/B benchmark across two endpoints and generate a side-by-side comparison.",
+    )
+    _add_run_arguments(sp_ab, is_find_max=False, is_ab=True)
+    sp_ab.set_defaults(func=cmd_ab)
 
     # compare
     sp_cmp = sub.add_parser("compare", help="Compare two or more saved JSON run artifacts side by side.")
@@ -974,6 +1507,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="Open a side-by-side comparison graph of the N newest runs in ./tokbench-runs/ (e.g. --latest 2)",
     )
     sp_open.add_argument(
+        "--trend",
+        action="store_true",
+        help="Render a chronological Historical Trend Dashboard across saved runs instead of single/side-by-side view",
+    )
+    sp_open.add_argument(
+        "--scenario-filter",
+        default=None,
+        help="Optional scenario name filter when using open --trend without explicit files",
+    )
+    sp_open.add_argument(
         "--no-browser",
         action="store_true",
         help="Write/locate the HTML graphs file and print its path without launching a browser",
@@ -984,7 +1527,7 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
-_SUBCOMMANDS = frozenset({"run", "find-max", "compare", "report", "scenarios", "inspect", "open"})
+_SUBCOMMANDS = frozenset({"run", "find-max", "matrix", "ab", "compare", "report", "scenarios", "inspect", "open"})
 _ROOT_FLAGS = frozenset({"-h", "--help", "--version"})
 
 
