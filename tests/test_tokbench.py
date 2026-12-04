@@ -534,6 +534,8 @@ class TestTokbench(unittest.TestCase):
                     [sys.executable, str(ROOT / "tokbench.py"), "compare", str(p1), str(p2), "--html", str(ph)],
                     capture_output=True,
                     text=True,
+                    encoding="utf-8",
+                    errors="replace",
                     check=True,
                 )
                 self.assertIn("TOKBENCH SIDE-BY-SIDE COMPARISON", proc.stdout)
@@ -799,6 +801,8 @@ class TestTokbench(unittest.TestCase):
                     cwd=td,
                     capture_output=True,
                     text=True,
+                    encoding="utf-8",
+                    errors="replace",
                     check=True,
                 )
                 self.assertIn("TOKBENCH", proc.stdout)
@@ -1011,14 +1015,14 @@ class TestTokbench(unittest.TestCase):
 
                 proc_ok = subprocess.run(
                     [sys.executable, str(ROOT / "tokbench.py"), "compare", str(p_base), str(p_ok), "--fail-on-regression", "5%", "--no-color"],
-                    capture_output=True, text=True, check=False,
+                    capture_output=True, text=True, encoding="utf-8", errors="replace", check=False,
                 )
                 self.assertEqual(proc_ok.returncode, 0, proc_ok.stdout + proc_ok.stderr)
                 self.assertIn("PASS", proc_ok.stdout)
 
                 proc_bad = subprocess.run(
                     [sys.executable, str(ROOT / "tokbench.py"), "compare", str(p_base), str(p_bad), "--fail-on-regression", "5%", "--no-color"],
-                    capture_output=True, text=True, check=False,
+                    capture_output=True, text=True, encoding="utf-8", errors="replace", check=False,
                 )
                 self.assertEqual(proc_bad.returncode, 1, proc_bad.stdout + proc_bad.stderr)
                 self.assertIn("FAIL", proc_bad.stdout)
@@ -1182,7 +1186,7 @@ class TestTokbench(unittest.TestCase):
         # 1. Verify scenarios CLI runs cleanly across all 16 built-in scenarios (incl. rps_stages)
         proc = subprocess.run(
             [sys.executable, str(ROOT / "tokbench.py"), "scenarios"],
-            capture_output=True, text=True, check=False,
+            capture_output=True, text=True, encoding="utf-8", errors="replace", check=False,
         )
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         self.assertIn("agentic-open", proc.stdout)
@@ -1315,7 +1319,7 @@ class TestTokbench(unittest.TestCase):
                                 "--prompt-scale", "0.05", "--output-scale", "0.1",
                                 "--no-tui", "--no-color", "-o", str(out_json),
                             ],
-                            capture_output=True, text=True, check=False,
+                            capture_output=True, text=True, encoding="utf-8", errors="replace", check=False,
                         )
                         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
                         self.assertIn("Auto-selected mixed-c8", proc.stderr)
@@ -3761,10 +3765,18 @@ class TestTokbench(unittest.TestCase):
         ):
             self.assertIn(heading, summary)
 
+        import os
+
+        cp1252_env = dict(os.environ)
+        cp1252_env["PYTHONIOENCODING"] = "cp1252"
+        cp1252_env["PYTHONUTF8"] = "0"
         proc = subprocess.run(
             [sys.executable, str(ROOT / "tokbench.py"), "scenarios"],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=cp1252_env,
             check=False,
         )
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
@@ -4596,6 +4608,8 @@ flare_mixed_grammar_decode_steps_total 40
                 [sys.executable, str(ROOT / "tokbench.py"), "inspect", str(jp), "--triage"],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 check=False,
             )
             self.assertEqual(proc.returncode, 0, proc.stderr)

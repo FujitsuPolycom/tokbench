@@ -1582,7 +1582,22 @@ def _normalize_argv(argv: list[str], *, is_tty: bool | None = None) -> list[str]
     return ["run", *argv]
 
 
+def _ensure_utf8_stdio() -> None:
+    """Reconfigure non-UTF-8 stdio (e.g. Windows cp1252 pipes/CI) so Unicode output never crashes."""
+    for stream_name in ("stdout", "stderr"):
+        stream = getattr(sys, stream_name, None)
+        if stream is None:
+            continue
+        enc = (getattr(stream, "encoding", None) or "").lower().replace("-", "")
+        if enc and enc != "utf8" and hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+
+
 def main(argv: list[str] | None = None) -> int:
+    _ensure_utf8_stdio()
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     parser = build_parser()
     args = parser.parse_args(_normalize_argv(raw_argv))
