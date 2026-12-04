@@ -2897,8 +2897,8 @@ class TestTokbench(unittest.TestCase):
                 with lock:
                     srv_state["active"] += 1
                 try:
-                    # Sleep 150ms before first byte so mid-prefill aborts (40-260ms) trigger reliably
-                    time.sleep(0.15 if max_tok > 1 else 0.005)
+                    # Sleep 280ms before first byte so every mid-prefill abort (40-260ms) triggers reliably
+                    time.sleep(0.28 if max_tok > 1 else 0.005)
                     self.send_response(200)
                     self.send_header("Content-Type", "text/event-stream")
                     self.send_header("Connection", "close")
